@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **`Obj.get`, `contains`, `set`, and `unset` missed objects that had no field yet.** An object an import makes
+  (Ex. `import './spec/mod' as self.Types` in an imported file) has no field until a path reads it, so
+  `obj.get('Types')` was null and `obj.contains('Types')` false until something read `obj.Types`, and then they
+  weren't. They now find it the way a path does (`Field::named_data`; `contains` creates nothing), so the answer no
+  longer depends on what ran before. `set` replaces that object instead of adding a second field by its name.
+
 ## 0.12.0
 
 ### Breaking

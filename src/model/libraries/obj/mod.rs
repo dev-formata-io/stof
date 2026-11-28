@@ -506,14 +506,14 @@ impl Instruction for ObjIns {
                         if let Some(obj) = var.try_obj() {
                             match get_var.val.read().deref() {
                                 Val::Str(name) => {
-                                    if let Some(node) = obj.node(&graph) {
-                                        if let Some(dref) = node.get_data(name.as_str()) {
-                                            if let Some(field) = graph.get_stof_data::<Field>(dref) {
-                                                env.stack.push(graph.field_var(dref, &field.value, false));
-                                            } else if let Some(_func) = graph.get_stof_data::<Func>(dref) {
-                                                env.stack.push(Variable::val(Val::Fn(dref.clone().into())));
+                                    if obj.node_exists(&graph) {
+                                        if let Some(dref) = Field::named_data(graph, &obj, name.as_str()) {
+                                            if let Some(field) = graph.get_stof_data::<Field>(&dref) {
+                                                env.stack.push(graph.field_var(&dref, &field.value, false));
+                                            } else if let Some(_func) = graph.get_stof_data::<Func>(&dref) {
+                                                env.stack.push(Variable::val(Val::Fn(dref.into())));
                                             } else {
-                                                env.stack.push(Variable::val(Val::Data(dref.clone())));
+                                                env.stack.push(Variable::val(Val::Data(dref)));
                                             }
                                         } else {
                                             env.stack.push(Variable::val(Val::Null));
@@ -534,14 +534,14 @@ impl Instruction for ObjIns {
                         if let Some(obj) = var.try_obj() {
                             match get_var.val.read().deref() {
                                 Val::Str(name) => {
-                                    if let Some(node) = obj.node(&graph) {
-                                        if let Some(dref) = node.get_data(name.as_str()) {
-                                            if let Some(field) = graph.get_stof_data::<Field>(dref) {
-                                                env.stack.push(graph.field_var(dref, &field.value, true));
-                                            } else if let Some(_func) = graph.get_stof_data::<Func>(dref) {
-                                                env.stack.push(Variable::val(Val::Fn(dref.clone().into())));
+                                    if obj.node_exists(&graph) {
+                                        if let Some(dref) = Field::named_data(graph, &obj, name.as_str()) {
+                                            if let Some(field) = graph.get_stof_data::<Field>(&dref) {
+                                                env.stack.push(graph.field_var(&dref, &field.value, true));
+                                            } else if let Some(_func) = graph.get_stof_data::<Func>(&dref) {
+                                                env.stack.push(Variable::val(Val::Fn(dref.into())));
                                             } else {
-                                                env.stack.push(Variable::val(Val::Data(dref.clone())));
+                                                env.stack.push(Variable::val(Val::Data(dref)));
                                             }
                                         } else {
                                             env.stack.push(Variable::val(Val::Null));
@@ -562,8 +562,8 @@ impl Instruction for ObjIns {
                         if let Some(obj) = var.try_obj() {
                             match search_var.val.read().deref() {
                                 Val::Str(name) => {
-                                    if let Some(node) = obj.node(&graph) {
-                                        let contains = node.data.contains_key(name.as_str());
+                                    if obj.node_exists(&graph) {
+                                        let contains = Field::has_named(graph, &obj, name.as_str());
                                         env.stack.push(Variable::val(Val::Bool(contains)));
                                         return Ok(None);
                                     }
@@ -643,7 +643,7 @@ impl Instruction for ObjIns {
                 let (Some(value_var), Some(name_var), Some(var)) = (env.stack.pop(), env.stack.pop(), env.stack.pop()) else { return Err(Error::ObjInsert); };
                 let Some(obj) = var.try_obj() else { return Err(Error::ObjInsert); };
                 let Val::Str(name) = name_var.val.read().clone() else { return Err(Error::ObjInsert); };
-                let existing = obj.node(graph).and_then(|node| node.get_data(name.as_str()).cloned());
+                let existing = Field::named_data(graph, &obj, name.as_str());
                 match existing {
                     Some(dref) => {
                         let Some(field) = graph.get_stof_data::<Field>(&dref) else {
@@ -674,7 +674,7 @@ impl Instruction for ObjIns {
                 let (Some(shallow_var), Some(name_var), Some(var)) = (env.stack.pop(), env.stack.pop(), env.stack.pop()) else { return Err(Error::ObjRemove); };
                 let Some(obj) = var.try_obj() else { return Err(Error::ObjRemove); };
                 let Val::Str(name) = name_var.val.read().clone() else { return Err(Error::ObjRemove); };
-                let existing = obj.node(graph).and_then(|node| node.get_data(name.as_str()).cloned());
+                let existing = Field::named_data(graph, &obj, name.as_str());
                 let mut removed = false;
                 if let Some(dref) = existing {
                     // like drop: a field's object value goes too, unless shallow
@@ -1308,5 +1308,56 @@ fn diff_equal(graph: &mut Graph, a: &Val, b: &Val) -> bool {
             })
         },
         _ => a.equal(b).is_ok_and(|res| res.truthy()),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use crate::{model::{Graph, Profile}, runtime::Val};
+
+    /// A document whose root holds `made`: an object with no field yet (as an import can make one), with `x: 1`.
+    fn doc(src: &str) -> Graph {
+        let mut graph = Graph::default();
+        graph.quiet(true);
+        graph.parse_stof_src(src, None, Profile::default()).unwrap();
+        let root = graph.ensure_main_root();
+        let made = graph.insert_child("made", root, true);
+        graph.parse_stof_src("x: 1", Some(made), Profile::default()).unwrap();
+        graph
+    }
+
+    fn call(graph: &mut Graph, func: &str) -> Val {
+        match graph.call(func, None, vec![]) {
+            Ok(val) => val,
+            Err(error) => panic!("{func} failed: {error}"),
+        }
+    }
+
+    #[test]
+    /// get, contains, set, and unset see an object that has no field yet, the same before and after a path reads
+    /// it (a path lookup makes its field).
+    fn child_objects_without_fields() {
+        let src = r#"
+            fn t_get() -> str typeof self.get('made')
+            fn t_get_x() -> int self.get('made').x
+            fn t_contains() -> bool self.contains('made')
+            fn t_by_path() -> str typeof self.made
+            fn t_set() -> int { self.set('made', 5); self.made }
+            fn t_unset() -> bool self.unset('made') && !self.contains('made')
+            fn t_missing() -> bool self.get('nothing') == null && !self.contains('nothing')
+        "#;
+        let mut graph = doc(src);
+        assert_eq!(call(&mut graph, "t_contains"), Val::from(true));
+        assert_eq!(call(&mut graph, "t_get"), Val::from("obj"), "before any path reads it");
+        assert_eq!(call(&mut graph, "t_get_x"), Val::from(1));
+        assert_eq!(call(&mut graph, "t_by_path"), Val::from("obj"));
+        assert_eq!(call(&mut graph, "t_missing"), Val::from(true));
+
+        let mut graph = doc(src);
+        assert_eq!(call(&mut graph, "t_set"), Val::from(5), "set replaces the object, not a second field beside it");
+
+        let mut graph = doc(src);
+        assert_eq!(call(&mut graph, "t_unset"), Val::from(true));
     }
 }

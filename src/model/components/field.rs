@@ -18,7 +18,7 @@ use arcstr::{literal, ArcStr};
 use indexmap::IndexMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use crate::{model::{DataRef, Graph, NodeRef, SPath, StofData, SELF_STR_KEYWORD, SUPER_STR_KEYWORD}, runtime::{Val, Variable}};
+use crate::{model::{DataRef, Graph, Node, NodeRef, SPath, StofData, SELF_STR_KEYWORD, SUPER_STR_KEYWORD}, runtime::{Val, Variable}};
 
 /// Marks a field as no export.
 /// Used in export formats.
@@ -177,6 +177,50 @@ impl Field {
         }
     }
 
+    /// The field for a child object named `name` that doesn't have one yet (Ex. one an import made), not yet
+    /// inserted: a lookup that finds no data by that name makes it, so the child is a field like any other.
+    fn lazy_child(graph: &Graph, node: &Node, name: &str) -> Option<Self> {
+        for child in &node.children {
+            if let Some(child) = child.node(graph) {
+                if child.name.as_ref() == name && child.is_field() {
+                    let mut attrs = child.attributes.clone();
+                    attrs.insert(NOEXPORT_FIELD_ATTR.to_string(), Val::Null); // don't export these lazily created fields
+                    let var = Variable::new(graph, true, Val::Obj(child.id.clone()), false);
+                    return Some(Self::new(var, Some(attrs)));
+                }
+            }
+        }
+        None
+    }
+
+    /// Data on this object by name, as `Obj` functions see it (`get`, `set`, `unset`): a field, function, or other
+    /// data, or a child object that has no field yet, which gets one (as a path lookup makes). Unlike `field`, it
+    /// never looks through a parent or at the object itself.
+    pub fn named_data(graph: &mut Graph, node: &NodeRef, name: &str) -> Option<DataRef> {
+        let created = {
+            let n = node.node(graph)?;
+            let existing = n.data.get(name);
+            if let Some(dref) = existing {
+                // a field whose object is gone gives way to a child object by that name, as in a path lookup
+                let dangling = graph.get_stof_data::<Self>(dref).is_some_and(|field| field.value.dangling_obj(graph));
+                if !dangling { return Some(dref.clone()); }
+            }
+            match Self::lazy_child(graph, n, name) {
+                Some(field) => field,
+                None => return existing.cloned(),
+            }
+        };
+        graph.insert_stof_data(node, name, Box::new(created), None)
+    }
+
+    /// Is there data on this object by name (`Obj.contains`), including a child object that has no field yet?
+    /// Nothing is created.
+    pub fn has_named(graph: &Graph, node: &NodeRef, name: &str) -> bool {
+        let Some(n) = node.node(graph) else { return false; };
+        n.data.contains_key(name) ||
+            n.children.iter().any(|child| child.node(graph).is_some_and(|child| child.name.as_ref() == name && child.is_field()))
+    }
+
     /// Field lookup an a graph from a singular node and name.
     /// Lazily creates a field for a child node if needed.
     pub fn field(graph: &mut Graph, node: &NodeRef, field_name: &str) -> Option<DataRef> {
@@ -191,17 +235,7 @@ impl Field {
                     }
                 }
             }
-            for child in &node.children {
-                if let Some(child) = child.node(&graph) {
-                    if child.name.as_ref() == field_name && child.is_field() {
-                        let mut attrs = child.attributes.clone();
-                        attrs.insert(NOEXPORT_FIELD_ATTR.to_string(), Val::Null); // don't export these lazily created fields
-                        let var = Variable::new(graph, true, Val::Obj(child.id.clone()), false);
-                        created = Some(Self::new(var, Some(attrs)));
-                        break;
-                    }
-                }
-            }
+            created = Self::lazy_child(graph, node, field_name);
 
             if created.is_none() {
                 // Look for a parent with the field name (that is also a field)
