@@ -37,6 +37,17 @@ impl NullcheckIns {
 #[typetag::serde(name = "NullcheckIns")]
 impl Instruction for NullcheckIns {
     fn exec(&self, _env: &mut ProcEnv, _graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        Ok(Some(self.expansion()))
+    }
+
+    fn expand_static(&self) -> Option<Vec<Arc<dyn Instruction>>> {
+        Some(self.expansion().instructions.into())
+    }
+}
+impl NullcheckIns {
+    /// What this always expands into, whatever the process and graph: a frame holds these in its place
+    /// (see `Instruction::expand_static`).
+    fn expansion(&self) -> Instructions {
         // the value, then a check of it (no jump tags: this runs on hot paths)
         let mut instructions = Instructions::default();
         instructions.push(self.ins.clone());
@@ -44,7 +55,7 @@ impl Instruction for NullcheckIns {
             Some(check) => instructions.push(check.clone()),
             None => instructions.push(Arc::new(NullcheckElse { ifnull: self.ifnull.clone() })),
         }
-        Ok(Some(instructions))
+        instructions
     }
 }
 

@@ -160,7 +160,7 @@ impl SealInfo {
         use imbl::{OrdMap, Vector};
         use crate::runtime::ValRef;
         let list = |items: &Option<Vec<String>>| match items {
-            Some(items) => Val::List(items.iter().map(|item| ValRef::new(Val::Str(item.as_str().into()))).collect::<Vector<_>>()),
+            Some(items) => Val::List(Box::new(items.iter().map(|item| ValRef::new(Val::Str(item.as_str().into()))).collect::<Vector<_>>())),
             None => Val::Null,
         };
         let mut confined = Vector::new();
@@ -188,7 +188,7 @@ impl SealInfo {
         map.insert(ValRef::new(Val::Str("part".into())), ValRef::new(Val::Str(part.into())));
         map.insert(ValRef::new(Val::Str("fields".into())), ValRef::new(Val::Bool(self.fields)));
         map.insert(ValRef::new(Val::Str("removable".into())), ValRef::new(Val::Bool(self.removable)));
-        map.insert(ValRef::new(Val::Str("confined".into())), ValRef::new(Val::List(confined)));
+        map.insert(ValRef::new(Val::Str("confined".into())), ValRef::new(Val::List(Box::new(confined))));
         Val::Map(map)
     }
 }
@@ -348,7 +348,7 @@ fn held_objects(val: &Val, out: &mut Vec<NodeRef>, depth: usize) {
     if depth > 64 { return; }
     match val {
         Val::Obj(nref) => out.push(nref.clone()),
-        Val::List(items) | Val::Tup(items) => for item in items { held_objects(&item.read(), out, depth + 1); },
+        Val::List(items) | Val::Tup(items) => for item in items.iter() { held_objects(&item.read(), out, depth + 1); },
         Val::Set(items) => for item in items { held_objects(&item.read(), out, depth + 1); },
         Val::Map(map) => for (k, v) in map { held_objects(&k.read(), out, depth + 1); held_objects(&v.read(), out, depth + 1); },
         _ => {},
@@ -626,7 +626,7 @@ impl Graph {
         let any = data.data.as_dyn_any();
         if any.is::<Func>() || any.is::<Prototype>() { return true; }
         if let Some(field) = any.downcast_ref::<Field>() {
-            return match &*field.value.val.read() {
+            return match &*field.value.read() {
                 Val::Fn(_) => true,
                 Val::Obj(obj) => self.seals.nodes.contains_key(obj),
                 _ => false,
@@ -650,16 +650,27 @@ impl Graph {
     /// the field is guarded (sealed, or outside what the running code may change).
     pub fn field_var(&self, dref: &DataRef, value: &Variable, by_ref: bool) -> Variable {
         if !self.guarded(dref) { return value.stack_var(by_ref); }
-        let mut copy = value.clone();
-        copy.val = ValRef::new(value.val.read().detached());
-        copy.shared = false;
-        copy
+        value.with_val(value.read().detached())
+    }
+
+    /// A reference to a field (Ex. `&self.x`): the field's variable itself, shared in a box (see Variable::box_up), so
+    /// assigning through the reference changes the field, and assigning the field changes what the reference sees. A
+    /// guarded field gives a copy, as `field_var` does.
+    pub fn field_ref(&mut self, dref: &DataRef) -> Option<Variable> {
+        if !self.guarded(dref) {
+            if let Some(field) = self.get_mut_stof_data::<Field>(dref) {
+                field.value.box_up();
+                return Some(field.value.stack_var(true));
+            }
+        }
+        let field = self.get_stof_data::<Field>(dref)?;
+        Some(self.field_var(dref, &field.value, true))
     }
 
     /// The value to load for a field (see `field_var`).
     pub fn field_val(&self, dref: &DataRef, value: &Variable, by_ref: bool) -> ValRef<Val> {
-        if !self.guarded(dref) { return value.val.duplicate(by_ref); }
-        ValRef::new(value.val.read().detached())
+        if !self.guarded(dref) { return value.duplicate_cell(by_ref); }
+        ValRef::new(value.read().detached())
     }
 
     /*****************************************************************************
@@ -749,7 +760,7 @@ impl Graph {
             pending.extend(current.children.iter().cloned());
             for dref in current.data.values() {
                 if let Some(field) = self.get_stof_data::<Field>(dref) {
-                    let value = field.value.val.read();
+                    let value = field.value.read();
                     // functions and data held as values (not the object's own) must be within reach too
                     if !self.confined_reaches_val(&value) {
                         return Err(Error::Sealed("this sealed part can't export an object holding something outside what it may read".into()));
@@ -802,7 +813,7 @@ impl Graph {
         }
         let any = data.data.as_dyn_any();
         let behavior = any.is::<Func>() || any.is::<Prototype>() || any.downcast_ref::<Field>()
-            .is_some_and(|field| matches!(&*field.value.val.read(), Val::Fn(_)) || field.value.try_obj().is_some_and(|obj| self.seals.nodes.contains_key(&obj)));
+            .is_some_and(|field| matches!(&*field.value.read(), Val::Fn(_)) || field.value.try_obj().is_some_and(|obj| self.seals.nodes.contains_key(&obj)));
         if fields || behavior {
             return self.refuse(format!("can't add '{name}' to a sealed object"));
         }
@@ -944,7 +955,7 @@ impl Graph {
                 put(hasher, b"proto", name.as_bytes());
                 put(hasher, b"type", self.path_from(root, &proto.node).as_bytes());
             } else if let Some(field) = any.downcast_ref::<Field>() {
-                let value = field.value.val.read();
+                let value = field.value.read();
                 match &*value {
                     Val::Fn(func) if self.get_stof_data::<Func>(func).is_some_and(|f| f.attributes.contains_key(ARROW_FUNC_ATTR.as_str())) => {
                         put(hasher, b"field-arrow", name.as_bytes());
@@ -1030,7 +1041,7 @@ impl Graph {
             },
             Val::List(items) | Val::Tup(items) => {
                 let mut body = Vec::new();
-                for item in items { body.extend(self.value_bytes(root, &item.read(), seen)?); }
+                for item in items.iter() { body.extend(self.value_bytes(root, &item.read(), seen)?); }
                 tagged(if matches!(value, Val::List(_)) { "list" } else { "tup" }, body)
             },
             Val::Set(items) => {
@@ -1318,13 +1329,13 @@ impl Instruction for ConfineIns {
                 }
                 let start = env.stack.len().saturating_sub(*count);
                 for var in &env.stack[start..] {
-                    if !graph.confined_reaches_val(&var.val.read()) {
+                    if !graph.confined_reaches_val(&var.read()) {
                         return Err(Error::Sealed(format!("this sealed part can't give {lib}.{func} an object outside what it may reach")));
                     }
                 }
                 if lib.as_str() == "Http" && func.as_str() == "fetch" {
                     if let Some(var) = env.stack.get(start) {
-                        let url = var.val.read().to_string();
+                        let url = var.read().to_string();
                         if !graph.confined_host(&url) {
                             return Err(Error::HttpSendError(format!("{url} is not a host this sealed part may reach")));
                         }
@@ -1334,7 +1345,7 @@ impl Instruction for ConfineIns {
             Self::Result { base, lib, func } => {
                 if env.stack.len() > *base {
                     if let Some(var) = env.stack.last() {
-                        if !graph.confined_reaches_val(&var.val.read()) {
+                        if !graph.confined_reaches_val(&var.read()) {
                             return Err(Error::Sealed(format!("{lib}.{func} gave this sealed part an object outside what it may reach")));
                         }
                     }

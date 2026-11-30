@@ -1,0 +1,6 @@
+counter: 0
+step: 3
+#[main] fn main() -> int {
+    for (let i = 0; i < 1000000; i += 1) { self.counter += self.step; }
+    return self.counter;
+}

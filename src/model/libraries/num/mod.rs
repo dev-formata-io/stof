@@ -18,7 +18,7 @@ use std::sync::Arc;
 use arcstr::{literal, ArcStr};
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
-use crate::{model::{Graph, num::{iter::{num_at, num_len}, maxmin::{num_max, num_min}, ops::{num_abs, num_acos, num_acosh, num_asin, num_asinh, num_atan, num_atan2, num_atanh, num_bin, num_cbrt, num_ceil, num_cos, num_cosh, num_exp, num_exp2, num_floor, num_fract, num_has_units, num_hex, num_inf, num_is_angle, num_is_length, num_is_mass, num_is_memory, num_is_temp, num_is_time, num_ln, num_log, num_nan, num_oct, num_pow, num_remove_units, num_round, num_signum, num_sin, num_sinh, num_sqrt, num_string, num_tan, num_tanh, num_to_units, num_trunc}}}, parser::types::parse_type_complete, runtime::{Error, NumT, Type, Val, ValRef, Variable, instruction::{Instruction, Instructions}, proc::ProcEnv}};
+use crate::{model::{Graph, num::{iter::{num_at, num_len}, maxmin::{num_max, num_min}, ops::{num_abs, num_acos, num_acosh, num_asin, num_asinh, num_atan, num_atan2, num_atanh, num_bin, num_cbrt, num_ceil, num_cos, num_cosh, num_exp, num_exp2, num_floor, num_fract, num_has_units, num_hex, num_inf, num_is_angle, num_is_length, num_is_mass, num_is_memory, num_is_temp, num_is_time, num_ln, num_log, num_nan, num_oct, num_pow, num_remove_units, num_round, num_signum, num_sin, num_sinh, num_sqrt, num_string, num_tan, num_tanh, num_to_units, num_trunc}}}, parser::types::parse_type_complete, runtime::{Error, NumT, Type, Val, Variable, instruction::{Instruction, Instructions}, proc::ProcEnv}};
 
 mod ops;
 mod maxmin;
@@ -89,8 +89,9 @@ pub fn insert_number_lib(graph: &mut Graph) {
 /// without a copy the op would overwrite the variable (and any later `+`/`-` on the result
 /// would too). Numbers are values: the result is always a new value.
 fn owned(var: Variable) -> Variable {
-    let copy = ValRef::new(var.val.read().clone());
-    Variable { val: copy, mutable: true, vtype: var.vtype, shared: false }
+    let mut copy = var.with_val(var.get());
+    copy.mutable = true;
+    copy
 }
 
 
@@ -213,8 +214,8 @@ impl Instruction for NumIns {
     fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions> , Error> {
         match self {
             Self::Abs => {
-                if let Some(var) = env.stack.pop().map(owned) {
-                    if let Some(num) = var.val.write().try_num() {
+                if let Some(mut var) = env.stack.pop().map(owned) {
+                    if let Some(num) = var.write().try_num() {
                         num.abs()?;
                     } else {
                         return Err(Error::NumAbs)
@@ -225,9 +226,9 @@ impl Instruction for NumIns {
                 }
             },
             Self::Sqrt => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.sqrt()?;
                         push = true;
                     }
@@ -239,9 +240,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumSqrt);
             },
             Self::Cbrt => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.cbrt()?;
                         push = true;
                     }
@@ -253,9 +254,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumCbrt);
             },
             Self::Floor => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.floor()?;
                         push = true;
                     }
@@ -267,9 +268,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumFloor);
             },
             Self::Ceil => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.ceil()?;
                         push = true;
                     }
@@ -281,9 +282,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumCeil);
             },
             Self::Trunc => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.trunc()?;
                         push = true;
                     }
@@ -295,9 +296,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumTrunc);
             },
             Self::Fract => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.fract()?;
                         push = true;
                     }
@@ -309,9 +310,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumFract);
             },
             Self::Signum => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.signum()?;
                         push = true;
                     }
@@ -323,9 +324,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumSignum);
             },
             Self::Exp => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.exp()?;
                         push = true;
                     }
@@ -337,9 +338,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumExp);
             },
             Self::Exp2 => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.exp2()?;
                         push = true;
                     }
@@ -351,9 +352,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumExp2);
             },
             Self::Ln => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.ln()?;
                         push = true;
                     }
@@ -366,9 +367,9 @@ impl Instruction for NumIns {
             },
 
             Self::Sin => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.sin()?;
                         push = true;
                     }
@@ -380,9 +381,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumSin);
             },
             Self::Cos => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.cos()?;
                         push = true;
                     }
@@ -394,9 +395,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumCos);
             },
             Self::Tan => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.tan()?;
                         push = true;
                     }
@@ -408,9 +409,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumTan);
             },
             Self::ASin => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.asin()?;
                         push = true;
                     }
@@ -422,9 +423,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumASin);
             },
             Self::ACos => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.acos()?;
                         push = true;
                     }
@@ -436,9 +437,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumACos);
             },
             Self::ATan => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.atan()?;
                         push = true;
                     }
@@ -450,9 +451,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumATan);
             },
             Self::SinH => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.sinh()?;
                         push = true;
                     }
@@ -464,9 +465,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumSinH);
             },
             Self::CosH => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.cosh()?;
                         push = true;
                     }
@@ -478,9 +479,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumCosH);
             },
             Self::TanH => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.tanh()?;
                         push = true;
                     }
@@ -492,9 +493,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumTanH);
             },
             Self::ASinH => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.asinh()?;
                         push = true;
                     }
@@ -506,9 +507,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumASinH);
             },
             Self::ACosH => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.acosh()?;
                         push = true;
                     }
@@ -520,9 +521,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumACosH);
             },
             Self::ATanH => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.atanh()?;
                         push = true;
                     }
@@ -535,8 +536,8 @@ impl Instruction for NumIns {
             },
 
             Self::Hex => {
-                if let Some(var) = env.stack.pop() {
-                    if let Some(num) = var.val.write().try_num() {
+                if let Some(mut var) = env.stack.pop() {
+                    if let Some(num) = var.write().try_num() {
                         let int = num.int();
                         env.stack.push(Variable::val(Val::Str(format!("{:X}", int).into())));
                         return Ok(None);
@@ -545,8 +546,8 @@ impl Instruction for NumIns {
                 return Err(Error::NumHex);
             },
             Self::Bin => {
-                if let Some(var) = env.stack.pop() {
-                    if let Some(num) = var.val.write().try_num() {
+                if let Some(mut var) = env.stack.pop() {
+                    if let Some(num) = var.write().try_num() {
                         let int = num.int();
                         env.stack.push(Variable::val(Val::Str(format!("{:b}", int).into())));
                         return Ok(None);
@@ -555,8 +556,8 @@ impl Instruction for NumIns {
                 return Err(Error::NumBin);
             },
             Self::Oct => {
-                if let Some(var) = env.stack.pop() {
-                    if let Some(num) = var.val.write().try_num() {
+                if let Some(mut var) = env.stack.pop() {
+                    if let Some(num) = var.write().try_num() {
                         let int = num.int();
                         env.stack.push(Variable::val(Val::Str(format!("{:o}", int).into())));
                         return Ok(None);
@@ -565,8 +566,8 @@ impl Instruction for NumIns {
                 return Err(Error::NumOct);
             },
             Self::String => {
-                if let Some(var) = env.stack.pop() {
-                    if let Some(num) = var.val.write().try_num() {
+                if let Some(mut var) = env.stack.pop() {
+                    if let Some(num) = var.write().try_num() {
                         env.stack.push(Variable::val(Val::Str(num.print().into())));
                         return Ok(None);
                     }
@@ -578,7 +579,7 @@ impl Instruction for NumIns {
                 let mut res = None;
                 for _ in 0..*stack_count {
                     if let Some(var) = env.stack.pop() {
-                        let max_var = var.val.read().maximum(graph)?;
+                        let max_var = var.read().maximum(graph)?;
                         res = Some(match res {
                             Some(current) => Val::max_of(current, max_var, graph)?,
                             None => max_var,
@@ -595,7 +596,7 @@ impl Instruction for NumIns {
                 let mut res = None;
                 for _ in 0..*stack_count {
                     if let Some(var) = env.stack.pop() {
-                        let min_var = var.val.read().minimum(graph)?;
+                        let min_var = var.read().minimum(graph)?;
                         res = Some(match res {
                             Some(current) => Val::min_of(current, min_var, graph)?,
                             None => min_var,
@@ -623,8 +624,8 @@ impl Instruction for NumIns {
                 return Err(Error::NumAt);
             },
             Self::NaN => {
-                if let Some(val) = env.stack.pop() {
-                    if let Some(val) = val.val.write().try_num() {
+                if let Some(mut val) = env.stack.pop() {
+                    if let Some(val) = val.write().try_num() {
                         env.stack.push(Variable::val(Val::Bool(val.nan())));
                         return Ok(None);
                     }
@@ -632,8 +633,8 @@ impl Instruction for NumIns {
                 return Err(Error::NumNan);
             },
             Self::Inf => {
-                if let Some(val) = env.stack.pop() {
-                    if let Some(val) = val.val.write().try_num() {
+                if let Some(mut val) = env.stack.pop() {
+                    if let Some(val) = val.write().try_num() {
                         env.stack.push(Variable::val(Val::Bool(val.inf())));
                         return Ok(None);
                     }
@@ -642,8 +643,8 @@ impl Instruction for NumIns {
             },
 
             Self::HasUnits => {
-                if let Some(val) = env.stack.pop() {
-                    if let Some(val) = val.val.write().try_num() {
+                if let Some(mut val) = env.stack.pop() {
+                    if let Some(val) = val.write().try_num() {
                         env.stack.push(Variable::val(Val::Bool(val.has_units())));
                         return Ok(None);
                     }
@@ -651,8 +652,8 @@ impl Instruction for NumIns {
                 return Err(Error::NumHasUnits);
             },
             Self::IsAngle => {
-                if let Some(val) = env.stack.pop() {
-                    if let Some(val) = val.val.write().try_num() {
+                if let Some(mut val) = env.stack.pop() {
+                    if let Some(val) = val.write().try_num() {
                         env.stack.push(Variable::val(Val::Bool(val.is_angle())));
                         return Ok(None);
                     }
@@ -660,8 +661,8 @@ impl Instruction for NumIns {
                 return Err(Error::NumIsAngle);
             },
             Self::IsTemp => {
-                if let Some(val) = env.stack.pop() {
-                    if let Some(val) = val.val.write().try_num() {
+                if let Some(mut val) = env.stack.pop() {
+                    if let Some(val) = val.write().try_num() {
                         env.stack.push(Variable::val(Val::Bool(val.is_temp())));
                         return Ok(None);
                     }
@@ -669,8 +670,8 @@ impl Instruction for NumIns {
                 return Err(Error::NumIsTemp);
             },
             Self::IsLength => {
-                if let Some(val) = env.stack.pop() {
-                    if let Some(val) = val.val.write().try_num() {
+                if let Some(mut val) = env.stack.pop() {
+                    if let Some(val) = val.write().try_num() {
                         env.stack.push(Variable::val(Val::Bool(val.is_length())));
                         return Ok(None);
                     }
@@ -678,8 +679,8 @@ impl Instruction for NumIns {
                 return Err(Error::NumIsLength);
             },
             Self::IsTime => {
-                if let Some(val) = env.stack.pop() {
-                    if let Some(val) = val.val.write().try_num() {
+                if let Some(mut val) = env.stack.pop() {
+                    if let Some(val) = val.write().try_num() {
                         env.stack.push(Variable::val(Val::Bool(val.is_time())));
                         return Ok(None);
                     }
@@ -687,8 +688,8 @@ impl Instruction for NumIns {
                 return Err(Error::NumIsTime);
             },
             Self::IsMass => {
-                if let Some(val) = env.stack.pop() {
-                    if let Some(val) = val.val.write().try_num() {
+                if let Some(mut val) = env.stack.pop() {
+                    if let Some(val) = val.write().try_num() {
                         env.stack.push(Variable::val(Val::Bool(val.is_mass())));
                         return Ok(None);
                     }
@@ -696,8 +697,8 @@ impl Instruction for NumIns {
                 return Err(Error::NumIsMass);
             },
             Self::IsMemory => {
-                if let Some(val) = env.stack.pop() {
-                    if let Some(val) = val.val.write().try_num() {
+                if let Some(mut val) = env.stack.pop() {
+                    if let Some(val) = val.write().try_num() {
                         env.stack.push(Variable::val(Val::Bool(val.is_memory())));
                         return Ok(None);
                     }
@@ -705,9 +706,9 @@ impl Instruction for NumIns {
                 return Err(Error::NumIsMemory);
             },
             Self::RemoveUnits => {
-                if let Some(val) = env.stack.pop().map(owned) {
+                if let Some(mut val) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(val) = val.val.write().try_num() {
+                    if let Some(val) = val.write().try_num() {
                         val.remove_units();
                         push = true;
                     }
@@ -719,15 +720,15 @@ impl Instruction for NumIns {
                 return Err(Error::NumHasUnits);
             },
             Self::ToUnits => {
-                if let Some(units_val) = env.stack.pop() {
+                if let Some(mut units_val) = env.stack.pop() {
                     if let Some(mut val) = env.stack.pop() {
                         let mut to_type = None;
-                        if let Some(units_num) = units_val.val.write().try_num() {
+                        if let Some(units_num) = units_val.write().try_num() {
                             if let Some(units) = units_num.units() {
                                 to_type = Some(Type::Num(NumT::Units(units)));
                             }
                         } else {
-                            let val_str = units_val.val.read().to_string();
+                            let val_str = units_val.read().to_string();
                             if let Ok(ty) = parse_type_complete(&val_str) {
                                 to_type = Some(ty);
                             } else {
@@ -755,9 +756,9 @@ impl Instruction for NumIns {
             },
 
             Self::Round => {
-                if let Some(var) = env.stack.pop().map(owned) {
+                if let Some(mut var) = env.stack.pop().map(owned) {
                     let mut push = false;
-                    if let Some(num) = var.val.write().try_num() {
+                    if let Some(num) = var.write().try_num() {
                         num.round()?;
                         push = true;
                     }
@@ -769,11 +770,11 @@ impl Instruction for NumIns {
                 return Err(Error::NumRound);
             },
             Self::Round2 => {
-                if let Some(places_var) = env.stack.pop() {
-                    if let Some(val_var) = env.stack.pop().map(owned) {
+                if let Some(mut places_var) = env.stack.pop() {
+                    if let Some(mut val_var) = env.stack.pop().map(owned) {
                         let mut push = false;
-                        if let Some(digits) = places_var.val.write().try_num() {
-                            if let Some(val) = val_var.val.write().try_num() {
+                        if let Some(digits) = places_var.write().try_num() {
+                            if let Some(val) = val_var.write().try_num() {
                                 val.round2(&digits)?;
                                 push = true;
                             }
@@ -787,11 +788,11 @@ impl Instruction for NumIns {
                 return Err(Error::NumRound2);
             },
             Self::Pow => {
-                if let Some(to_var) = env.stack.pop() {
-                    if let Some(val_var) = env.stack.pop().map(owned) {
+                if let Some(mut to_var) = env.stack.pop() {
+                    if let Some(mut val_var) = env.stack.pop().map(owned) {
                         let mut push = false;
-                        if let Some(to) = to_var.val.write().try_num() {
-                            if let Some(val) = val_var.val.write().try_num() {
+                        if let Some(to) = to_var.write().try_num() {
+                            if let Some(val) = val_var.write().try_num() {
                                 val.pow(&to)?;
                                 push = true;
                             }
@@ -805,11 +806,11 @@ impl Instruction for NumIns {
                 return Err(Error::NumPow);
             },
             Self::Log => {
-                if let Some(base_var) = env.stack.pop() {
-                    if let Some(val_var) = env.stack.pop().map(owned) {
+                if let Some(mut base_var) = env.stack.pop() {
+                    if let Some(mut val_var) = env.stack.pop().map(owned) {
                         let mut push = false;
-                        if let Some(base) = base_var.val.write().try_num() {
-                            if let Some(val) = val_var.val.write().try_num() {
+                        if let Some(base) = base_var.write().try_num() {
+                            if let Some(val) = val_var.write().try_num() {
                                 val.log(&base)?;
                                 push = true;
                             }
@@ -823,11 +824,11 @@ impl Instruction for NumIns {
                 return Err(Error::NumLog);
             },
             Self::ATan2 => {
-                if let Some(base_var) = env.stack.pop() {
-                    if let Some(val_var) = env.stack.pop().map(owned) {
+                if let Some(mut base_var) = env.stack.pop() {
+                    if let Some(mut val_var) = env.stack.pop().map(owned) {
                         let mut push = false;
-                        if let Some(base) = base_var.val.write().try_num() {
-                            if let Some(val) = val_var.val.write().try_num() {
+                        if let Some(base) = base_var.write().try_num() {
+                            if let Some(val) = val_var.write().try_num() {
                                 val.atan2(&base)?;
                                 push = true;
                             }

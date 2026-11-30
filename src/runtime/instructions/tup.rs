@@ -55,13 +55,13 @@ impl Instruction for TupIns {
             },
             Self::PushTup => {
                 if let Some(push_var) = env.stack.pop() {
-                    if let Some(tup_var) = env.stack.pop() {
+                    if let Some(mut tup_var) = env.stack.pop() {
                         {
-                            let mut val = tup_var.val.write();
+                            let mut val = tup_var.write();
                             let val = val.deref_mut();
                             match &mut *val {
                                 Val::Tup(values) => {
-                                    values.push_back(push_var.val);
+                                    values.push_back(push_var.into_cell());
                                 },
                                 _ => {}
                             }
@@ -87,7 +87,7 @@ impl Instruction for TupIns {
              *****************************************************************************/
             Self::Len => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Tup(tup) => {
                             env.stack.push(Variable::val(Val::Num(Num::Int(tup.len() as i64))));
                             return Ok(None);
@@ -100,9 +100,9 @@ impl Instruction for TupIns {
             Self::At => {
                 if let Some(index_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match index_var.val.read().deref() {
+                        match index_var.read().deref() {
                             Val::Num(num) => {
-                                match var.val.read().deref() {
+                                match var.read().deref() {
                                     Val::Tup(tup) => {
                                         if let Some(val) = tup.get(num.int() as usize) {
                                             env.stack.push(Variable::refval(val.duplicate(false)));
@@ -123,9 +123,9 @@ impl Instruction for TupIns {
             Self::AtRef => {
                 if let Some(index_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match index_var.val.read().deref() {
+                        match index_var.read().deref() {
                             Val::Num(num) => {
-                                match var.val.read().deref() {
+                                match var.read().deref() {
                                     Val::Tup(tup) => {
                                         if let Some(val) = tup.get(num.int() as usize) {
                                             env.stack.push(Variable::refval(val.duplicate(true)));

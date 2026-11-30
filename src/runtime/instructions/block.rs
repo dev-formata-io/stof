@@ -28,8 +28,19 @@ pub struct Block {
 #[typetag::serde(name = "Block")]
 impl Instruction for Block {
     fn exec(&self, _env: &mut ProcEnv, _graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        Ok(Some(self.expansion()))
+    }
+
+    fn expand_static(&self) -> Option<Vec<Arc<dyn Instruction>>> {
+        Some(self.expansion().instructions.into())
+    }
+}
+impl Block {
+    /// What this always expands into, whatever the process and graph: a frame holds these in its place
+    /// (see `Instruction::expand_static`).
+    fn expansion(&self) -> Instructions {
         let mut instructions = Instructions::default();
         instructions.append(&self.ins);
-        Ok(Some(instructions))
+        instructions
     }
 }

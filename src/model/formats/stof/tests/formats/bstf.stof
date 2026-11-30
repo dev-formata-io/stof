@@ -106,3 +106,30 @@ fn bstf_reimport_copies() {
     copy.inner.x = 2;
     assert_eq(original.inner.x, 1);
 }
+
+
+// A document compiled by Stof 0.12.0, before values and calls were redesigned: it has to load and run the same.
+import './compat-0.12.bstf' as self.Compat;
+
+#[test]
+/// BSTF written by an earlier Stof loads unchanged: every kind of value, a typed field, nested objects, and functions
+/// (with a default parameter) that still run.
+fn loads_bstf_from_0_12() {
+    const c = self.Compat;
+    assert_eq(c.note as str, '<greeting>hello<inner>nested</inner></greeting>');
+    assert_eq(c.version, 1.2.3-rc.1+build.5);
+    assert_eq(c.plain_version, 0.12.0);
+    assert_eq(c.nums, [1, 2.5, 3km, -4]);
+    assert_eq(c.pair, (1, 'two'));
+    assert_eq(c.lookup.get('b'), [2, 3]);
+    assert_eq(c.tags.len(), 2);
+    assert_eq(c.bytes as str, 'stof');
+    assert_eq(c.count, 7);
+    assert_eq(typename c.count, 'int');
+    assert(c.flag);
+    assert_null(c.nothing);
+    assert_eq(c.nested.deeper.value, 'down here');
+    assert_eq(c.twice(21), 42);
+    assert_eq(c.greet(), 'hello world');
+    assert_eq(c.greet('stof'), 'hello stof');
+}

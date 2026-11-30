@@ -755,7 +755,7 @@ impl Instruction for HttpIns {
                 let mut query = None;
                 let mut max = env.max_memory; // by default, the call's memory limit
                 if let Some(max_var) = env.stack.pop() {
-                    match max_var.val.read().deref() {
+                    match max_var.read().deref() {
                         Val::Void |
                         Val::Null => {},
                         Val::Num(num) => {
@@ -769,7 +769,7 @@ impl Instruction for HttpIns {
                     }
                 }
                 if let Some(bearer_var) = env.stack.pop() {
-                    match bearer_var.val.read().deref() {
+                    match bearer_var.read().deref() {
                         Val::Void |
                         Val::Null => {
                             // leave empty
@@ -783,7 +783,7 @@ impl Instruction for HttpIns {
                     }
                 }
                 if let Some(query_var) = env.stack.pop() {
-                    match query_var.val.read().deref() {
+                    match query_var.read().deref() {
                         Val::Void |
                         Val::Null => {
                             // leave empty
@@ -803,7 +803,7 @@ impl Instruction for HttpIns {
                     }
                 }
                 if let Some(timeout_var) = env.stack.pop() {
-                    match timeout_var.val.read().deref() {
+                    match timeout_var.read().deref() {
                         Val::Void |
                         Val::Null => {
                             // leave empty
@@ -819,7 +819,7 @@ impl Instruction for HttpIns {
                     }
                 }
                 if let Some(headers_var) = env.stack.pop() {
-                    match headers_var.val.read().deref() {
+                    match headers_var.read().deref() {
                         Val::Void |
                         Val::Null => {
                             // leave empty
@@ -840,7 +840,7 @@ impl Instruction for HttpIns {
                     }
                 }
                 if let Some(body_var) = env.stack.pop() {
-                    match body_var.val.read().deref() {
+                    match body_var.read().deref() {
                         Val::Void |
                         Val::Null => {
                             // leave empty
@@ -857,7 +857,7 @@ impl Instruction for HttpIns {
                     }
                 }
                 if let Some(method_var) = env.stack.pop() {
-                    match method_var.val.read().deref() {
+                    match method_var.read().deref() {
                         Val::Void |
                         Val::Null => {
                             // leave as GET
@@ -884,7 +884,7 @@ impl Instruction for HttpIns {
                     }
                 }
                 if let Some(url_var) = env.stack.pop() {
-                    match url_var.val.read().deref() {
+                    match url_var.read().deref() {
                         Val::Str(url_val) => {
                             url = url_val.to_string();
                         },
@@ -941,7 +941,7 @@ impl Instruction for HttpIns {
                     }
                 }
                 if let Some(response) = env.stack.pop() {
-                    match response.val.read().deref() {
+                    match response.read().deref() {
                         Val::Map(response) => {
                             let mut content_type = "stof".to_string();
                             if let Some(ctype) = response.get(&ValRef::new(Val::Str("content_type".into()))) {
@@ -971,7 +971,7 @@ impl Instruction for HttpIns {
             // Http.text(response: map) -> str
             Self::TextBody => {
                 if let Some(response) = env.stack.pop() {
-                    match response.val.read().deref() {
+                    match response.read().deref() {
                         Val::Map(response) => {
                             if let Some(body) = response.get(&ValRef::new(Val::Str("bytes".into()))) {
                                 match body.read().deref() {
@@ -1000,7 +1000,7 @@ impl Instruction for HttpIns {
             // Http.size(response: map) -> bytes
             Self::BodySize => {
                 if let Some(response) = env.stack.pop() {
-                    match response.val.read().deref() {
+                    match response.read().deref() {
                         Val::Map(response) => {
                             if let Some(body) = response.get(&ValRef::new(Val::Str("bytes".into()))) {
                                 match body.read().deref() {
@@ -1025,7 +1025,7 @@ impl Instruction for HttpIns {
             // Http.blob(response: map) -> blob
             Self::BlobBody => {
                 if let Some(response) = env.stack.pop() {
-                    match response.val.read().deref() {
+                    match response.read().deref() {
                         Val::Map(response) => {
                             if let Some(body) = response.get(&ValRef::new(Val::Str("bytes".into()))) {
                                 match body.read().deref() {
@@ -1050,7 +1050,7 @@ impl Instruction for HttpIns {
             // Http.success(response: map) -> bool
             Self::ResponseSuccess => {
                 if let Some(response_var) = env.stack.pop() {
-                    match response_var.val.read().deref() {
+                    match response_var.read().deref() {
                         Val::Map(response) => {
                             if let Some(status) = response.get(&ValRef::new(Val::Str("status".into()))) {
                                 match status.read().deref() {
@@ -1074,7 +1074,7 @@ impl Instruction for HttpIns {
             // Http.client_error(response: map) -> bool
             Self::ClientError => {
                 if let Some(response_var) = env.stack.pop() {
-                    match response_var.val.read().deref() {
+                    match response_var.read().deref() {
                         Val::Map(response) => {
                             if let Some(status) = response.get(&ValRef::new(Val::Str("status".into()))) {
                                 match status.read().deref() {
@@ -1098,7 +1098,7 @@ impl Instruction for HttpIns {
             // Http.server_error(response: map) -> bool
             Self::ServerError => {
                 if let Some(response_var) = env.stack.pop() {
-                    match response_var.val.read().deref() {
+                    match response_var.read().deref() {
                         Val::Map(response) => {
                             if let Some(status) = response.get(&ValRef::new(Val::Str("status".into()))) {
                                 match status.read().deref() {

@@ -1,0 +1,7 @@
+#[main] fn main() -> int {
+    const items = [];
+    for (let i = 0; i < 50000; i += 1) { items.push_back(i); }
+    const doubled = items.map((x: int): int => x * 2);
+    const evens = doubled.filter((x: int): bool => x % 4 == 0);
+    return evens.len();
+}

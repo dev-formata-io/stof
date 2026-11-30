@@ -133,7 +133,7 @@ impl<'a> Readable<'a> {
                 if self.hidden(field, node) { continue; }
                 // objects in this value that can't be written inline go first, as objects of their own
                 let mut standalone = Vec::new();
-                self.standalone_in(&field.value.val.read(), node, &owned, &mut standalone);
+                self.standalone_in(&field.value.read(), node, &owned, &mut standalone);
                 for obj in standalone { self.loose_object(&obj, indent, &mut first); }
 
                 if !first && self.is_block(field, node) { self.out.push('\n'); }
@@ -224,11 +224,11 @@ impl<'a> Readable<'a> {
         let graph = self.graph;
         self.attributes(indent, &field.attributes, &[NOEXPORT_FIELD_ATTR.as_str()]); // not hidden: see hidden()
         let constant = if field.value.mutable { "" } else { "const " };
-        let val = field.value.val.read().deref().clone();
+        let val = field.value.read().deref().clone();
         if let Val::Obj(obj) = &val {
             if obj.node(graph).and_then(|o| o.parent.clone()).as_ref() == Some(node) && !self.seen.contains(obj) {
                 self.seen.insert(obj.clone());
-                let declared = field.value.vtype.as_ref().filter(|t| !matches!(t, Type::Void)).map(|t| type_text(t, graph));
+                let declared = field.value.vtype.as_deref().filter(|t| !matches!(t, Type::Void)).map(|t| type_text(t, graph));
                 let is_type = field.attributes.contains_key(PROTOTYPE_TYPE_ATTR.as_str()) || field.attributes.contains_key(PROTOTYPE_EXTENDS_ATTR.as_str());
                 let typename = declared.or_else(|| if is_type { None } else { self.prototype_name(obj) });
                 let prefix = typename.map(|t| format!("{t} ")).unwrap_or_default();
@@ -243,7 +243,7 @@ impl<'a> Readable<'a> {
                 return;
             }
         }
-        let declared = field.value.vtype.as_ref().filter(|t| !matches!(t, Type::Void)).map(|t| format!("{} ", type_text(t, graph))).unwrap_or_default();
+        let declared = field.value.vtype.as_deref().filter(|t| !matches!(t, Type::Void)).map(|t| format!("{} ", type_text(t, graph))).unwrap_or_default();
         let value = self.value(&val, indent);
         self.line(indent, &format!("{constant}{declared}{}: {value}", name_text(name)));
     }
@@ -314,7 +314,7 @@ impl<'a> Readable<'a> {
                     out.push(obj.clone());
                 }
             },
-            Val::List(items) | Val::Tup(items) => for item in items { self.standalone_in(&item.read(), node, owned, out); },
+            Val::List(items) | Val::Tup(items) => for item in items.iter() { self.standalone_in(&item.read(), node, owned, out); },
             Val::Set(items) => for item in items { self.standalone_in(&item.read(), node, owned, out); },
             Val::Map(map) => for (k, v) in map { self.standalone_in(&k.read(), node, owned, out); self.standalone_in(&v.read(), node, owned, out); },
             _ => {},
@@ -330,8 +330,8 @@ impl<'a> Readable<'a> {
         for dref in o.data.values() {
             if graph.get_stof_data::<Prototype>(dref).is_some() { continue; }
             let Some(field) = graph.get_stof_data::<Field>(dref) else { return false; };
-            if !field.attributes.is_empty() || !field.value.mutable || field.value.vtype.as_ref().is_some_and(|t| !matches!(t, Type::Void)) { return false; }
-            if !self.plain_value(&field.value.val.read(), obj, depth) { return false; }
+            if !field.attributes.is_empty() || !field.value.mutable || field.value.vtype.as_deref().is_some_and(|t| !matches!(t, Type::Void)) { return false; }
+            if !self.plain_value(&field.value.read(), obj, depth) { return false; }
         }
         // nested objects must be the fields'
         o.children.iter().all(|child| o.data.values().any(|dref| graph.get_stof_data::<Field>(dref).and_then(|f| f.value.try_obj()).as_ref() == Some(child)))
@@ -452,7 +452,7 @@ impl<'a> Readable<'a> {
         let data: Vec<(String, DataRef)> = o.data.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         for (name, dref) in data {
             let Some(field) = graph.get_stof_data::<Field>(&dref) else { continue; };
-            let value = field.value.val.read().deref().clone();
+            let value = field.value.read().deref().clone();
             let text = self.value(&value, &inner);
             fields.push(format!("{}: {text}", name_text(&name)));
         }

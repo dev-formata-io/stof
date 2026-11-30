@@ -32,6 +32,17 @@ pub struct IfIns {
 #[typetag::serde(name = "IfIns")]
 impl Instruction for IfIns {
     fn exec(&self, _env: &mut ProcEnv, _graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        Ok(Some(self.expansion()))
+    }
+
+    fn expand_static(&self) -> Option<Vec<Arc<dyn Instruction>>> {
+        Some(self.expansion().instructions.into())
+    }
+}
+impl IfIns {
+    /// What this always expands into, whatever the process and graph: a frame holds these in its place
+    /// (see `Instruction::expand_static`).
+    fn expansion(&self) -> Instructions {
         let mut instructions = Instructions::with_capacity(self.if_ins.len() + self.el_ins.len() + 6);
         if let Some(test) = &self.if_test {
             instructions.push(test.clone());
@@ -45,7 +56,7 @@ impl Instruction for IfIns {
         instructions.push(Arc::new(Base::Tag(else_tag)));
         instructions.append(&self.el_ins);
         instructions.push(Arc::new(Base::Tag(if_tag)));
-        Ok(Some(instructions))
+        instructions
     }
 }
 

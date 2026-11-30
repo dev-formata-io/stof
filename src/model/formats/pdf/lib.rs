@@ -109,7 +109,7 @@ impl Instruction for PdfIns {
                                 let mut map = OrdMap::default();
 
                                 map.insert(ValRef::new(Val::Str("content".into())), ValRef::new(Val::Blob(Bytes::copy_from_slice(image.content))));
-                                map.insert(ValRef::new(Val::Str("id".into())), ValRef::new(Val::Tup(vector![ValRef::new(Val::from(image.id.0)), ValRef::new(Val::from(image.id.1))])));
+                                map.insert(ValRef::new(Val::Str("id".into())), ValRef::new(Val::Tup(Box::new(vector![ValRef::new(Val::from(image.id.0)), ValRef::new(Val::from(image.id.1))]))));
                                 map.insert(ValRef::new(Val::Str("width".into())), ValRef::new(Val::from(image.width)));
                                 map.insert(ValRef::new(Val::Str("height".into())), ValRef::new(Val::from(image.height)));
                                 if let Some(color_space) = image.color_space {
@@ -118,7 +118,7 @@ impl Instruction for PdfIns {
 
                                 list.push_back(ValRef::new(Val::Map(map)));
                             }
-                            env.stack.push(Variable::val(Val::List(list)));
+                            env.stack.push(Variable::val(Val::List(Box::new(list))));
                             return Ok(None);
                         }
                     }

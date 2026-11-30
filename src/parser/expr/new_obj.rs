@@ -17,13 +17,14 @@
 use std::sync::Arc;
 use arcstr::ArcStr;
 use nom::{branch::alt, bytes::complete::tag, character::complete::{char, multispace0, multispace1}, combinator::{map, opt}, multi::many0, sequence::{delimited, pair, preceded, terminated}, IResult, Parser};
+use crate::parser::ident::keyword;
 use crate::{parser::{doc::StofParseError, expr::expr, ident::ident, string::{double_string, single_string}, types::parse_type, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{block::Block, new_obj::NewObjIns, Base, DUPLICATE, NEW_CONSTRUCTORS, POP_NEW, PUSH_NEW}, Type}};
 
 
 /// Create a new object expression.
 pub fn new_obj_expr(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofParseError> {
     let (input, _) = whitespace(input)?;
-    let (input, _) = tag("new").parse(input)?;
+    let (input, _) = keyword("new").parse(input)?;
     let (input, cast_type) = opt(delimited(multispace0, parse_type, multispace0)).parse(input)?;
     let (input, fields) = delimited(preceded(multispace0, char('{')), obj_fields, preceded(whitespace, char('}'))).parse(input)?;
     let (input, on_expr) = opt(preceded(multispace0, preceded(tag("on"), expr))).parse(input)?;

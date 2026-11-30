@@ -159,10 +159,10 @@ pub(super) fn run_instructions(graph: &mut Graph, obj: &NodeRef, context: Option
             RunAction::Value(value) => {
                 match value {
                     Val::List(items) => {
-                        for item in items { push_value_step(&mut instructions, item.read().deref(), &arguments, &oself); }
+                        for item in items.iter() { push_value_step(&mut instructions, item.read().deref(), &arguments, &oself); }
                     },
                     Val::Tup(items) => {
-                        for item in items { push_value_step(&mut instructions, item.read().deref(), &arguments, &oself); }
+                        for item in items.iter() { push_value_step(&mut instructions, item.read().deref(), &arguments, &oself); }
                     },
                     Val::Set(items) => {
                         for item in items { push_value_step(&mut instructions, item.read().deref(), &arguments, &oself); }
@@ -205,7 +205,7 @@ fn run_options(graph: &Graph, obj: &NodeRef, mode: Option<Val>, steps: Option<Va
         None => None,
         Some(Val::List(names)) => {
             let mut step_names = Vec::new();
-            for name in names {
+            for name in *names {
                 match name.read().deref() {
                     Val::Str(name) => step_names.push(name.to_string()),
                     _ => return Err(Error::Custom("run steps must be a list of step names (strings)".into())),
@@ -227,7 +227,7 @@ fn level_run_steps(graph: &mut Graph, node: &NodeRef, from_prototype: bool) -> V
     for (data_name, dref) in &object.data {
         let (attr, action) = if let Some(field) = graph.get_stof_data::<Field>(dref) {
             match field.attributes.get("run") {
-                Some(attr) => (attr, RunAction::Value(field.value.val.read().clone())),
+                Some(attr) => (attr, RunAction::Value(field.value.get())),
                 None => continue,
             }
         } else if let Some(func) = graph.get_stof_data::<Func>(dref) {
@@ -268,7 +268,7 @@ fn step_arguments(args: &Option<ValRef<Val>>) -> Vector<Arc<dyn Instruction>> {
     let mut arguments: Vector<Arc<dyn Instruction>> = vector![];
     if let Some(args) = args {
         if let Val::List(args) = args.read().deref() {
-            for arg in args {
+            for arg in args.iter() {
                 arguments.push_back(Arc::new(Base::Variable(Variable::refval(arg.clone()))));
             }
         }
@@ -282,7 +282,7 @@ fn step_arguments(args: &Option<ValRef<Val>>) -> Vector<Arc<dyn Instruction>> {
 fn call_func(func: FnRef, args: Vector<Arc<dyn Instruction>>, oself: Option<Arc<dyn Instruction>>) -> Arc<dyn Instruction> {
     Arc::new(EmptyIns {
         ins: Arc::new(Block { ins: imbl::vector![
-            Arc::new(FuncCall { func: Some(func), search: None, stack: false, as_ref: false, cnull: false, args, oself }) as Arc<dyn Instruction>,
+            Arc::new(FuncCall { func: Some(func), search: None, stack: false, as_ref: false, cnull: false, args, oself, site: Default::default() }) as Arc<dyn Instruction>,
             AWAIT.clone(),
         ] })
     })

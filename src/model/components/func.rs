@@ -14,12 +14,12 @@
 // limitations under the License.
 //
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use arcstr::{literal, ArcStr};
 use imbl::Vector;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use crate::{parser::source::SrcLoc, model::{DataRef, Graph, NodeRef, SId, SPath, StofData}, runtime::{instruction::{Instruction, Instructions}, Type, Val}};
+use crate::{parser::source::SrcLoc, model::{DataRef, Graph, NodeRef, SId, SPath, StofData}, runtime::{instruction::{flatten, Instruction, Instructions}, instructions::{Base, CALL_RETURN_TAG}, Type, Val}};
 
 
 /// Attribute used to denote a main function.
@@ -77,6 +77,21 @@ pub struct Func {
     /// never stored in documents (None captures every visible variable).
     #[serde(skip)]
     pub capture_names: Option<Arc<Vec<String>>>,
+
+    /// The instructions, flattened once on the first call and shared by every call after (see `body`). Never
+    /// stored in documents.
+    #[serde(skip)]
+    pub flat: OnceLock<Arc<dyn Instruction>>,
+
+    /// How a call binds each parameter (its cast, then its declaration), made on the first call and shared by every
+    /// call after (see `binds`). Never stored in documents.
+    #[serde(skip)]
+    pub param_binds: OnceLock<Arc<Vec<(Arc<dyn Instruction>, Arc<dyn Instruction>)>>>,
+
+    /// What runs after a call's body (see `epilogue`), made on the first call and shared by every call after. Never
+    /// stored in documents.
+    #[serde(skip)]
+    pub call_end: OnceLock<Arc<Vec<Arc<dyn Instruction>>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +136,44 @@ pub struct Param {
 }
 
 impl Func {
+    /// Each parameter's cast and declaration for a call (see `param_binds`).
+    pub fn binds(&self) -> Arc<Vec<(Arc<dyn Instruction>, Arc<dyn Instruction>)>> {
+        self.param_binds.get_or_init(|| Arc::new(self.params.iter().map(|param| (
+            Arc::new(Base::Cast(param.param_type.clone())) as Arc<dyn Instruction>,
+            Arc::new(Base::DeclareVar(ArcStr::from(param.name.as_ref()), param.param_type.clone().into())) as Arc<dyn Instruction>, // these must keep their type
+        )).collect())).clone()
+    }
+
+    /// The function's body as one instruction that runs it as a frame (Base::Run): its instructions flattened on the
+    /// first call (see `instruction::flatten`), then shared, so a call never copies or expands them again.
+    pub fn body(&self) -> Arc<dyn Instruction> {
+        self.flat.get_or_init(|| Arc::new(Base::Run(Arc::new(flatten(self.instructions.iter().cloned()))))).clone()
+    }
+
+    /// What runs after a call's body, the same for every call (what differs per call is in its call record, see
+    /// `CallIns`): the tag a `return` goes to, the check that the body left one value (or none), the cast to the
+    /// return type, then putting back the stacks the call changed.
+    pub fn epilogue(&self) -> Arc<Vec<Arc<dyn Instruction>>> {
+        self.call_end.get_or_init(|| {
+            let mut end: Vec<Arc<dyn Instruction>> = Vec::with_capacity(6);
+            end.push(Arc::new(Base::Tag(CALL_RETURN_TAG)));
+            end.push(Arc::new(Base::ValidateFuncRet));
+            if !self.return_type.empty() { end.push(Arc::new(Base::Cast(self.return_type.clone()))); }
+            end.push(Arc::new(Base::FinishScopes));
+            end.push(Arc::new(Base::ExitCall));
+            end.push(Arc::new(Base::FinishSelf));
+            Arc::new(end)
+        }).clone()
+    }
+
+    /// The function's body as the list a frame runs (see `body`).
+    pub fn body_code(&self) -> Arc<Vec<Arc<dyn Instruction>>> {
+        match self.body().as_dyn_any().downcast_ref::<Base>() {
+            Some(Base::Run(code)) => code.clone(),
+            _ => Arc::new(Vec::new()), // body() is always a Run
+        }
+    }
+
     /// Create a new function.
     pub fn new(params: Params, return_type: Type, instructions: Instructions, attrs: Option<FxHashMap<String, Val>>) -> Self {
         let mut attributes = FxHashMap::default();
@@ -135,6 +188,9 @@ impl Func {
             src: None,
             source: None,
             capture_names: None,
+            flat: OnceLock::new(),
+            param_binds: OnceLock::new(),
+            call_end: OnceLock::new(),
         }
     }
 

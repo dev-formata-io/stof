@@ -36,6 +36,7 @@ pub fn insert_set_lib(graph: &mut Graph) {
     graph.insert_libfunc(set_any());
     graph.insert_libfunc(set_len());
     graph.insert_libfunc(set_at());
+    graph.insert_libfunc(super::renamed(set_at(), "get", "# Set::get(set: set, index: int) -> unknown\nThe value at an index, in the set's order (`set[i]` calls this), optionally by reference: the same as `at`, which a `for` loop calls.\n```rust\nconst s = {3, 1, 2};\nassert_eq(s[0], 1); // Set::get(s, 0)\n```"));
     graph.insert_libfunc(set_pop_first());
     graph.insert_libfunc(set_pop_last());
     graph.insert_libfunc(set_remove());

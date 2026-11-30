@@ -100,9 +100,10 @@ pub(self) fn var_func(input: &str, chained: bool, as_ref: bool, check_null: bool
             cnull: check_null,
             stack: chained,
             func: None,
-            search: Some("at".into()),
+            search: Some("get".into()), // indexing is `get` (a loop's `at` is by position)
             args: idx.into_iter().collect(),
             oself: None,
+            site: Default::default(),
         })));
     }
 
@@ -119,6 +120,7 @@ pub(self) fn var_func(input: &str, chained: bool, as_ref: bool, check_null: bool
                     search: Some(format!("{lib}::{func}").into()),
                     args: args.into_iter().collect(),
                     oself: None,
+                    site: Default::default(),
                 })));
             }
         }
@@ -132,11 +134,11 @@ pub(self) fn var_func(input: &str, chained: bool, as_ref: bool, check_null: bool
     // Optional call arguments portion is next
     let (mut input, mut call) = opt(call_expr).parse(input)?;
 
-    // Optional index expr if call expr fails (Ex. "self.hello[5]" -> "self.hello.at(5)")
+    // Optional index expr if call expr fails (Ex. "self.hello[5]" -> "self.hello.get(5)")
     if call.is_none() {
         let (inner, idx) = opt(index_expr).parse(input)?;
         if idx.is_some() {
-            path.push_str(".at");
+            path.push_str(".get");
             input = inner;
             call = idx;
         }
@@ -166,6 +168,7 @@ pub(self) fn var_func(input: &str, chained: bool, as_ref: bool, check_null: bool
             search: Some(path.into()),
             args: args.into_iter().collect(),
             oself: None,
+            site: Default::default(),
         })))
     } else {
         path = path.replace('?', "");
@@ -231,7 +234,8 @@ pub(self) fn named_arg(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofP
 
 
 /// Index expression.
-/// Gets transformed into an "at(args)" call.
+/// Gets transformed into a "get(args)" call: by key for a map or object (its own `get` function, if it has one), by
+/// position for a list, tuple, string, and the like.
 pub(self) fn index_expr(input: &str) -> IResult<&str, Vec<Arc<dyn Instruction>>, StofParseError> {
     delimited(
         char('['),

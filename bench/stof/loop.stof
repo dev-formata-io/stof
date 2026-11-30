@@ -1,0 +1,5 @@
+#[main] fn main() -> int {
+    let total = 0;
+    for (let i = 0; i < 1000000; i += 1) { total += (i * 2) % 7; }
+    return total;
+}

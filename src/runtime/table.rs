@@ -15,9 +15,10 @@
 //
 
 use std::sync::Arc;
+use arcstr::ArcStr;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use crate::{model::{DataRef, Graph, NodeRef}, runtime::{Error, Val, Variable}};
+use crate::{model::{DataRef, Graph, NodeRef}, runtime::{Error, Val, ValRef, Variable}};
 
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -53,8 +54,8 @@ impl SymbolTable {
 
     /// The variables an arrow function captures where it's evaluated: the ones visible from here, closest first, the
     /// same way `get` finds them (an arrow inside an arrow captures what the outer one captured). Only `names` when
-    /// given (the names the arrow's body uses), otherwise all of them. The variables are marked shared, so they and
-    /// the arrow keep seeing the same value when either assigns to it.
+    /// given (the names the arrow's body uses), otherwise all of them. The variables are put in boxes, so they and
+    /// the arrow keep seeing the same value when either assigns to it (see Variable::box_up).
     pub fn capture(&mut self, names: Option<&[String]>) -> FxHashMap<String, Variable> {
         let start = self.visible_start();
         let mut vars = FxHashMap::default();
@@ -62,8 +63,8 @@ impl SymbolTable {
             Some(names) => {
                 for name in names {
                     for scope in self.scopes[start..].iter_mut().rev() {
-                        if let Some(var) = scope.variables.get_mut(name) {
-                            var.shared = true;
+                        if let Some(var) = scope.get_mut(name) {
+                            var.box_up();
                             vars.insert(name.clone(), var.clone());
                             break;
                         }
@@ -83,8 +84,8 @@ impl SymbolTable {
                         }
                     }
                     for (name, var) in scope.variables.iter_mut() {
-                        var.shared = true;
-                        vars.insert(name.clone(), var.clone());
+                        var.box_up();
+                        vars.insert(name.to_string(), var.clone());
                     }
                 }
             },
@@ -155,7 +156,7 @@ impl SymbolTable {
     #[inline]
     /// Insert a variable into this scope.
     /// Will create a new scope if one doesn't exist.
-    pub fn insert(&mut self, name: impl ToString, var: Variable) {
+    pub fn insert(&mut self, name: impl Into<ArcStr>, var: Variable) {
         if self.scopes.is_empty() { self.push(); }
         self.scopes.last_mut().unwrap().insert(name, var);
     }
@@ -184,6 +185,39 @@ impl SymbolTable {
             // an arrow call's scope: what the arrow captured, before the caller's variables
             if let Some(var) = scope.captured.as_ref().and_then(|captured| captured.get(name)) {
                 return Some(var);
+            }
+        }
+        None
+    }
+
+    /// Load a variable onto the stack (see Variable::load): the closest by this name, or what an arrow captured.
+    /// A reference (`&x`) moves a value the variable holds itself into a shared cell, so it needs the variable mutably.
+    pub fn load(&mut self, name: impl AsRef<str>, by_ref: bool) -> Option<Variable> {
+        let name = name.as_ref();
+        let start = self.visible_start();
+        for scope in self.scopes[start..].iter_mut().rev() {
+            if let Some(var) = scope.get_mut(name) {
+                return Some(var.load(by_ref));
+            }
+            // an arrow call's scope: what the arrow captured (always in shared cells), before the caller's variables
+            if let Some(var) = scope.captured.as_ref().and_then(|captured| captured.get(name)) {
+                return Some(var.stack_var(by_ref));
+            }
+        }
+        None
+    }
+
+    /// A variable's shared cell (Ex. a method's receiver, which library functions can change in place), moving a
+    /// value the variable holds itself into one first.
+    pub fn share(&mut self, name: impl AsRef<str>) -> Option<ValRef<Val>> {
+        let name = name.as_ref();
+        let start = self.visible_start();
+        for scope in self.scopes[start..].iter_mut().rev() {
+            if let Some(var) = scope.get_mut(name) {
+                return Some(var.share());
+            }
+            if let Some(var) = scope.captured.as_ref().and_then(|captured| captured.get(name)) {
+                return Some(var.cell());
             }
         }
         None
@@ -229,7 +263,8 @@ impl SymbolTable {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 /// Symbol table scope.
 pub struct Scope {
-    variables: FxHashMap<String, Variable>,
+    /// A scope holds few variables: a short list, searched newest first, sharing each declaration's name.
+    variables: Vec<(ArcStr, Variable)>,
 
     /// Function scope: lookups stop here (no dynamic scoping into the caller).
     #[serde(default)]
@@ -249,8 +284,8 @@ impl Scope {
     fn owned(&self) -> Vec<Val> {
         let mut vals = Vec::new();
         for name in self.using.iter().rev() {
-            if let Some(var) = self.variables.get(name) {
-                let val = var.val.read().clone();
+            if let Some(var) = self.get(name) {
+                let val = var.get();
                 match &val {
                     Val::Obj(_) | Val::Fn(_) | Val::Data(_) => vals.push(val),
                     _ => {}
@@ -263,31 +298,45 @@ impl Scope {
     #[inline(always)]
     /// Has a variable with this name?
     pub fn has(&self, name: impl AsRef<str>) -> bool {
-        self.variables.contains_key(name.as_ref())
+        self.index(name.as_ref()).is_some()
+    }
+
+    #[inline(always)]
+    /// Where a variable with this name is in this scope.
+    fn index(&self, name: &str) -> Option<usize> {
+        self.variables.iter().rposition(|(held, _)| held.as_str() == name)
     }
     
     #[inline(always)]
     /// Insert a variable.
-    pub fn insert(&mut self, name: impl ToString, var: Variable) {
-        self.variables.insert(name.to_string(), var);
+    pub fn insert(&mut self, name: impl Into<ArcStr>, var: Variable) {
+        let name = name.into();
+        let var = var.settled();
+        match self.index(&name) {
+            Some(index) => self.variables[index].1 = var,
+            None => self.variables.push((name, var)),
+        }
     }
 
     #[inline(always)]
     /// Remove a variable.
     pub fn remove(&mut self, name: impl AsRef<str>) -> Option<Variable> {
-        self.variables.remove(name.as_ref())
+        let index = self.index(name.as_ref())?;
+        Some(self.variables.remove(index).1)
     }
 
     #[inline(always)]
     /// Get a variable.
     pub fn get(&self, name: impl AsRef<str>) -> Option<&Variable> {
-        self.variables.get(name.as_ref())
+        let index = self.index(name.as_ref())?;
+        Some(&self.variables[index].1)
     }
 
     #[inline(always)]
     /// Get a mutable variable.
     pub fn get_mut(&mut self, name: impl AsRef<str>) -> Option<&mut Variable> {
-        self.variables.get_mut(name.as_ref())
+        let index = self.index(name.as_ref())?;
+        Some(&mut self.variables[index].1)
     }
 
     #[inline]
@@ -303,29 +352,11 @@ impl Scope {
 
     /// Garbage collect variables in this symbol table that reference a node.
     pub fn gc_node(&mut self, node: &NodeRef) {
-        let mut to_remove = Vec::new();
-        for (name, var) in &self.variables {
-            if let Some(nref) = var.try_obj() {
-                if &nref == node {
-                    to_remove.push(name.clone());
-                }
-            }
-        }
-        for name in to_remove {
-            self.variables.remove(&name);
-        }
+        self.variables.retain(|(_, var)| var.try_obj().as_ref() != Some(node));
     }
 
     /// Garbage collect variables in this symbol table that reference data.
     pub fn gc_data(&mut self, data: &DataRef) {
-        let mut to_remove = Vec::new();
-        for (name, var) in &self.variables {
-            if var.is_data_ref(data) {
-                to_remove.push(name.clone());
-            }
-        }
-        for name in to_remove {
-            self.variables.remove(&name);
-        }
+        self.variables.retain(|(_, var)| !var.is_data_ref(data));
     }
 }

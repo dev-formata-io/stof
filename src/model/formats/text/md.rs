@@ -89,13 +89,13 @@ impl Instruction for MdIns {
         match self {
             Self::Html => {
                 if let Some(var) = env.stack.pop() {
-                    let md = var.val.read().print(&graph);
+                    let md = var.read().print(&graph);
                     env.stack.push(Variable::val(Val::Str(to_html(&md).into())));
                 }
             },
             Self::Json => {
                 if let Some(var) = env.stack.pop() {
-                    let md = var.val.read().print(&graph);
+                    let md = var.read().print(&graph);
                     let options = ParseOptions::default();
                     if let Ok(ast) = to_mdast(&md, &options) {
                         if let Ok(mut value) = serde_json::to_value(&ast) {

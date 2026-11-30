@@ -54,17 +54,17 @@ impl Instruction for SealIns {
 
         let mut options = SealOptions::default();
         if matches!(self, Self::Seal) {
-            let calls = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
-            let time = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
-            let libs = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
-            let hosts = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
-            let reads = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
-            options.removable = env.stack.pop().map(|var| var.val.read().truthy()).unwrap_or(false);
+            let calls = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+            let time = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+            let libs = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+            let hosts = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+            let reads = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+            options.removable = env.stack.pop().map(|var| var.read().truthy()).unwrap_or(false);
             options.hosts = match hosts {
                 Val::Null | Val::Void => None,
                 Val::List(items) => {
                     let mut hosts = Vec::new();
-                    for item in items {
+                    for item in *items {
                         match &*item.read() {
                             Val::Str(host) => hosts.push(host.to_string()),
                             _ => return Err(Error::Sealed("seal hosts must be a list of host names (Ex. ['api.example.com'])".into())),
@@ -78,7 +78,7 @@ impl Instruction for SealIns {
                 Val::Null | Val::Void => None,
                 Val::List(items) => {
                     let mut libs = Vec::new();
-                    for item in items {
+                    for item in *items {
                         match &*item.read() {
                             Val::Str(lib) => libs.push(lib.to_string()),
                             _ => return Err(Error::Sealed("seal libs must be a list of library names (Ex. ['Str', 'Http'])".into())),
@@ -101,7 +101,7 @@ impl Instruction for SealIns {
                 Val::Null | Val::Void => None,
                 Val::List(items) => {
                     let mut calls = Vec::new();
-                    for item in items {
+                    for item in *items {
                         match &*item.read() {
                             Val::Fn(func) => calls.push(func.dref.clone()),
                             Val::Str(path) => calls.extend(graph.seal_calls(&[path.to_string()])?),
@@ -117,7 +117,7 @@ impl Instruction for SealIns {
                 Val::Null | Val::Void => None,
                 Val::List(items) => {
                     let mut reads = Vec::new();
-                    for item in items {
+                    for item in *items {
                         match &*item.read() {
                             Val::Obj(nref) => match nref.node_path(graph, true) {
                                 Some(path) => reads.push(path.join(".")),
@@ -132,7 +132,7 @@ impl Instruction for SealIns {
                 _ => return Err(Error::Sealed("seal reads must be a list of objects or paths (Ex. [self.inputs, <Helpers>])".into())),
             };
         }
-        options.fields = env.stack.pop().map(|var| var.val.read().truthy()).unwrap_or(false);
+        options.fields = env.stack.pop().map(|var| var.read().truthy()).unwrap_or(false);
         let target = env.stack.pop().and_then(|var| var.try_obj());
         let Some(node) = target else {
             return Err(Error::Sealed(format!("{} needs an object (Ex. self.rules, or a type: <Engine>)", if matches!(self, Self::Seal) { "seal" } else { "digest" })));

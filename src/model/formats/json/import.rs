@@ -65,7 +65,7 @@ pub(crate) fn parse_json_field_value(graph: &mut Graph, node: &NodeRef, value: V
         Value::Array(vals) => {
             let mut jf_arr = Vector::default();
             parse_json_array_values(graph, node, vals, &mut jf_arr);
-            Field::new(Variable::new(graph, true, Val::List(jf_arr), false), None)
+            Field::new(Variable::new(graph, true, Val::List(Box::new(jf_arr)), false), None)
         }
         Value::Object(_) => {
             // Parsing into an object that already has this object field: continue into it (merge)
@@ -113,7 +113,7 @@ pub(crate) fn parse_json_array_values(graph: &mut Graph, node: &NodeRef, vals: V
             Value::Array(vals) => {
                 let mut jf_arr = Vector::default();
                 parse_json_array_values(graph, node, vals, &mut jf_arr);
-                res.push_back(ValRef::new(Val::List(jf_arr)));
+                res.push_back(ValRef::new(Val::List(Box::new(jf_arr))));
             }
             Value::Object(_) => {
                 let id = SId::default();

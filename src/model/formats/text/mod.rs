@@ -57,7 +57,7 @@ impl Format for TextFormat {
         }
         if let Some(field_ref) = Field::direct_field(&graph, &exp_node, "text") {
             if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
-                Ok(field.value.val.read().print(graph))
+                Ok(field.value.read().print(graph))
             } else {
                 Ok("".into())
             }
@@ -107,7 +107,7 @@ impl Format for MdFormat {
         }
         if let Some(field_ref) = Field::direct_field(&graph, &exp_node, "md") {
             if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
-                Ok(field.value.val.read().print(graph))
+                Ok(field.value.read().print(graph))
             } else {
                 Ok("".into())
             }

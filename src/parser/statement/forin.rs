@@ -18,6 +18,7 @@ use std::sync::Arc;
 use arcstr::{literal, ArcStr};
 use imbl::{vector, Vector};
 use nom::{branch::alt, bytes::complete::tag, character::complete::{char, multispace0}, combinator::{map, opt}, sequence::{delimited, preceded, terminated}, IResult, Parser};
+use crate::parser::ident::keyword;
 use crate::{parser::statement::declare::{note_declared, pattern}, runtime::instructions::destructure::{DestructureIns, Pattern}, model::stof_std::COPY, parser::{doc::StofParseError, expr::expr, ident::ident, statement::{noscope_block, statement}, types::parse_type, whitespace::whitespace}, runtime::{instruction::{Instruction, Instructions}, instructions::{block::Block, call::FuncCall, nullcheck::NullcheckIns, ops::{Op, OpIns}, whiles::WhileIns, Base}, Num, NumT, Type, Val}};
 
 
@@ -28,7 +29,7 @@ pub fn for_in_loop(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, S
     let (input, _) = whitespace(input)?;
 
     let (input, loop_tag) = opt(terminated(preceded(char('^'), ident), multispace0)).parse(input)?;
-    let (input, inner) = preceded(terminated(tag("for"), multispace0), delimited(char('('), inner_loop, char(')'))).parse(input)?;
+    let (input, inner) = preceded(terminated(keyword("for"), multispace0), delimited(char('('), inner_loop, char(')'))).parse(input)?;
     for name in [inner.varname.as_str(), "iterable", "length", "index", "first", "last"] { note_declared(name); } // loop variables
     let (input, ins) = alt((
         noscope_block,
@@ -46,22 +47,22 @@ pub fn for_in_loop(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, S
     let last_var = literal!("last");
     {
         declare_instructions.push(inner.expr);
-        declare_instructions.push(Arc::new(Base::DeclareConstVar(literal!("iterable"), Type::Void)));
+        declare_instructions.push(Arc::new(Base::DeclareConstVar(literal!("iterable"), Arc::new(Type::Void))));
         
         declare_instructions.push(Arc::new(NullcheckIns::new(
-            Arc::new(FuncCall { func: None, search: Some(literal!("iterable.len")), stack: false, args: vector![], as_ref: false, cnull: true, oself: None, }),
+            Arc::new(FuncCall { func: None, search: Some(literal!("iterable.len")), stack: false, args: vector![], as_ref: false, cnull: true, oself: None, site: Default::default() }),
             Arc::new(Base::Literal(Val::Num(Num::Int(0)))),
         )));
         declare_instructions.push(COPY.clone()); // make sure the length is not a reference
-        declare_instructions.push(Arc::new(Base::DeclareConstVar(length_var.clone(), Type::Void)));
+        declare_instructions.push(Arc::new(Base::DeclareConstVar(length_var.clone(), Arc::new(Type::Void))));
 
         declare_instructions.push(Arc::new(Base::Literal(Val::Num(Num::Int(0)))));
-        declare_instructions.push(Arc::new(Base::DeclareVar(index_var.clone(), Type::Num(NumT::Int))));
+        declare_instructions.push(Arc::new(Base::DeclareVar(index_var.clone(), Arc::new(Type::Num(NumT::Int)))));
 
         declare_instructions.push(Arc::new(Base::Literal(Val::Bool(true))));
-        declare_instructions.push(Arc::new(Base::DeclareVar(first_var.clone(), Type::Bool)));
+        declare_instructions.push(Arc::new(Base::DeclareVar(first_var.clone(), Arc::new(Type::Bool))));
         declare_instructions.push(Arc::new(Base::Literal(Val::Bool(false))));
-        declare_instructions.push(Arc::new(Base::DeclareVar(last_var.clone(), Type::Bool)));
+        declare_instructions.push(Arc::new(Base::DeclareVar(last_var.clone(), Arc::new(Type::Bool))));
     }
 
     // Test instruction
@@ -113,6 +114,7 @@ pub fn for_in_loop(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, S
         as_ref: inner.as_ref,
         cnull: true,
         oself: None,
+        site: Default::default(),
     }));
 
     if !vartype.empty() { // cast to the right type
@@ -121,9 +123,9 @@ pub fn for_in_loop(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, S
     if let Some(pattern) = inner.pattern {
         inner_instructions.push(Arc::new(DestructureIns { pattern, is_const: inner.is_const }));
     } else if inner.is_const {
-        inner_instructions.push(Arc::new(Base::DeclareConstVar(inner.varname, vartype)));
+        inner_instructions.push(Arc::new(Base::DeclareConstVar(inner.varname, Arc::new(vartype))));
     } else {
-        inner_instructions.push(Arc::new(Base::DeclareVar(inner.varname, vartype)));
+        inner_instructions.push(Arc::new(Base::DeclareVar(inner.varname, Arc::new(vartype))));
     }
 
     inner_instructions.append(&ins);

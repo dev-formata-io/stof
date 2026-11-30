@@ -1,0 +1,6 @@
+acc: { total: 0  fn add(x: int) { self.total += x; } }
+#[main] fn main() -> int {
+    const acc = self.acc;
+    for (let i = 0; i < 1000000; i += 1) { acc.add(i); }
+    return acc.total;
+}

@@ -16,9 +16,9 @@
 
 use std::sync::Arc;
 use arcstr::ArcStr;
-use imbl::Vector;
+use imbl::{vector, Vector};
 use nom::{bytes::complete::tag, branch::alt, character::complete::{char, multispace0}, combinator::{not, recognize}, multi::separated_list1, sequence::{delimited, preceded, terminated}, IResult, Parser};
-use crate::{parser::statement::declare::{note_declared, note_assigned, note_used}, parser::{doc::StofParseError, expr::expr, ident::ident, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{assign::SetFieldIns, block::Block, empty::value_of, Base, BINARY_ADD, BINARY_BIT_AND, BINARY_BIT_OR, BINARY_BIT_SHIFT_LEFT, BINARY_BIT_SHIFT_RIGHT, BINARY_BIT_XOR, BINARY_DIVIDE, BINARY_MODULUS, BINARY_MULTIPLY, BINARY_SUBTRACT}}};
+use crate::{parser::statement::declare::{note_declared, note_assigned, note_used}, parser::{doc::StofParseError, expr::expr, ident::ident, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{assign::SetFieldIns, block::Block, call::FuncCall, empty::{value_of, EmptyIns}, ops::Op, Base}}};
 
 
 /// Assign statement.
@@ -45,6 +45,8 @@ pub fn assign(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofPa
 /// if `=` (not `==`) follows and the target ends in a field after a call or index, this is an assignment.
 /// The object is evaluated first, then the value, then the field is set on that object (created if needed).
 pub(crate) fn computed_target_assign<'a>(target: &Arc<dyn Instruction>, rest: &'a str) -> Option<IResult<&'a str, Vector<Arc<dyn Instruction>>, StofParseError>> {
+    if let Some(assignment) = index_assign(target, rest) { return Some(assignment); }
+
     // Ex. [call self.customer(id), load chained "type"]: the object steps, then the field path
     let block = target.as_dyn_any().downcast_ref::<Block>()?;
     if block.ins.len() < 2 { return None; }
@@ -72,6 +74,48 @@ pub(crate) fn computed_target_assign<'a>(target: &Arc<dyn Instruction>, rest: &'
 
 
 /// Assign a variable statement.
+/// `x[k] = v`: `x.set(k, v)`, as `x[k]` is `x.get(k)`, on a path (`l[1]` is `l.get(1)`) or on what's before it
+/// (`f()[1]`, `l[2][0]`). An object's own `set` function, if it has one, else its library's (List.set, Map.set, Obj.set).
+fn index_assign<'a>(target: &Arc<dyn Instruction>, rest: &'a str) -> Option<IResult<&'a str, Vector<Arc<dyn Instruction>>, StofParseError>> {
+    let mut collection: Vector<Arc<dyn Instruction>> = Vector::default();
+    let index_call = if let Some(call) = target.as_dyn_any().downcast_ref::<FuncCall>() {
+        let path = call.search.as_deref()?.strip_suffix(".get")?;
+        if call.stack || path.is_empty() { return None; }
+        collection.push_back(Arc::new(Base::LoadVariable(path.into(), false, false)));
+        call
+    } else {
+        let block = target.as_dyn_any().downcast_ref::<Block>()?;
+        let call = block.ins.last()?.as_dyn_any().downcast_ref::<FuncCall>()?;
+        if !call.stack || call.search.as_deref() != Some("get") { return None; }
+        collection = block.ins.clone();
+        collection.pop_back();
+        call
+    };
+    if index_call.as_ref || index_call.cnull || index_call.args.len() != 1 { return None; }
+    let parsed: IResult<&str, &str, StofParseError> = delimited(multispace0, recognize(terminated(char('='), not(char('=')))), multispace0).parse(rest);
+    let Ok((rest, _)) = parsed else { return None };
+    let index = index_call.args[0].clone();
+    Some((|| {
+        let (rest, value) = expr(rest)?;
+        let (rest, _) = preceded(multispace0, char(';')).parse(rest)?;
+        let mut call = Block::default();
+        call.ins = collection;
+        call.ins.push_back(Arc::new(FuncCall {
+            func: None,
+            search: Some("set".into()),
+            stack: true,
+            as_ref: false,
+            cnull: false,
+            args: vector![value_of(index), value_of(value)],
+            oself: None,
+            site: Default::default(),
+        }));
+        // what `set` returns isn't kept
+        Ok((rest, vector![Arc::new(EmptyIns { ins: Arc::new(call) }) as Arc<dyn Instruction>]))
+    })())
+}
+
+
 pub(self) fn assign_variable(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
     let (input, varname) = delimited(multispace0, recognize(separated_list1(char('.'), ident)), multispace0).parse(input)?;
     let (input, _) = terminated(char('='), multispace0).parse(input)?;
@@ -103,7 +147,7 @@ pub(self) fn add_assign_variable(input: &str) -> IResult<&str, Vector<Arc<dyn In
     // left to right: the variable, then the value, op, then set
     block.push_back(Arc::new(Base::LoadVariable(varname.clone(), false, false)) as Arc<dyn Instruction>);
     block.push_back(expr);
-    block.push_back(BINARY_ADD.clone());
+    block.push_back(Arc::new(Base::AssignOp(Op::Add)));
     block.push_back(Arc::new(Base::SetVariable(varname)));
     Ok((input, block))
 }
@@ -122,7 +166,7 @@ pub(self) fn sub_assign_variable(input: &str) -> IResult<&str, Vector<Arc<dyn In
     // left to right: the variable, then the value, op, then set
     block.push_back(Arc::new(Base::LoadVariable(varname.clone(), false, false)) as Arc<dyn Instruction>);
     block.push_back(expr);
-    block.push_back(BINARY_SUBTRACT.clone());
+    block.push_back(Arc::new(Base::AssignOp(Op::Sub)));
     block.push_back(Arc::new(Base::SetVariable(varname)));
     Ok((input, block))
 }
@@ -141,7 +185,7 @@ pub(self) fn mul_assign_variable(input: &str) -> IResult<&str, Vector<Arc<dyn In
     // left to right: the variable, then the value, op, then set
     block.push_back(Arc::new(Base::LoadVariable(varname.clone(), false, false)) as Arc<dyn Instruction>);
     block.push_back(expr);
-    block.push_back(BINARY_MULTIPLY.clone());
+    block.push_back(Arc::new(Base::AssignOp(Op::Mul)));
     block.push_back(Arc::new(Base::SetVariable(varname)));
     Ok((input, block))
 }
@@ -160,7 +204,7 @@ pub(self) fn div_assign_variable(input: &str) -> IResult<&str, Vector<Arc<dyn In
     // left to right: the variable, then the value, op, then set
     block.push_back(Arc::new(Base::LoadVariable(varname.clone(), false, false)) as Arc<dyn Instruction>);
     block.push_back(expr);
-    block.push_back(BINARY_DIVIDE.clone());
+    block.push_back(Arc::new(Base::AssignOp(Op::Div)));
     block.push_back(Arc::new(Base::SetVariable(varname)));
     Ok((input, block))
 }
@@ -179,7 +223,7 @@ pub(self) fn mod_assign_variable(input: &str) -> IResult<&str, Vector<Arc<dyn In
     // left to right: the variable, then the value, op, then set
     block.push_back(Arc::new(Base::LoadVariable(varname.clone(), false, false)) as Arc<dyn Instruction>);
     block.push_back(expr);
-    block.push_back(BINARY_MODULUS.clone());
+    block.push_back(Arc::new(Base::AssignOp(Op::Mod)));
     block.push_back(Arc::new(Base::SetVariable(varname)));
     Ok((input, block))
 }
@@ -198,7 +242,7 @@ pub(self) fn band_assign_variable(input: &str) -> IResult<&str, Vector<Arc<dyn I
     // left to right: the variable, then the value, op, then set
     block.push_back(Arc::new(Base::LoadVariable(varname.clone(), false, false)) as Arc<dyn Instruction>);
     block.push_back(expr);
-    block.push_back(BINARY_BIT_AND.clone());
+    block.push_back(Arc::new(Base::AssignOp(Op::BAND)));
     block.push_back(Arc::new(Base::SetVariable(varname)));
     Ok((input, block))
 }
@@ -217,7 +261,7 @@ pub(self) fn bor_assign_variable(input: &str) -> IResult<&str, Vector<Arc<dyn In
     // left to right: the variable, then the value, op, then set
     block.push_back(Arc::new(Base::LoadVariable(varname.clone(), false, false)) as Arc<dyn Instruction>);
     block.push_back(expr);
-    block.push_back(BINARY_BIT_OR.clone());
+    block.push_back(Arc::new(Base::AssignOp(Op::BOR)));
     block.push_back(Arc::new(Base::SetVariable(varname)));
     Ok((input, block))
 }
@@ -236,7 +280,7 @@ pub(self) fn bxor_assign_variable(input: &str) -> IResult<&str, Vector<Arc<dyn I
     // left to right: the variable, then the value, op, then set
     block.push_back(Arc::new(Base::LoadVariable(varname.clone(), false, false)) as Arc<dyn Instruction>);
     block.push_back(expr);
-    block.push_back(BINARY_BIT_XOR.clone());
+    block.push_back(Arc::new(Base::AssignOp(Op::BXOR)));
     block.push_back(Arc::new(Base::SetVariable(varname)));
     Ok((input, block))
 }
@@ -255,7 +299,7 @@ pub(self) fn bshl_assign_variable(input: &str) -> IResult<&str, Vector<Arc<dyn I
     // left to right: the variable, then the value, op, then set
     block.push_back(Arc::new(Base::LoadVariable(varname.clone(), false, false)) as Arc<dyn Instruction>);
     block.push_back(expr);
-    block.push_back(BINARY_BIT_SHIFT_LEFT.clone());
+    block.push_back(Arc::new(Base::AssignOp(Op::BSHL)));
     block.push_back(Arc::new(Base::SetVariable(varname)));
     Ok((input, block))
 }
@@ -274,7 +318,8 @@ pub(self) fn bshr_assign_variable(input: &str) -> IResult<&str, Vector<Arc<dyn I
     // left to right: the variable, then the value, op, then set
     block.push_back(Arc::new(Base::LoadVariable(varname.clone(), false, false)) as Arc<dyn Instruction>);
     block.push_back(expr);
-    block.push_back(BINARY_BIT_SHIFT_RIGHT.clone());
+    block.push_back(Arc::new(Base::AssignOp(Op::BSHR)));
     block.push_back(Arc::new(Base::SetVariable(varname)));
     Ok((input, block))
 }
+

@@ -115,11 +115,11 @@ impl Instruction for CallEach {
         };
         let Some(func_var) = env.stack.pop() else { return Err(fail()); };
         let Some(list_var) = env.stack.pop() else { return Err(fail()); };
-        let items = match list_var.val.read().deref() {
+        let items = match list_var.read().deref() {
             Val::List(items) => items.clone(),
             _ => return Err(fail()),
         };
-        let func = match func_var.val.read().deref() {
+        let func = match func_var.read().deref() {
             Val::Fn(dref) => dref.clone(),
             Val::Null | Val::Void if self.each == Each::Any => {
                 // any() without a function: does the list have values?
@@ -129,6 +129,12 @@ impl Instruction for CallEach {
             _ => return Err(fail()),
         };
 
+        // the result builds up on the stack as each call returns (one value there, not one per item: a long list
+        // would pass the stack's limit), starting from nothing found yet
+        env.stack.push(Variable::val(match self.each {
+            Each::Map | Each::Filter => Val::List(Box::new(Vector::new())),
+            Each::Any => Val::Bool(false),
+        }));
         let mut instructions = Instructions::default();
         for item in items.iter() {
             instructions.push(Arc::new(ValueIns { ins: Arc::new(FuncCall {
@@ -139,39 +145,94 @@ impl Instruction for CallEach {
                 cnull: false,
                 args: vector![Arc::new(Base::Variable(Variable::refval(item.clone()))) as Arc<dyn Instruction>],
                 oself: None,
+                site: Default::default(),
             }) }));
+            instructions.push(Arc::new(CollectEach { each: self.each, item: item.clone() }));
         }
-        instructions.push(Arc::new(CollectEach { each: self.each, items }));
         Ok(Some(instructions))
     }
 }
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-/// Collects the results of a CallEach (one value per item on the stack) into the list function's result.
-/// Only created while running, so the items aren't serialized.
+/// Adds one call's result (on top of the stack) to the list function's result under it: the value (map), the item
+/// it was called with when the result is truthy (filter), or whether any result was truthy (any).
+/// Only created while running, so the item isn't serialized.
 pub struct CollectEach {
     pub each: Each,
-    #[serde(skip)]
-    pub items: Vector<ValRef<Val>>,
+    #[serde(skip, default = "no_item")]
+    pub item: ValRef<Val>,
 }
+fn no_item() -> ValRef<Val> { ValRef::new(Val::Null) }
 #[typetag::serde(name = "ListCollectEach")]
 impl Instruction for CollectEach {
     fn exec(&self, env: &mut ProcEnv, _graph: &mut Graph) -> Result<Option<Instructions>, Error> {
-        let mut results = Vec::with_capacity(self.items.len());
-        for _ in 0..self.items.len() {
-            match env.stack.pop() {
-                Some(var) => results.push(var),
-                None => return Err(match self.each { Each::Map => Error::ListMap, Each::Filter => Error::ListFilter, Each::Any => Error::ListAny }),
+        let fail = || match self.each { Each::Map => Error::ListMap, Each::Filter => Error::ListFilter, Each::Any => Error::ListAny };
+        let Some(res) = env.stack.pop() else { return Err(fail()); };
+        let Some(acc) = env.stack.last_mut() else { return Err(fail()); };
+        let mut acc = acc.write();
+        match (self.each, &mut *acc) {
+            (Each::Map, Val::List(results)) => results.push_back(ValRef::new(res.read().deref().clone())),
+            (Each::Filter, Val::List(results)) => if res.truthy() { results.push_back(self.item.clone()); },
+            (Each::Any, Val::Bool(any)) => if res.truthy() { *any = true; },
+            _ => return Err(fail()),
+        }
+        Ok(None)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use imbl::Vector;
+    use crate::{model::{Func, Graph, Profile}, runtime::{Num, Val, ValRef, instruction::Instructions, instructions::Base, proc::{ProcEnv, ProcRes}}};
+    use super::{CallEach, Each};
+
+    /// Runs `each` with `func` (a function in the document) over 0..len on a process whose stack holds at most 64
+    /// values, and returns what's left on its stack.
+    fn run(each: Each, func: &str, len: i64) -> Vec<Val> {
+        let mut graph = Graph::default();
+        graph.parse_stof_src(r#"
+            fn double(x: int) -> int x * 2
+            fn even(x: int) -> bool x % 2 == 0
+            fn last(x: int) -> bool x == 199
+        "#, None, Profile::default()).unwrap();
+        let root = graph.ensure_main_root();
+        let func = Func::func_from_path(&graph, func, Some(root.clone())).expect("function");
+        let items: Vector<ValRef<Val>> = (0..len).map(|i| ValRef::new(Val::Num(Num::Int(i)))).collect();
+
+        let mut instructions = Instructions::default();
+        instructions.push(Arc::new(Base::Literal(Val::List(Box::new(items)))));
+        instructions.push(Arc::new(Base::Literal(Val::Fn(func.into()))));
+        instructions.push(Arc::new(CallEach { each }));
+        let mut env = ProcEnv::default();
+        env.max_stack_size = 64;
+        env.self_stack.push(root);
+        loop {
+            match instructions.exec(&mut env, &mut graph, 0).expect("runs within the stack limit") {
+                ProcRes::More => continue,
+                _ => break,
             }
         }
-        results.reverse();
-        let res = match self.each {
-            Each::Map => Val::List(results.into_iter().map(|var| ValRef::new(var.val.read().deref().clone())).collect()),
-            Each::Filter => Val::List(self.items.iter().zip(results).filter(|(_, res)| res.truthy()).map(|(item, _)| item.clone()).collect()),
-            Each::Any => Val::Bool(results.iter().any(|res| res.truthy())),
-        };
-        env.stack.push(Variable::val(res));
-        Ok(None)
+        env.stack.iter().map(|var| var.get()).collect()
+    }
+
+    #[test]
+    /// map, filter, and any over more items than the stack holds: each result goes into the list function's result as
+    /// its call returns (before, every result waited on the stack, and a long list overflowed it).
+    fn longer_than_the_stack() {
+        let mapped = run(Each::Map, "double", 200);
+        let Some(Val::List(mapped)) = mapped.last() else { panic!("map leaves a list") };
+        assert_eq!(mapped.len(), 200);
+        assert_eq!(mapped[199].read().clone(), Val::Num(Num::Int(398)));
+
+        let filtered = run(Each::Filter, "even", 200);
+        let Some(Val::List(filtered)) = filtered.last() else { panic!("filter leaves a list") };
+        assert_eq!(filtered.len(), 100);
+        assert_eq!(filtered[1].read().clone(), Val::Num(Num::Int(2)));
+
+        assert_eq!(run(Each::Any, "last", 200).last(), Some(&Val::Bool(true)));
+        assert_eq!(run(Each::Any, "last", 100).last(), Some(&Val::Bool(false)));
     }
 }

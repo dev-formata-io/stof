@@ -43,7 +43,7 @@ fn round_instructions(env: &ProcEnv, mut next: ComputedExport, calls: Vec<Comput
     next.keys = Vec::with_capacity(calls.len());
     for (i, call) in calls.into_iter().enumerate() {
         let oself: Option<Arc<dyn Instruction>> = if call.method { Some(Arc::new(Base::Literal(Val::Obj(call.obj.clone())))) } else { None };
-        instructions.push(Arc::new(ValueIns { ins: Arc::new(FuncCall { func: Some(call.func), search: None, stack: false, as_ref: false, cnull: false, args: Vector::default(), oself }) }));
+        instructions.push(Arc::new(ValueIns { ins: Arc::new(FuncCall { func: Some(call.func), search: None, stack: false, as_ref: false, cnull: false, args: Vector::default(), oself, site: Default::default() }) }));
         instructions.push(AWAIT.clone());
         instructions.push(Arc::new(Base::EnsureValue(base + i)));
         next.keys.push((call.obj, call.name));
@@ -73,7 +73,7 @@ impl Instruction for ComputedExport {
         let mut values = Vec::with_capacity(self.keys.len());
         for _ in 0..self.keys.len() {
             match env.stack.pop() {
-                Some(var) => values.push(var.val.read().deref().clone()),
+                Some(var) => values.push(var.read().deref().clone()),
                 None => return Err(Error::StdStringify("computed values missing from the stack".into())),
             }
         }

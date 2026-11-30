@@ -73,7 +73,7 @@ impl Instruction for PyLibFuncIns {
                         return Err(PyValueError::new_err(format!("{library}.{name}: expected {arg_count} arguments on the stack")));
                     }
                     let args = env.stack.split_off(env.stack.len() - *arg_count);
-                    let args: Vec<_> = args.into_iter().map(|arg| val_to_py(py, arg.val.read().clone())).collect();
+                    let args: Vec<_> = args.into_iter().map(|arg| val_to_py(py, arg.get())).collect();
                     match PyTuple::new(py, args) {
                         Ok(args) => py_func.call1(py, args),
                         Err(error) => Err(error),

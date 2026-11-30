@@ -62,8 +62,8 @@ fn json_value(graph: &Graph, val: Val) -> Value {
         Val::Blob(blob) => Value::from_iter(blob.into_iter()),
         Val::Fn(_dref) => Value::Null,
         Val::Data(_dref) => Value::Null, // TODO custom exports
-        Val::List(vals) => value_from_array(graph, vals),
-        Val::Tup(vals) => value_from_array(graph, vals),
+        Val::List(vals) => value_from_array(graph, *vals),
+        Val::Tup(vals) => value_from_array(graph, *vals),
         Val::Ver(..) => Value::String(val.to_string()),
         Val::Set(vals) => value_from_array(graph, vals.into_iter().collect()),
         Val::Obj(nref) => json_value_from_node(graph, &nref),

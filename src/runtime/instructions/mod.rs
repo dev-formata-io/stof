@@ -15,13 +15,13 @@
 //
 
 use std::{sync::Arc, time::Duration};
-use arcstr::ArcStr;
+use arcstr::{literal, ArcStr};
 use imbl::{vector, Vector};
 use lazy_static::lazy_static;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use crate::runtime::instructions::ops::Op;
-use crate::{model::{libraries::stof_std::StdIns, Field, Func, Graph, Prototype, SId, SPath, SELF_STR_KEYWORD, SUPER_STR_KEYWORD}, runtime::{instruction::{Instruction, Instructions}, instructions::call::FuncCall, proc::{ProcEnv, Process}, Error, Type, Val, Variable, WakeRef}};
+use crate::{model::{libraries::stof_std::StdIns, DataRef, Field, Func, Graph, NodeRef, Prototype, SId, SPath, SELF_STR_KEYWORD, SUPER_STR_KEYWORD}, runtime::{instruction::{Instruction, Instructions}, instructions::call::FuncCall, proc::{ProcEnv, Process}, Error, Type, Val, Variable, WakeRef}};
 
 pub mod call;
 pub mod block;
@@ -44,6 +44,14 @@ pub mod destructure;
 
 
 // static instructions for efficiency
+/// The tag a call started by CallIns returns to (the first instruction of its epilogue, see Func::epilogue). One name
+/// serves every function: a `return` goes to the nearest one below it, which is always its own call's.
+pub const CALL_RETURN_TAG: ArcStr = literal!("#return");
+
+lazy_static! {
+    /// The end of a call (see Base::ExitCall); its own block, as the one below is at the macro's recursion limit.
+    pub static ref EXIT_CALL: Arc<dyn Instruction> = Arc::new(Base::ExitCall);
+}
 lazy_static! {
     pub static ref SUSPEND: Arc<dyn Instruction> = Arc::new(Base::CtrlSuspend);
     pub static ref YIELD: Arc<dyn Instruction> = Arc::new(Base::CtrlYield);
@@ -233,8 +241,8 @@ pub enum Base {
     PopSymbolScope,
     PopSymbolScopeUntilDepth(usize),
 
-    DeclareVar(ArcStr, Type), // requires val on stack (optionally typed)
-    DeclareConstVar(ArcStr, Type), // requires val on stack (optionally typed)
+    DeclareVar(ArcStr, Arc<Type>), // requires val on stack (optionally typed); written as the type
+    DeclareConstVar(ArcStr, Arc<Type>), // requires val on stack (optionally typed)
     
     DropVariable(ArcStr), // removes from the st/graph
     LoadVariable(ArcStr, bool, bool), // loads st/graph to stack
@@ -307,6 +315,54 @@ pub enum Base {
     // A value is needed here: if the stack is back to this size (Ex. a call to a function that returns nothing),
     // push null. At the end for rev-compatibility.
     EnsureValue(usize),
+
+    // Run these instructions as a frame of their own (shared, never copied): a function's body, flattened once
+    // (Func::body). Only made while running, and at the end for rev-compatibility.
+    Run(Arc<Vec<Arc<dyn Instruction>>>),
+
+    // A binary op whose right value is this literal: the same as Literal(val) then Binary(op), without putting the
+    // literal on the stack. Made when an op is flattened (OpIns), and at the end for rev-compatibility.
+    BinaryLit(Op, Val),
+
+    // A binary op whose right value is this local variable: the same as LoadVariable(name) then Binary(op), without
+    // putting a copy of it on the stack (a name that isn't a local variable loads as usual). Made when an op is
+    // flattened (OpIns), and at the end for rev-compatibility.
+    BinaryVar(Op, ArcStr),
+
+    // A loop's test: take the value on top of the stack, and when it isn't truthy, go to this tag (the loop's end).
+    // The same as Truthy then CtrlForwardToIfNotTruthy(tag, Consume) (an empty stack is the same error), in one
+    // step. The process runs it (see Instructions::exec). At the end for rev-compatibility.
+    CtrlLoopTest(ArcStr),
+
+    // A local variable for a comparison right after it (Ex. i < n): the variable as it is, not a copy (a comparison
+    // only reads it, and makes a new value). A name that isn't a local variable loads as LoadVariable does. Made when
+    // an op is flattened (OpIns), and at the end for rev-compatibility.
+    LoadShared(ArcStr),
+
+    // A compound assignment's op (`x += y`): the same as Binary, changing the left value in place even when it's
+    // shared, so `list += [3]` and `p += 'text'` add to the list or prompt itself (anything holding it sees the
+    // change, as in Python). Binary, for `x + y`, copies a shared value first. At the end for rev-compatibility.
+    AssignOp(Op),
+
+    // Start a call to this function: the same as Literal(fn), Dup, PushCall, PushReturn (the call stack and the
+    // return tag), in one step. At the end for rev-compatibility.
+    EnterCall(DataRef),
+
+    // End a call: the same as PopCall then PopReturn, in one step. At the end for rev-compatibility.
+    ExitCall,
+
+    // Back to these depths of the try, loop, and scope stacks (Ex. at the end of a call): the same as
+    // PopTryUntilDepth, PopLoopUntilDepth, then PopSymbolScopeUntilDepth, in one step (the `using` values they
+    // owned are dropped after, loops' first). At the end for rev-compatibility.
+    PopUntil(usize, usize, usize),
+
+    // The end of a call started by CallIns, from its call record: PopUntil to the depths the call started at. At the
+    // end for rev-compatibility.
+    FinishScopes,
+
+    // The last step of a call started by CallIns: pop `self` if the call pushed it, and the call record. At the end
+    // for rev-compatibility.
+    FinishSelf,
 }
 impl Base {
     /// Instructions that drop the values of `using` variables whose scope just ended, exactly like
@@ -352,6 +408,16 @@ impl Instruction for Base {
              *****************************************************************************/
             Self::Tag(_id) => {}, // Nothing here... just goes on through to mark a place
             Self::CtrlBackTo(_id) => {}, // Nothing here... used by instructions...
+            Self::CtrlLoopTest(_) => {
+                // the process jumps (see Instructions::exec) and only runs this with nothing on the stack
+                if env.stack.pop().is_none() { return Err(Error::Truthy); }
+            },
+            Self::Run(code) => {
+                // a process runs these as a frame (see Instructions::exec); anywhere else, they're its expansion
+                let mut instructions = Instructions::with_capacity(code.len());
+                instructions.append(code.iter());
+                return Ok(Some(instructions));
+            },
             Self::CtrlForwardTo(_id) => {}, // Nothing here... used by instructions...
             Self::CtrlForwardToIfTruthy(_id, _) => {}, // Nothing here... used by instructions...
             Self::CtrlForwardToIfNotTruthy(_id, _) => {}, // Nothing here... used by instructions...
@@ -428,9 +494,54 @@ impl Instruction for Base {
                 env.call_stack.pop();
                 if !env.confines.is_empty() || !env.suspended.is_empty() { env.leave_confined(graph); }
             },
+            Self::EnterCall(func) => {
+                if env.confines.is_empty() && graph.seals.confines.is_empty() {
+                    env.call_stack.push(func.clone());
+                } else {
+                    // calls in and out of confined sealed parts (see model::seal::Confine)
+                    env.call_stack.push(func.clone());
+                    if let Err(error) = env.enter_confined(func, graph) {
+                        env.call_stack.pop();
+                        return Err(error);
+                    }
+                }
+                env.return_stack.push(func.as_ref().into());
+            },
+            Self::PopUntil(try_depth, loop_depth, scope_depth) => {
+                while env.try_stack.len() > *try_depth {
+                    env.try_stack.pop();
+                }
+                let mut owned = Vec::new();
+                while env.loop_stack.len() > *loop_depth {
+                    env.loop_stack.pop();
+                    owned.append(&mut env.table.pop());
+                }
+                while env.table.scopes.len() > *scope_depth {
+                    owned.append(&mut env.table.pop());
+                }
+                if !owned.is_empty() { return Ok(Self::using_drops(owned, env)); }
+            },
+            Self::FinishScopes => {
+                let Some(record) = env.call_records.last() else { return Err(Error::CallStackError); };
+                let (try_depth, loop_depth, scope_depth) = (record.try_depth, record.loop_depth, record.scope_depth);
+                return Self::PopUntil(try_depth, loop_depth, scope_depth).exec(env, graph);
+            },
+            Self::FinishSelf => {
+                let Some(record) = env.call_records.pop() else { return Err(Error::CallStackError); };
+                if record.pushed_self { env.self_stack.pop(); }
+            },
+            Self::ExitCall => {
+                env.call_stack.pop();
+                if !env.confines.is_empty() || !env.suspended.is_empty() { env.leave_confined(graph); }
+                env.return_stack.pop();
+            },
             Self::PopCallUntilDepth(depth) => {
                 while env.call_stack.len() > *depth {
                     env.call_stack.pop();
+                }
+                // the records of calls unwound with them (by an error a catch caught)
+                while env.call_records.last().is_some_and(|record| record.call_depth >= *depth) {
+                    env.call_records.pop();
                 }
                 if !env.confines.is_empty() || !env.suspended.is_empty() { env.leave_confined(graph); }
             },
@@ -466,8 +577,7 @@ impl Instruction for Base {
 
                 // Test if the value is truthy, go to end_tag if not
                 instructions.push(test.clone());
-                instructions.push(TRUTHY.clone());
-                instructions.push(Arc::new(Base::CtrlForwardToIfNotTruthy(end_tag.clone(), ConsumeStack::Consume)));
+                instructions.push(Arc::new(Base::CtrlLoopTest(end_tag.clone())));
                 
                 // Do the thing
                 instructions.push(PUSH_SYMBOL_SCOPE.clone());
@@ -514,7 +624,7 @@ impl Instruction for Base {
                 }
 
                 env.spawn = Some(Box::new(proc));
-                env.stack.push(Variable::val(Val::Promise(pid, promise_type)));
+                env.stack.push(Variable::val(Val::Promise(pid, Box::new(promise_type))));
                 // up to the caller to add the suspend to actually spawn (don't want this ins replaced)
             },
             
@@ -539,7 +649,7 @@ impl Instruction for Base {
             Self::MarkUsing(name) => env.table.mark_using(name),
             Self::UsingValue => {
                 if let Some(var) = env.stack.last() {
-                    let val = var.val.read().clone();
+                    let val = var.get();
                     if matches!(val, Val::Obj(_) | Val::Fn(_) | Val::Data(_)) {
                         // a hidden variable (not a valid name, so code can't see it) owns the value for this scope
                         let name = format!("#using:{}", SId::default());
@@ -585,7 +695,7 @@ impl Instruction for Base {
                         // Special case for this instruction - we drop the object/data behind the field
                         let mut to_remove = None;
                         if let Some(field) = graph.get_mut_stof_data::<Field>(&field) {
-                            to_remove = Some(field.value.val.clone());
+                            to_remove = Some(field.value.cell());
                         }
                         if let Some(val) = to_remove {
                             val.read().drop_data(graph);
@@ -601,7 +711,7 @@ impl Instruction for Base {
                     // Special case for this instruction - we drop the object/data behind the field
                     let mut to_remove = None;
                     if let Some(field) = graph.get_mut_stof_data::<Field>(&field) {
-                        to_remove = Some(field.value.val.clone());
+                        to_remove = Some(field.value.cell());
                     }
                     if let Some(val) = to_remove {
                         val.read().drop_data(graph);
@@ -618,26 +728,9 @@ impl Instruction for Base {
                 if *stack {
                     if let Some(var) = env.stack.pop() {
                         if let Some(obj) = var.try_obj() {
-                            if let Some(field_ref) = Field::field_from_path(graph, &name, Some(obj.clone())) {
-                                if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
-                                    if field.is_private() {
-                                        let self_ptr = env.self_ptr();
-                                        let field_nodes = field_ref.data_nodes(&graph);
-                                        if !field_nodes.contains(&self_ptr) {
-                                            env.stack.push(Variable::val(Val::Null));
-                                            return Ok(None);
-                                        }
-                                    }
-                                    env.stack.push(graph.field_var(&field_ref, &field.value, *by_ref));
-                                    return Ok(None);
-                                }
-                            } else if let Some(node) = SPath::node(&graph, &name, Some(obj.clone())) {
-                                env.stack.push(Variable::val(Val::Obj(node)));
-                                return Ok(None);
-                            } else if let Some(func) = Func::func_from_path(graph, &name, Some(obj)) {
-                                env.stack.push(Variable::val(Val::Fn(func.into())));
-                                return Ok(None);
-                            }
+                            let loaded = load_path(env, graph, name, Some(obj), *by_ref);
+                            env.stack.push(loaded);
+                            return Ok(None);
                         }
                     }
                     env.stack.push(Variable::val(Val::Null));
@@ -647,9 +740,30 @@ impl Instruction for Base {
                 // A plain variable (most loads): the same result as the variable case below, without splitting
                 // and joining the path
                 if !name.contains('.') && !name.starts_with('<') && name.as_str() != SELF_STR_KEYWORD.as_str() && name.as_str() != SUPER_STR_KEYWORD.as_str() {
-                    if let Some(var) = env.table.get(name.as_str()) {
-                        env.stack.push(var.stack_var(*by_ref));
+                    if let Some(var) = env.table.load(name.as_str(), *by_ref) {
+                        env.stack.push(var);
                         return Ok(None);
+                    }
+                }
+
+                // A path from self or a local variable (Ex. self.count, user.name): the same lookup as below, without
+                // splitting the path and joining the rest again
+                if let Some((first, rest)) = name.split_once('.') {
+                    if !rest.is_empty() && !first.starts_with('<') && first != SUPER_STR_KEYWORD.as_str() {
+                        // Some(start): self, or a local variable (its object, if it holds one); None: neither
+                        let start = if first == SELF_STR_KEYWORD.as_str() {
+                            Some(Some(env.self_ptr()))
+                        } else {
+                            env.table.get(first).map(|var| var.try_obj())
+                        };
+                        if let Some(start) = start {
+                            let loaded = match start {
+                                Some(obj) => load_path(env, graph, rest, Some(obj), *by_ref),
+                                None => Variable::val(Val::Null), // a variable that isn't an object has no fields
+                            };
+                            env.stack.push(loaded);
+                            return Ok(None);
+                        }
                     }
                 }
 
@@ -691,9 +805,9 @@ impl Instruction for Base {
                             return Ok(None);
                         }
                     }
-                } else if let Some(var) = env.table.get(split_path[0]) {
+                } else if let Some(var) = env.table.load(split_path[0], *by_ref) {
                     // Variable case
-                    context = var.stack_var(*by_ref);
+                    context = var;
                     split_path.remove(0);
                 } else if split_path[0] == "this" && env.call_stack.len() > 0 {
                     // Shortcut for referencing the current function as a context
@@ -701,27 +815,8 @@ impl Instruction for Base {
                     split_path.remove(0);
                 } else {
                     // Global case
-                    if let Some(field_ref) = Field::field_from_path(graph, &name, None) {
-                        if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
-                            if field.is_private() {
-                                let self_ptr = env.self_ptr();
-                                let field_nodes = field_ref.data_nodes(&graph);
-                                if !field_nodes.contains(&self_ptr) {
-                                    env.stack.push(Variable::val(Val::Null));
-                                    return Ok(None);
-                                }
-                            }
-                            env.stack.push(graph.field_var(&field_ref, &field.value, *by_ref));
-                            return Ok(None);
-                        }
-                    } else if let Some(node) = SPath::node(&graph, &name, None) {
-                        env.stack.push(Variable::val(Val::Obj(node)));
-                        return Ok(None);
-                    } else if let Some(func) = Func::func_from_path(graph, &name, None) {
-                        env.stack.push(Variable::val(Val::Fn(func.into())));
-                        return Ok(None);
-                    }
-                    env.stack.push(Variable::val(Val::Null));
+                    let loaded = load_path(env, graph, name, None, *by_ref);
+                    env.stack.push(loaded);
                     return Ok(None);
                 }
 
@@ -734,26 +829,9 @@ impl Instruction for Base {
                 // Else, the context needs to be an object to continue the lookup!
                 let name = split_path.join(".");
                 if let Some(obj) = context.try_obj() {
-                    if let Some(field_ref) = Field::field_from_path(graph, &name, Some(obj.clone())) {
-                        if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
-                            if field.is_private() {
-                                let self_ptr = env.self_ptr();
-                                let field_nodes = field_ref.data_nodes(&graph);
-                                if !field_nodes.contains(&self_ptr) {
-                                    env.stack.push(Variable::val(Val::Null));
-                                    return Ok(None);
-                                }
-                            }
-                            env.stack.push(graph.field_var(&field_ref, &field.value, *by_ref));
-                            return Ok(None);
-                        }
-                    } else if let Some(node) = SPath::node(&graph, &name, Some(obj.clone())) {
-                        env.stack.push(Variable::val(Val::Obj(node)));
-                        return Ok(None);
-                    } else if let Some(func) = Func::func_from_path(graph, &name, Some(obj)) {
-                        env.stack.push(Variable::val(Val::Fn(func.into())));
-                        return Ok(None);
-                    }
+                    let loaded = load_path(env, graph, &name, Some(obj), *by_ref);
+                    env.stack.push(loaded);
+                    return Ok(None);
                 }
                 env.stack.push(Variable::val(Val::Null));
                 return Ok(None);
@@ -807,7 +885,8 @@ impl Instruction for Base {
                                 as_ref: false,
                                 cnull: false,
                                 args: vector![], // no args for a constructor,
-                                oself: Some(DUPLICATE.clone()), // self is the newly constructed obj
+                                oself: Some(DUPLICATE.clone()), // self is the newly constructed obj,
+                                site: Default::default(),
                             }));
                         }
                     }
@@ -969,7 +1048,7 @@ impl Instruction for Base {
                 }
             },
             Self::Cast(target) => {
-                if let Some(var) = env.stack.pop() {
+                if let Some(mut var) = env.stack.pop() {
                     var.cast(target, graph, Some(env.self_ptr()))?;
                     env.stack.push(var);
                 } else if target.empty() {
@@ -990,7 +1069,7 @@ impl Instruction for Base {
                 if let Some(var) = env.stack.pop() {
                     // a function's specific type is its signature (Ex. 'fn(int) -> int'); a function value's spec type
                     // stays `fn`, so a typed variable isn't held to one signature
-                    let signature = var.val.read().fn_signature(&graph);
+                    let signature = var.read().fn_signature(&graph);
                     let vt = signature.unwrap_or_else(|| var.spec_type(&graph));
                     env.stack.push(Variable::val(Val::Str(vt.rt_type_of(&graph))));
                 } else {
@@ -1112,9 +1191,9 @@ impl Instruction for Base {
                 }
             },
             Self::Add => {
-                let lhs = env.stack.pop();
+                let lhs = env.stack.pop().map(Variable::unshared); // an op makes a new value: never change one held elsewhere
                 let rhs = env.stack.pop();
-                if let Some(lhs) = lhs {
+                if let Some(mut lhs) = lhs {
                     if let Some(rhs) = rhs {
                         lhs.add(rhs, graph)?;
                         env.stack.push(lhs);
@@ -1126,9 +1205,9 @@ impl Instruction for Base {
                 }
             },
             Self::Sub => {
-                let lhs = env.stack.pop();
+                let lhs = env.stack.pop().map(Variable::unshared); // an op makes a new value: never change one held elsewhere
                 let rhs = env.stack.pop();
-                if let Some(lhs) = lhs {
+                if let Some(mut lhs) = lhs {
                     if let Some(rhs) = rhs {
                         lhs.sub(rhs, graph)?;
                         env.stack.push(lhs);
@@ -1140,9 +1219,9 @@ impl Instruction for Base {
                 }
             },
             Self::Mul => {
-                let lhs = env.stack.pop();
+                let lhs = env.stack.pop().map(Variable::unshared); // an op makes a new value: never change one held elsewhere
                 let rhs = env.stack.pop();
-                if let Some(lhs) = lhs {
+                if let Some(mut lhs) = lhs {
                     if let Some(rhs) = rhs {
                         lhs.mul(rhs, graph)?;
                         env.stack.push(lhs);
@@ -1154,9 +1233,9 @@ impl Instruction for Base {
                 }
             },
             Self::Div => {
-                let lhs = env.stack.pop();
+                let lhs = env.stack.pop().map(Variable::unshared); // an op makes a new value: never change one held elsewhere
                 let rhs = env.stack.pop();
-                if let Some(lhs) = lhs {
+                if let Some(mut lhs) = lhs {
                     if let Some(rhs) = rhs {
                         lhs.div(rhs, graph)?;
                         env.stack.push(lhs);
@@ -1168,9 +1247,9 @@ impl Instruction for Base {
                 }
             },
             Self::Mod => {
-                let lhs = env.stack.pop();
+                let lhs = env.stack.pop().map(Variable::unshared); // an op makes a new value: never change one held elsewhere
                 let rhs = env.stack.pop();
-                if let Some(lhs) = lhs {
+                if let Some(mut lhs) = lhs {
                     if let Some(rhs) = rhs {
                         lhs.rem(rhs, graph)?;
                         env.stack.push(lhs);
@@ -1182,9 +1261,9 @@ impl Instruction for Base {
                 }
             },
             Self::AND => {
-                let lhs = env.stack.pop();
+                let lhs = env.stack.pop().map(Variable::unshared); // an op makes a new value: never change one held elsewhere
                 let rhs = env.stack.pop();
-                if let Some(lhs) = lhs {
+                if let Some(mut lhs) = lhs {
                     if let Some(rhs) = rhs {
                         lhs.bit_and(rhs)?;
                         env.stack.push(lhs);
@@ -1196,9 +1275,9 @@ impl Instruction for Base {
                 }
             },
             Self::OR => {
-                let lhs = env.stack.pop();
+                let lhs = env.stack.pop().map(Variable::unshared); // an op makes a new value: never change one held elsewhere
                 let rhs = env.stack.pop();
-                if let Some(lhs) = lhs {
+                if let Some(mut lhs) = lhs {
                     if let Some(rhs) = rhs {
                         lhs.bit_or(rhs)?;
                         env.stack.push(lhs);
@@ -1210,9 +1289,9 @@ impl Instruction for Base {
                 }
             },
             Self::XOR => {
-                let lhs = env.stack.pop();
+                let lhs = env.stack.pop().map(Variable::unshared); // an op makes a new value: never change one held elsewhere
                 let rhs = env.stack.pop();
-                if let Some(lhs) = lhs {
+                if let Some(mut lhs) = lhs {
                     if let Some(rhs) = rhs {
                         lhs.bit_xor(rhs)?;
                         env.stack.push(lhs);
@@ -1224,9 +1303,9 @@ impl Instruction for Base {
                 }
             },
             Self::SHL => {
-                let lhs = env.stack.pop();
+                let lhs = env.stack.pop().map(Variable::unshared); // an op makes a new value: never change one held elsewhere
                 let rhs = env.stack.pop();
-                if let Some(lhs) = lhs {
+                if let Some(mut lhs) = lhs {
                     if let Some(rhs) = rhs {
                         lhs.bit_shl(rhs)?;
                         env.stack.push(lhs);
@@ -1247,6 +1326,7 @@ impl Instruction for Base {
                 let rhs = env.stack.pop();
                 let lhs = env.stack.pop();
                 let (Some(lhs), Some(rhs)) = (lhs, rhs) else { return Err(op.stack_error()); };
+                let mut lhs = if op.changes_left() { lhs.unshared() } else { lhs }; // never change a value held elsewhere
                 match op {
                     Op::Add => { lhs.add(rhs, graph)?; env.stack.push(lhs); },
                     Op::Sub => { lhs.sub(rhs, graph)?; env.stack.push(lhs); },
@@ -1267,10 +1347,44 @@ impl Instruction for Base {
                     Op::And | Op::Or => return Err(Error::Custom("&& and || aren't stack operations".into())),
                 }
             },
-            Self::SHR => {
-                let lhs = env.stack.pop();
+            Self::LoadShared(name) => {
+                match env.table.get(name.as_str()) {
+                    Some(var) => { let var = var.clone(); env.stack.push(var); },
+                    None => {
+                        let mut instructions = Instructions::with_capacity(1);
+                        instructions.push(Arc::new(Base::LoadVariable(name.clone(), false, false)));
+                        return Ok(Some(instructions));
+                    },
+                }
+            },
+            Self::AssignOp(op) => {
                 let rhs = env.stack.pop();
-                if let Some(lhs) = lhs {
+                let lhs = env.stack.pop();
+                let (Some(lhs), Some(rhs)) = (lhs, rhs) else { return Err(op.stack_error()); };
+                let rhs = rhs.get();
+                env.stack.push(binary_in_place(op, lhs, rhs, graph)?);
+            },
+            Self::BinaryLit(op, rhs) => {
+                let Some(lhs) = env.stack.pop() else { return Err(op.stack_error()); };
+                env.stack.push(binary_val(op, lhs, rhs.clone(), graph)?);
+            },
+            Self::BinaryVar(op, name) => {
+                // the value now (a copy, as a load makes): it's read after the left value, as before
+                let rhs = env.table.get(name.as_str()).map(|var| var.get());
+                let Some(rhs) = rhs else {
+                    // not a local variable (Ex. a field or function by that name): load it the usual way
+                    let mut instructions = Instructions::with_capacity(2);
+                    instructions.push(Arc::new(Base::LoadVariable(name.clone(), false, false)));
+                    instructions.push(Arc::new(Base::Binary(op.clone())));
+                    return Ok(Some(instructions));
+                };
+                let Some(lhs) = env.stack.pop() else { return Err(op.stack_error()); };
+                env.stack.push(binary_val(op, lhs, rhs, graph)?);
+            },
+            Self::SHR => {
+                let lhs = env.stack.pop().map(Variable::unshared); // an op makes a new value: never change one held elsewhere
+                let rhs = env.stack.pop();
+                if let Some(mut lhs) = lhs {
                     if let Some(rhs) = rhs {
                         lhs.bit_shr(rhs)?;
                         env.stack.push(lhs);
@@ -1348,3 +1462,56 @@ pub(crate) fn assign_path(graph: &mut Graph, mut path: SPath, context: Option<cr
     }
 }
 
+
+/// A binary op on the left value (taken from the stack) and a right value, exactly as Binary does with both on the
+/// stack: arithmetic changes the left value and leaves it, a comparison leaves a new value.
+fn binary_val(op: &Op, lhs: Variable, rhs: Val, graph: &mut Graph) -> Result<Variable, Error> {
+    let lhs = if op.changes_left() { lhs.unshared() } else { lhs }; // never change a value held elsewhere
+    binary_in_place(op, lhs, rhs, graph)
+}
+
+/// A binary op that changes the left value as it is (shared or not) when it's arithmetic.
+fn binary_in_place(op: &Op, mut lhs: Variable, rhs: Val, graph: &mut Graph) -> Result<Variable, Error> {
+    match op {
+        Op::Add => { lhs.add_val(rhs, graph)?; Ok(lhs) },
+        Op::Sub => { lhs.sub_val(rhs, graph)?; Ok(lhs) },
+        Op::Mul => { lhs.mul_val(rhs, graph)?; Ok(lhs) },
+        Op::Div => { lhs.div_val(rhs, graph)?; Ok(lhs) },
+        Op::Mod => { lhs.rem_val(rhs, graph)?; Ok(lhs) },
+        Op::BAND => { lhs.bit_and_val(rhs)?; Ok(lhs) },
+        Op::BOR => { lhs.bit_or_val(rhs)?; Ok(lhs) },
+        Op::BXOR => { lhs.bit_xor_val(rhs)?; Ok(lhs) },
+        Op::BSHL => { lhs.bit_shl_val(rhs)?; Ok(lhs) },
+        Op::BSHR => { lhs.bit_shr_val(rhs)?; Ok(lhs) },
+        Op::Greater => lhs.gt_val(&rhs, graph),
+        Op::GreaterOrEq => lhs.gte_val(&rhs, graph),
+        Op::Less => lhs.lt_val(&rhs, graph),
+        Op::LessOrEq => lhs.lte_val(&rhs, graph),
+        Op::Eq => lhs.equal_val(&rhs),
+        Op::Neq => lhs.not_equal_val(&rhs),
+        Op::And | Op::Or => Err(Error::Custom("&& and || aren't stack operations".into())),
+    }
+}
+
+/// What a path finds from an object (or from the document's roots, with no start): a field's value (null for a
+/// private field outside its object), an object, or a function; null when it finds nothing.
+fn load_path(env: &ProcEnv, graph: &mut Graph, name: &str, start: Option<NodeRef>, by_ref: bool) -> Variable {
+    if let Some(field_ref) = Field::field_from_path(graph, name, start.clone()) {
+        if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
+            if field.is_private() {
+                let self_ptr = env.self_ptr();
+                let field_nodes = field_ref.data_nodes(&graph);
+                if !field_nodes.contains(&self_ptr) {
+                    return Variable::val(Val::Null);
+                }
+            }
+            if by_ref { return graph.field_ref(&field_ref).unwrap_or_else(|| Variable::val(Val::Null)); }
+            return graph.field_var(&field_ref, &field.value, by_ref);
+        }
+    } else if let Some(node) = SPath::node(&graph, name, start.clone()) {
+        return Variable::val(Val::Obj(node));
+    } else if let Some(func) = Func::func_from_path(graph, name, start) {
+        return Variable::val(Val::Fn(func.into()));
+    }
+    Variable::val(Val::Null)
+}

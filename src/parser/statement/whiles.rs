@@ -17,7 +17,8 @@
 use std::sync::Arc;
 use arcstr::ArcStr;
 use imbl::{vector, Vector};
-use nom::{branch::alt, bytes::complete::tag, character::complete::{char, multispace0}, combinator::opt, sequence::{delimited, preceded, terminated}, IResult, Parser};
+use nom::{branch::alt, character::complete::{char, multispace0}, combinator::opt, sequence::{delimited, preceded, terminated}, IResult, Parser};
+use crate::parser::ident::keyword;
 use crate::{parser::{doc::StofParseError, expr::expr, ident::ident, statement::{noscope_block, statement}, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{whiles::WhileIns, Base, BREAK_LOOP, CONTINUE_LOOP}, Val}};
 
 
@@ -26,7 +27,7 @@ pub fn while_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>
     let (input, _) = whitespace(input)?;
 
     let (input, loop_tag) = opt(terminated(preceded(char('^'), ident), multispace0)).parse(input)?;
-    let (input, test_expr) = preceded(terminated(tag("while"), multispace0), delimited(char('('), expr, char(')'))).parse(input)?;
+    let (input, test_expr) = preceded(terminated(keyword("while"), multispace0), delimited(char('('), expr, char(')'))).parse(input)?;
     let (input, ins) = alt((
         noscope_block,
         statement
@@ -53,7 +54,7 @@ pub fn loop_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>
     let (input, _) = whitespace(input)?;
 
     let (input, loop_tag) = opt(terminated(preceded(char('^'), ident), multispace0)).parse(input)?;
-    let (input, _) = terminated(tag("loop"), multispace0).parse(input)?;
+    let (input, _) = terminated(keyword("loop"), multispace0).parse(input)?;
     let (input, ins) = alt((
         noscope_block,
         statement
@@ -78,7 +79,7 @@ pub fn loop_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>
 /// Continue statement.
 pub fn continue_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
     let (input, _) = whitespace(input)?;
-    let (input, loop_tag) = preceded(terminated(tag("continue"), multispace0), opt(preceded(char('^'), ident))).parse(input)?;
+    let (input, loop_tag) = preceded(terminated(keyword("continue"), multispace0), opt(preceded(char('^'), ident))).parse(input)?;
 
     let instruction: Arc<dyn Instruction>;
     if let Some(custom) = loop_tag {
@@ -94,7 +95,7 @@ pub fn continue_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instructi
 /// Break statement.
 pub fn break_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
     let (input, _) = whitespace(input)?;
-    let (input, loop_tag) = preceded(terminated(tag("break"), multispace0), opt(preceded(char('^'), ident))).parse(input)?;
+    let (input, loop_tag) = preceded(terminated(keyword("break"), multispace0), opt(preceded(char('^'), ident))).parse(input)?;
 
     let instruction: Arc<dyn Instruction>;
     if let Some(custom) = loop_tag {

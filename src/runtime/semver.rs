@@ -117,7 +117,7 @@ pub fn parse_ver(text: &str) -> Option<Val> {
     }
     if pieces.len() < 3 && !wild { return None; } // "1.2" is a number, not a version
     if wild && (pre.is_some() || build.is_some()) { return None; }
-    Some(Val::Ver(parts[0], parts[1], parts[2], pre, build))
+    Some(Val::version(parts[0], parts[1], parts[2], pre, build))
 }
 
 /// Dot-separated identifiers (letters, digits, and '-'), none empty.
@@ -157,7 +157,8 @@ impl Version {
     /// Parse a version (see `parse_ver`), without wildcards.
     pub fn parse(text: &str) -> Result<Self, String> {
         match parse_ver(text) {
-            Some(Val::Ver(major, minor, patch, pre, _build)) if major >= 0 && minor >= 0 && patch >= 0 => {
+            Some(Val::Ver(ver)) if ver.0 >= 0 && ver.1 >= 0 && ver.2 >= 0 => {
+                let (major, minor, patch, pre, _build) = *ver;
                 Ok(Self { major: major as u64, minor: minor as u64, patch: patch as u64, pre })
             },
             _ => Err(format!("'{text}' isn't a version (Ex. 1.4.0: MAJOR.MINOR.PATCH, with an optional -pre.release)")),
@@ -195,13 +196,14 @@ impl Version {
 
     /// This version as a `ver` value.
     pub fn to_val(&self) -> Val {
-        Val::Ver(self.major as i32, self.minor as i32, self.patch as i32, self.pre.clone(), None)
+        Val::version(self.major as i32, self.minor as i32, self.patch as i32, self.pre.clone(), None)
     }
 
     /// A `ver` value as a version (not a wildcard one).
     pub fn from_val(val: &Val) -> Option<Self> {
         match val {
-            Val::Ver(major, minor, patch, pre, _) if *major >= 0 && *minor >= 0 && *patch >= 0 => {
+            Val::Ver(ver) if ver.0 >= 0 && ver.1 >= 0 && ver.2 >= 0 => {
+                let (major, minor, patch, pre, _) = &**ver;
                 Some(Self { major: *major as u64, minor: *minor as u64, patch: *patch as u64, pre: pre.clone() })
             },
             _ => None,
@@ -399,10 +401,10 @@ mod tests {
         for bad in ["", "1", "1.2", "1.2.3.4", "1.2.x", "a.b.c", "1.2.3-", "1.2.3-rc..1", "1.2.3-r c", "-1.2.3", "1.2.3 4", "1.2.3+", "1.2.3+a..b", "*"] {
             assert!(Version::parse(bad).is_err(), "{bad}");
         }
-        assert_eq!(parse_ver("v2.1.0-rc.1+sha.5114f85"), Some(Val::Ver(2, 1, 0, Some("rc.1".into()), Some("sha.5114f85".into()))));
-        assert_eq!(parse_ver("1.2.*"), Some(Val::Ver(1, 2, -1, None, None)));
-        assert_eq!(parse_ver("1.x"), Some(Val::Ver(1, -1, -1, None, None)));
-        assert_eq!(parse_ver("*"), Some(Val::Ver(-1, -1, -1, None, None)));
+        assert_eq!(parse_ver("v2.1.0-rc.1+sha.5114f85"), Some(Val::version(2, 1, 0, Some("rc.1".into()), Some("sha.5114f85".into()))));
+        assert_eq!(parse_ver("1.2.*"), Some(Val::version(1, 2, -1, None, None)));
+        assert_eq!(parse_ver("1.x"), Some(Val::version(1, -1, -1, None, None)));
+        assert_eq!(parse_ver("*"), Some(Val::version(-1, -1, -1, None, None)));
         assert_eq!(parse_ver("1.*.3"), None);
         assert_eq!(parse_ver("1.2.*-rc"), None);
     }

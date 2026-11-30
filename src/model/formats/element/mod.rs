@@ -403,7 +403,7 @@ impl<'a> Writer<'a> {
                 }
             },
             Val::List(items) | Val::Tup(items) => {
-                for item in items { self.text(item.read().clone())?; }
+                for item in *items { self.text(item.read().clone())?; }
                 Ok(())
             },
             Val::Set(items) => {
@@ -430,7 +430,7 @@ impl<'a> Writer<'a> {
                 self.element(&tag, &obj)
             },
             Val::List(items) | Val::Tup(items) => {
-                for item in items { self.value(name, attrs, item.read().clone())?; }
+                for item in *items { self.value(name, attrs, item.read().clone())?; }
                 Ok(())
             },
             Val::Set(items) => {

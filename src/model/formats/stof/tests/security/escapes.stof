@@ -121,7 +121,6 @@ fn untrusted_source_is_only_declarations() {
 #[test]
 fn a_value_cant_hold_itself() {
     for (const make in [
-        () => { let l = [1]; l = [l]; },
         () => { const l = [1]; const m = [l]; l.push_back(m); },
         () => { const l = [1]; l.insert(0, [[l]]); },
         () => { const m = map(); m.insert('me', m); },
@@ -130,16 +129,27 @@ fn a_value_cant_hold_itself() {
     ]) {
         assert(self.thrown(make).contains("can't hold itself"));
     }
-    // ...but a value can still use itself
-    const l = [1, 2];
-    l.append(l);
-    assert_eq(l, [1, 2, 1, 2]);
+    // assigning gives the variable a new value, which can hold the old one
+    let held = [1];
+    held = [held];
+    assert_eq(held, [[1]]);
+    // through a reference too: the variable gets the new value (the reference sees it), which holds the old one
+    let l = [1];
+    let r = &l;
+    r = [r];
+    assert_eq(l, [[1]]);
+    assert_eq(r, [[1]]);
+
+    // ...and a value can still use itself
+    const l2 = [1, 2];
+    l2.append(l2);
+    assert_eq(l2, [1, 2, 1, 2]);
     const s = {1, 2};
     assert_eq(s.union(s), {1, 2});
     const m = map(('a', 1));
     m.append(m);
     assert_eq(m.len(), 1);
-    assert_null(l.remove_first(l));
+    assert_null(l2.remove_first(l2));
     const sorted = [3, 1, 2];
     sorted.sort_by((a: int, b: int): int => { const n = sorted.len(); a - b });
     assert_eq(sorted, [1, 2, 3]);

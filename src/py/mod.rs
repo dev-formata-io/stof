@@ -123,7 +123,7 @@ impl Doc {
         let instruction: Arc<dyn Instruction> = Arc::new(Base::LoadVariable(path.into(), false, false));
         let _ = instruction.exec(&mut proc_env, &mut doc.graph); // don't care about res
         if let Some(var) = proc_env.stack.pop() {
-            Ok(val_to_py(py, var.val.read().clone()))
+            Ok(val_to_py(py, var.get()))
         } else {
             Ok(val_to_py(py, Val::Null))
         }
@@ -171,7 +171,7 @@ impl Doc {
                 attrs.insert(attribute.to_string());
             },
             Val::List(vals) => {
-                for val in vals {
+                for val in *vals {
                     match val.read().deref() {
                         Val::Str(att) => { attrs.insert(att.to_string()); },
                         _ => {}
@@ -207,7 +207,7 @@ impl Doc {
         let mut arguments = vec![];
         match args.map(|args| py_any_to_val(args, &doc.graph)).unwrap_or(Val::Null) {
             Val::List(vals) => {
-                for val in vals {
+                for val in *vals {
                     arguments.push(val.read().clone());
                 }
             },
@@ -262,7 +262,7 @@ impl Doc {
         let mut arguments = vec![];
         match args.map(|args| py_any_to_val(args, &doc.graph)).unwrap_or(Val::Null) {
             Val::List(vals) => {
-                for val in vals {
+                for val in *vals {
                     arguments.push(val.read().clone());
                 }
             },

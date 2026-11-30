@@ -96,8 +96,8 @@ impl DestructureIns {
         }
         match target {
             Pattern::Name(name) if name == "_" => instructions.push(POP_STACK.clone()),
-            Pattern::Name(name) if self.is_const => instructions.push(Arc::new(Base::DeclareConstVar(name.clone(), Type::Void))),
-            Pattern::Name(name) => instructions.push(Arc::new(Base::DeclareVar(name.clone(), Type::Void))),
+            Pattern::Name(name) if self.is_const => instructions.push(Arc::new(Base::DeclareConstVar(name.clone(), Type::Void.into()))),
+            Pattern::Name(name) => instructions.push(Arc::new(Base::DeclareVar(name.clone(), Type::Void.into()))),
             pattern => instructions.push(Arc::new(DestructureIns { pattern: pattern.clone(), is_const: self.is_const })),
         }
     }

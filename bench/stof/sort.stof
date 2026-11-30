@@ -1,0 +1,7 @@
+#[main] fn main() -> int {
+    const items = [];
+    let seed = 42;
+    for (let i = 0; i < 200000; i += 1) { seed = (seed * 1103515245 + 12345) % 2147483648; items.push_back(seed); }
+    items.sort();
+    return items.at(100000);
+}

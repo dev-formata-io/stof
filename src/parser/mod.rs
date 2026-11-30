@@ -81,7 +81,7 @@ pub(self) fn parse_attributes<'a>(input: &'a str, context: &mut ParseContext) ->
                 "any" => {
                     match v {
                         Val::List(vals) => {
-                            for v in vals {
+                            for v in vals.iter() {
                                 if v.read().truthy() {
                                     do_action = true;
                                     break;
@@ -97,7 +97,7 @@ pub(self) fn parse_attributes<'a>(input: &'a str, context: &mut ParseContext) ->
                             }
                         },
                         Val::Tup(vals) => {
-                            for v in vals {
+                            for v in vals.iter() {
                                 if v.read().truthy() {
                                     do_action = true;
                                     break;

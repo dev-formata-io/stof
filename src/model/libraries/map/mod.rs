@@ -38,6 +38,7 @@ pub fn insert_map_lib(graph: &mut Graph) {
     graph.insert_libfunc(map_values());
     graph.insert_libfunc(map_len());
     graph.insert_libfunc(map_at());
+    graph.insert_libfunc(super::renamed(map_insert(), "set", "# Map::set(map: map, key: unknown, value: unknown) -> unknown\nSet the value for a key (`map[key] = value` calls this): the same as `insert`, returning the old value (or null).\n```rust\nconst m = map();\nm['a'] = 1; // Map::set(m, 'a', 1)\nassert_eq(m['a'], 1);\n```"));
     graph.insert_libfunc(map_pop_first());
     graph.insert_libfunc(map_pop_last());
     graph.insert_libfunc(map_remove());

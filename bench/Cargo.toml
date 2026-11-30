@@ -1,0 +1,17 @@
+# Not part of the stof crate: its own package, so building it never changes the crate (or its Cargo.toml, which project.stof generates).
+[package]
+name = "stof-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+stof = { path = "..", default-features = false, features = ["basic"] }
+mimalloc = "0.1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = 1   # symbols for perf; doesn't change the code
+
+[workspace]

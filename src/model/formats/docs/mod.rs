@@ -16,7 +16,7 @@
 
 use std::{fs, path::PathBuf};
 use imbl::OrdMap;
-use crate::{model::{FS_LIB, Field, FieldDoc, Format, Func, FuncDoc, Graph, InnerDoc, LibFunc, NodeRef}, runtime::{Error, Val}};
+use crate::{model::{FS_LIB, Field, FieldDoc, Format, Func, FuncDoc, Graph, InnerDoc, NodeRef}, runtime::{Error, Val}};
 pub mod libs;
 
 
@@ -80,7 +80,7 @@ impl MdDocsFormat {
 
                 // Docs for each function in the library
                 docs.push('\n');
-                for (_, func) in funcs.iter().collect::<OrdMap<&String, &LibFunc>>() {
+                for (_, func) in funcs.iter().collect::<OrdMap<&String, &std::sync::Arc<crate::model::LibCall>>>() {
                     docs.push_str(&func.docs);
                     docs.push_str("\n\n");
                 }
@@ -213,7 +213,7 @@ impl MdDocsFormat {
                     } else {
                         structure.push_str(&indent);
                     }
-                    structure.push_str(&field.value.val.read().spec_type(graph).rt_type_of(graph));
+                    structure.push_str(&field.value.read().spec_type(graph).rt_type_of(graph));
                     structure.push(' ');
                     structure.push_str(&name);
                     if let Some(obj) = field.value.try_obj() {

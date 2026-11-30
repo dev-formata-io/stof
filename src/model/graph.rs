@@ -20,7 +20,7 @@ use bytes::Bytes;
 use colored::Colorize;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use crate::{model::{INVALID_NODE_ATTRS, BstfFormat, BytesFormat, HtmlFormat, XmlFormat, Data, DataRef, Field, FieldHolders, Format, INVALID_NODE_NEW, JsonFormat, LibFunc, MdDocsFormat, MdFormat, Node, NodeRef, Profile, Prototype, SId, SPath, StofData, StofFormat, TextFormat, TomlFormat, UrlEncodedFormat, YamlFormat, blob::insert_blob_lib, libraries::{data::insert_data_lib, function::insert_fn_lib}, libs::insert_lib_documentation, list::insert_list_lib, map::insert_map_lib, md::insert_md_lib, num::insert_number_lib, obj::insert_obj_lib, prompt::insert_prompt_lib, set::insert_set_lib, stof_std::stof_std_lib, string::insert_string_lib, time::insert_time_lib, tup::insert_tup_lib, ver::insert_semver_lib}, parser::context::ParseContext, runtime::{Error, FnRef, Runtime, Type, Val, ValRef, Variable, proc::DEFAULT_MAX_EXECUTION_TIME, table::SymbolTable}};
+use crate::{model::{INVALID_NODE_ATTRS, BstfFormat, BytesFormat, HtmlFormat, XmlFormat, Data, DataRef, Field, FieldHolders, Format, INVALID_NODE_NEW, JsonFormat, LibCall, LibFunc, MdDocsFormat, MdFormat, Node, NodeRef, Profile, Prototype, SId, SPath, StofData, StofFormat, TextFormat, TomlFormat, UrlEncodedFormat, YamlFormat, blob::insert_blob_lib, libraries::{data::insert_data_lib, function::insert_fn_lib}, libs::insert_lib_documentation, list::insert_list_lib, map::insert_map_lib, md::insert_md_lib, num::insert_number_lib, obj::insert_obj_lib, prompt::insert_prompt_lib, set::insert_set_lib, stof_std::stof_std_lib, string::insert_string_lib, time::insert_time_lib, tup::insert_tup_lib, ver::insert_semver_lib}, parser::context::ParseContext, runtime::{Error, FnRef, Runtime, Type, Val, ValRef, Variable, proc::DEFAULT_MAX_EXECUTION_TIME, table::SymbolTable}};
 
 #[cfg(feature = "system")]
 use crate::model::{filesys::fs_library};
@@ -80,7 +80,7 @@ pub struct Graph {
     #[serde(skip)]
     pub libdocs: FxHashMap<ArcStr, String>,
     #[serde(skip)]
-    pub libfuncs: FxHashMap<ArcStr, FxHashMap<String, LibFunc>>,
+    pub libfuncs: FxHashMap<ArcStr, FxHashMap<String, Arc<LibCall>>>,
 
     /// How long a call (process) can run before it fails with an execution timeout (None for no limit).
     /// Set by the host; defaults to 2 minutes. Applied to each process when it starts.
@@ -276,7 +276,7 @@ impl Graph {
     pub fn drop_path(&mut self, path: &str, context: Option<NodeRef>, shallow: bool) -> bool {
         if let Some(field_ref) = Field::field_from_path(self, path, context.clone()) {
             if !shallow {
-                let value = self.get_stof_data::<Field>(&field_ref).map(|field| field.value.val.clone());
+                let value = self.get_stof_data::<Field>(&field_ref).map(|field| field.value.cell());
                 if let Some(value) = value {
                     let refused = self.seals.violation.is_some();
                     value.read().drop_data(self);
@@ -538,6 +538,7 @@ impl Graph {
     /// Insert a library function to this graph.
     /// Will replace one with the same name and lib if it already exists.
     pub fn insert_libfunc(&mut self, libfunc: LibFunc) {
+        let libfunc = Arc::new(LibCall::new(libfunc));
         if let Some(lib) = self.libfuncs.get_mut(&libfunc.library) {
             lib.insert(libfunc.name.clone(), libfunc);
         } else {
@@ -549,13 +550,13 @@ impl Graph {
     }
 
     #[inline]
-    /// Is there a library function with this name? (Doesn't copy it, unlike `libfunc`.)
+    /// Is there a library function with this name?
     pub fn has_libfunc(&self, library: &str, name: &str) -> bool {
         self.libfuncs.get(library).is_some_and(|lib| lib.contains_key(name))
     }
 
-    /// Get a library function.
-    pub fn libfunc(&self, library: &ArcStr, name: &str) -> Option<LibFunc> {
+    /// Get a library function (shared, not copied).
+    pub fn libfunc(&self, library: &ArcStr, name: &str) -> Option<Arc<LibCall>> {
         if let Some(lib) = self.libfuncs.get(library) {
             if let Some(func) = lib.get(name) {
                 return Some(func.clone());
@@ -566,7 +567,7 @@ impl Graph {
 
     #[inline]
     /// Remove a library function.
-    pub fn remove_libfunc(&mut self, library: &ArcStr, name: &str) -> Option<LibFunc> {
+    pub fn remove_libfunc(&mut self, library: &ArcStr, name: &str) -> Option<Arc<LibCall>> {
         if let Some(lib) = self.libfuncs.get_mut(library) {
             lib.remove(name)
         } else {
@@ -576,7 +577,7 @@ impl Graph {
 
     #[inline]
     /// Remove a library.
-    pub fn remove_lib(&mut self, library: &ArcStr) -> Option<FxHashMap<String, LibFunc>> {
+    pub fn remove_lib(&mut self, library: &ArcStr) -> Option<FxHashMap<String, Arc<LibCall>>> {
         self.libfuncs.remove(library)
     }
 
@@ -777,7 +778,7 @@ impl Graph {
         for (dref, data) in &self.data {
             let holds = if let Some(field) = data.data.as_dyn_any().downcast_ref::<Field>() {
                 // fields are most of the graph: read each value once
-                matches!(&*field.value.val.read(), Val::Obj(nref) if nodes.contains(nref))
+                matches!(&*field.value.read(), Val::Obj(nref) if nodes.contains(nref))
             } else {
                 nodes.iter().any(|node| data.data.hard_node_ref(node))
             };
@@ -860,9 +861,11 @@ impl Graph {
             data.id = data_id(&data.id);
             data.nodes = data.nodes.iter().map(|nref| node_id(nref)).collect();
             if let Some(field) = data.data.as_mut_dyn_any().downcast_mut::<Field>() {
-                Self::reassign_val_ids(&mut field.value.val.write(), &node_id, &data_id);
-                if let Some(Type::Obj(proto)) = &mut field.value.vtype {
-                    *proto = node_id(proto);
+                Self::reassign_val_ids(&mut field.value.write(), &node_id, &data_id);
+                if let Some(vtype) = &mut field.value.vtype {
+                    if let Type::Obj(proto) = vtype.as_ref() {
+                        *vtype = Arc::new(Type::Obj(node_id(proto)));
+                    }
                 }
             } else if let Some(proto) = data.data.as_mut_dyn_any().downcast_mut::<Prototype>() {
                 proto.node = node_id(&proto.node);
@@ -1984,6 +1987,7 @@ impl Graph {
             search: Some(literal!("Std::load")),
             args: imbl::vector![Arc::new(Base::Literal(target)) as Arc<dyn crate::runtime::instruction::Instruction>],
             oself: None,
+            site: Default::default(),
         }));
         block.ins.push_back(AWAIT.clone());
         Runtime::eval(self, Arc::new(block))
@@ -2242,6 +2246,22 @@ mod tests {
         let before = graph.nodes.len();
         assert_eq!(Runtime::call(&mut graph, "parent", vec![]).unwrap(), Val::Bool(true));
         assert_eq!(graph.nodes.len(), before); // and dropped when parent returned
+    }
+
+    #[test]
+    /// Recursion with no end stops at the call depth limit, with an error, and the graph runs calls after it as
+    /// before (nothing a call set up is left behind).
+    fn recursion_stops_at_the_call_depth_limit() {
+        use crate::runtime::{Runtime, Val};
+        let mut graph = Graph::default();
+        graph.quiet(true);
+        graph.parse_stof_src(r#"
+            fn forever(n: int) -> int { self.forever(n + 1) }
+            fn fine(n: int) -> int { if (n == 0) return 0; self.fine(n - 1) + 1 }
+        "#, None, crate::model::Profile::default()).unwrap();
+        let error = Runtime::call(&mut graph, "forever", vec![Val::from(0)]).unwrap_err();
+        assert!(error.message().contains("call stack overflow"), "{}", error.message());
+        assert_eq!(Runtime::call(&mut graph, "fine", vec![Val::from(500)]).unwrap(), Val::from(500));
     }
 
     #[test]

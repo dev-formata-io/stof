@@ -254,25 +254,25 @@ impl Instruction for ImportIns {
             Self::Source { job } => abandon_on_error(graph, job, |graph| source(env, graph, job)),
             Self::FetchFailed { job } => {
                 env.stack.pop(); // the error value (what a catch block gets)
-                let message = env.stack.pop().map(|var| var.val.read().to_string()).unwrap_or_default();
+                let message = env.stack.pop().map(|var| var.read().to_string()).unwrap_or_default();
                 abandon(graph, job);
                 Err(Error::Import(format!("import of '{}' failed: {}", job.url, unwrap_await(&message))))
             },
             Self::Finish { job, fetched, from_file } => abandon_on_error(graph, job, |graph| finish(env, graph, job, *fetched, *from_file)),
             Self::WriteFailed { job, path } => {
                 env.stack.pop(); // the error value
-                let message = env.stack.pop().map(|var| var.val.read().to_string()).unwrap_or_default();
+                let message = env.stack.pop().map(|var| var.read().to_string()).unwrap_or_default();
                 abandon(graph, job);
                 Err(Error::Import(format!("import of '{}' couldn't write {path}: {}", job.url, unwrap_await(&message))))
             },
             Self::Parse { job, bytes, format } => abandon_on_error(graph, job, |graph| parse(env, graph, job, bytes, format)),
             Self::LoadFailed { url } => {
                 env.stack.pop(); // the error value (what a catch block gets)
-                let message = env.stack.pop().map(|var| var.val.read().to_string()).unwrap_or_default();
+                let message = env.stack.pop().map(|var| var.read().to_string()).unwrap_or_default();
                 Err(Error::Import(format!("import of '{url}' loaded, but its #[load] failed: {}", unwrap_await(&message))))
             },
             Self::Imported => {
-                let scope = match env.stack.pop().map(|var| var.val.read().clone()) {
+                let scope = match env.stack.pop().map(|var| var.get()) {
                     Some(Val::Obj(node)) => Some(node),
                     Some(Val::Null) | Some(Val::Void) | None => None,
                     Some(_) => return Err(Error::FuncArgsInfo("imported takes an object (or nothing, for the whole document)".into())),
@@ -296,7 +296,7 @@ impl Instruction for ImportIns {
                     if let Some(version) = record.version { put("version", Val::Str(version.to_string().into())); }
                     ValRef::new(Val::Map(map))
                 }).collect();
-                env.stack.push(Variable::val(Val::List(list)));
+                env.stack.push(Variable::val(Val::List(Box::new(list))));
                 Ok(None)
             },
         }
@@ -306,12 +306,12 @@ impl Instruction for ImportIns {
 
 /// (url, sha256, into, format, profile, headers) -> false when it's there already, otherwise Source.
 fn start(env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
-    let headers = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
-    let profile = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
-    let format = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
-    let into = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
-    let sha256 = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
-    let url = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
+    let headers = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+    let profile = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+    let format = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+    let into = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+    let sha256 = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+    let url = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
 
     let url: ArcStr = match url {
         Val::Str(url) if !url.trim().is_empty() => url.trim().into(),
@@ -398,7 +398,7 @@ fn start(env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, E
 /// (the package's file, or null) -> false when it's installed already, otherwise the bytes from the package's file, the
 /// cache, or a fetch, then Finish.
 fn source(env: &mut ProcEnv, graph: &mut Graph, job: &ImportJob) -> Result<Option<Instructions>, Error> {
-    let file = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
+    let file = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
     if let Val::Blob(bytes) = file {
         if sha256_hex(&bytes).as_str() == job.sha256.as_str() {
             if job.into.is_none() {
@@ -442,7 +442,7 @@ fn source(env: &mut ProcEnv, graph: &mut Graph, job: &ImportJob) -> Result<Optio
 /// (response map) -> checked bytes, written to the package directory when needed, then Parse.
 fn finish(env: &mut ProcEnv, graph: &mut Graph, job: &ImportJob, fetched: bool, from_file: bool) -> Result<Option<Instructions>, Error> {
     let url = &job.url;
-    let response = env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
+    let response = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
     let Val::Map(response) = response else {
         return Err(Error::Import(format!("import of '{url}' failed: the fetch returned no response")));
     };
@@ -786,6 +786,7 @@ fn lib_call(search: &'static str, args: Vector<Val>) -> Arc<dyn Instruction> {
         search: Some(ArcStr::from(search)),
         args: args.into_iter().map(|arg| Arc::new(Base::Literal(arg)) as Arc<dyn Instruction>).collect(),
         oself: None,
+        site: Default::default(),
     })
 }
 
@@ -2030,7 +2031,7 @@ mod tests {
             use crate::runtime::{Runtime, proc::Process, instruction::Instruction, instructions::call::FuncCall};
             let server = versioned();
             let mut graph = versions_doc(&server, "#[load] fn lib() { await import('{base}/slow/lib14.stof', '{lib14}', '@lib@1.4.0'); }");
-            let start = |search: &str| -> Arc<dyn Instruction> { Arc::new(FuncCall { as_ref: false, cnull: false, stack: false, func: None, search: Some(search.into()), args: Default::default(), oself: None }) };
+            let start = |search: &str| -> Arc<dyn Instruction> { Arc::new(FuncCall { as_ref: false, cnull: false, stack: false, func: None, search: Some(search.into()), args: Default::default(), oself: None, site: Default::default() }) };
             {
                 let mut runtime = Runtime::default();
                 runtime.push_running_proc(Process::from(start("Std::load")), &mut graph);

@@ -19,7 +19,7 @@ use arcstr::ArcStr;
 use imbl::Vector;
 use serde::{Deserialize, Serialize};
 use crate::runtime::instructions::unique_tag;
-use crate::{model::Graph, runtime::{instruction::{Instruction, Instructions}, instructions::{Base, ConsumeStack, PUSH_SYMBOL_SCOPE, TRUTHY}, proc::ProcEnv, Error}};
+use crate::{model::Graph, runtime::{instruction::{Instruction, Instructions}, instructions::{Base, PUSH_SYMBOL_SCOPE}, proc::ProcEnv, Error}};
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,8 +67,7 @@ impl Instruction for WhileIns {
         {
             // Test if the value is truthy, go to end_tag if not
             instructions.push(self.test.clone());
-            instructions.push(TRUTHY.clone());
-            instructions.push(Arc::new(Base::CtrlForwardToIfNotTruthy(end_tag.clone(), ConsumeStack::Consume)));
+            instructions.push(Arc::new(Base::CtrlLoopTest(end_tag.clone())));
             
             // Do the thing
             instructions.push(PUSH_SYMBOL_SCOPE.clone());
@@ -118,11 +117,11 @@ mod tests {
     fn for_range_loop() {
         let mut outer_block = Block::default();
         outer_block.ins.push_back(Arc::new(Base::Literal(Val::Num(Num::Int(0)))));
-        outer_block.ins.push_back(Arc::new(Base::DeclareVar(literal!("total"), Type::Void)));
+        outer_block.ins.push_back(Arc::new(Base::DeclareVar(literal!("total"), Type::Void.into())));
 
         let mut declare = Block::default();
         declare.ins.push_back(Arc::new(Base::Literal(Val::Num(Num::Int(0)))));
-        declare.ins.push_back(Arc::new(Base::DeclareVar(literal!("i"), Type::Void)));
+        declare.ins.push_back(Arc::new(Base::DeclareVar(literal!("i"), Type::Void.into())));
 
         let mut test_block = Block::default();
         test_block.ins.push_back(Arc::new(OpIns {
@@ -167,8 +166,8 @@ mod tests {
 
 
     #[test]
-    /// Looping must not wipe the process's execution history: the first executed
-    /// instruction is how the test/main reporters identify which function finished.
+    /// Looping must not lose the process's entry: the first instruction it ran is how the test/main reporters
+    /// identify which function finished.
     fn loop_keeps_execution_history() {
         use crate::runtime::{instruction::Instructions, proc::{ProcEnv, ProcRes}};
 
@@ -180,7 +179,7 @@ mod tests {
         }));
         let mut declare = Block::default();
         declare.ins.push_back(Arc::new(Base::Literal(Val::Num(Num::Int(0)))));
-        declare.ins.push_back(Arc::new(Base::DeclareVar(literal!("i"), Type::Void)));
+        declare.ins.push_back(Arc::new(Base::DeclareVar(literal!("i"), Type::Void.into())));
         let mut inc_block = Block::default();
         inc_block.ins.push_back(Arc::new(OpIns {
             lhs: Arc::new(Base::LoadVariable(literal!("i"), false, false)),
@@ -210,9 +209,9 @@ mod tests {
                 _ => break,
             }
         }
-        match instructions.executed.front().and_then(|ins| ins.as_dyn_any().downcast_ref::<Base>().cloned()) {
+        match instructions.entry.as_ref().and_then(|ins| ins.as_dyn_any().downcast_ref::<Base>().cloned()) {
             Some(Base::Tag(tag)) => assert_eq!(tag, marker),
-            other => panic!("execution history lost its start after a loop: {:?}", other),
+            other => panic!("the process lost its entry after a loop: {:?}", other),
         }
     }
 }

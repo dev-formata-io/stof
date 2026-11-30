@@ -41,6 +41,13 @@ const p = prompt('hello', 'greet');
 assert(p.empty());
 ```
 
+# Prompt::get(prompt: prompt, index: int) -> prompt
+The part at an index (`prompt[i]` calls this): the same as `at`, which a `for` loop calls.
+```rust
+const p = prompt('hello', 'greet', prompt('hello there'));
+assert_eq(p[0], prompt('hello there')); // Prompt::get(p, 0)
+```
+
 # Prompt::insert(prompt: prompt, index: int, other: prompt) -> void
 Insert a sub-prompt into the given index.
 ```rust

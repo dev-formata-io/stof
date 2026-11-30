@@ -69,8 +69,8 @@ pub(super) fn toml_value(graph: &Graph, val: Val) -> Option<Value> {
         },
         Val::Fn(_dref) => None,
         Val::Data(_dref) => None,
-        Val::List(vals) => Some(value_from_array(graph, vals)),
-        Val::Tup(vals) => Some(value_from_array(graph, vals)),
+        Val::List(vals) => Some(value_from_array(graph, *vals)),
+        Val::Tup(vals) => Some(value_from_array(graph, *vals)),
         Val::Ver(..) => Some(Value::String(val.to_string())),
         Val::Set(vals) => Some(value_from_array(graph, vals.into_iter().collect())),
         Val::Obj(nref) => {

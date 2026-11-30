@@ -49,6 +49,7 @@ lazy_static! {
     pub static ref REMOVE_ALL_LIST: Arc<dyn Instruction> = Arc::new(ListIns::RemoveAll);
     pub static ref INSERT_LIST: Arc<dyn Instruction> = Arc::new(ListIns::Insert);
     pub static ref REPLACE_LIST: Arc<dyn Instruction> = Arc::new(ListIns::Replace);
+    pub static ref SET_LIST: Arc<dyn Instruction> = Arc::new(ListIns::Set);
     pub static ref SORT_LIST: Arc<dyn Instruction> = Arc::new(ListIns::Sort);
     pub static ref SORT_LIST_BY: Arc<dyn Instruction> = Arc::new(ListIns::SortBy);
     pub static ref IS_UNIFORM_LIST: Arc<dyn Instruction> = Arc::new(ListIns::IsUniform);
@@ -97,6 +98,10 @@ pub enum ListIns {
     SortBy,
     IsUniform,
     ToUniform,
+
+    // `list[i] = v`: the item at an index set, as Replace does, except that an index that isn't in the list is an error
+    // (at the end for rev-compatibility)
+    Set,
 }
 #[typetag::serde(name = "ListIns")]
 impl Instruction for ListIns {
@@ -108,13 +113,13 @@ impl Instruction for ListIns {
             },
             Self::PushList => {
                 if let Some(push_var) = env.stack.pop() {
-                    if let Some(list_var) = env.stack.pop() {
+                    if let Some(mut list_var) = env.stack.pop() {
                         {
-                            let mut val = list_var.val.write();
+                            let mut val = list_var.write();
                             let val = val.deref_mut();
                             match &mut *val {
                                 Val::List(values) => {
-                                    values.push_back(push_var.val);
+                                    values.push_back(push_var.into_cell());
                                 },
                                 _ => {}
                             }
@@ -140,21 +145,21 @@ impl Instruction for ListIns {
              *****************************************************************************/
             Self::AppendOther => {
                 if let Some(other_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                    if let Some(mut var) = env.stack.pop() {
                         // a copy of the other list first: it may be this one (l.append(l)), and none of its items may
                         // hold this one
-                        let other = match other_var.val.read().deref() {
+                        let other = match other_var.read().deref() {
                             Val::List(other) => Some(other.clone()),
                             _ => None,
                         };
                         if let Some(other) = &other {
-                            if other.iter().any(|item| var.val.would_hold_itself(item)) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
+                            if other.iter().any(|item| var.would_hold(item)) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
                         }
                         match other.as_ref() {
                             Some(other) => {
-                                match var.val.write().deref_mut() {
+                                match var.write().deref_mut() {
                                     Val::List(list) => {
-                                        list.append(other.clone());
+                                        list.append(*other.clone());
                                         return Ok(None); // does not return anything
                                     },
                                     _ => {}
@@ -173,12 +178,12 @@ impl Instruction for ListIns {
                         to_push.push(env.stack.pop().unwrap());
                     }
                 }
-                if let Some(var) = env.stack.pop() {
-                    if to_push.iter().any(|item| var.val.would_hold_itself(&item.val)) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
-                    match var.val.write().deref_mut() {
+                if let Some(mut var) = env.stack.pop() {
+                    if to_push.iter().any(|item| var.would_hold_var(&item)) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
+                    match var.write().deref_mut() {
                         Val::List(list) => {
                             for var in to_push.into_iter().rev() {
-                                list.push_back(var.val);
+                                list.push_back(var.into_cell());
                             }
                             return Ok(None);
                         },
@@ -194,12 +199,12 @@ impl Instruction for ListIns {
                         to_push.push(env.stack.pop().unwrap());
                     }
                 }
-                if let Some(var) = env.stack.pop() {
-                    if to_push.iter().any(|item| var.val.would_hold_itself(&item.val)) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
-                    match var.val.write().deref_mut() {
+                if let Some(mut var) = env.stack.pop() {
+                    if to_push.iter().any(|item| var.would_hold_var(&item)) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
+                    match var.write().deref_mut() {
                         Val::List(list) => {
                             for var in to_push.into_iter().rev() {
-                                list.push_front(var.val);
+                                list.push_front(var.into_cell());
                             }
                             return Ok(None);
                         },
@@ -209,9 +214,9 @@ impl Instruction for ListIns {
                 Err(Error::ListPushFront)
             },
             Self::PopFront => {
-                if let Some(var) = env.stack.pop() {
+                if let Some(mut var) = env.stack.pop() {
                     let mut res = None;
-                    match var.val.write().deref_mut() {
+                    match var.write().deref_mut() {
                         Val::List(list) => {
                             res = list.pop_front();
                         },
@@ -227,9 +232,9 @@ impl Instruction for ListIns {
                 Err(Error::ListPopFront)
             },
             Self::PopBack => {
-                if let Some(var) = env.stack.pop() {
+                if let Some(mut var) = env.stack.pop() {
                     let mut res = None;
-                    match var.val.write().deref_mut() {
+                    match var.write().deref_mut() {
                         Val::List(list) => {
                             res = list.pop_back();
                         },
@@ -245,8 +250,8 @@ impl Instruction for ListIns {
                 Err(Error::ListPopBack)
             },
             Self::Clear => {
-                if let Some(var) = env.stack.pop() {
-                    match var.val.write().deref_mut() {
+                if let Some(mut var) = env.stack.pop() {
+                    match var.write().deref_mut() {
                         Val::List(list) => {
                             list.clear();
                             return Ok(None);
@@ -257,15 +262,15 @@ impl Instruction for ListIns {
                 Err(Error::ListClear)
             },
             Self::Reverse => {
-                if let Some(var) = env.stack.pop() {
-                    match var.val.write().deref_mut() {
+                if let Some(mut var) = env.stack.pop() {
+                    match var.write().deref_mut() {
                         Val::List(list) => {
                             let new = list
                                 .iter()
                                 .rev()
                                 .map(|v| v.clone())
                                 .collect::<Vector<_>>();
-                            *list = new;
+                            *list = Box::new(new);
                             return Ok(None);
                         },
                         _ => {}
@@ -276,7 +281,7 @@ impl Instruction for ListIns {
             Self::Reversed => {
                 if let Some(var) = env.stack.pop() {
                     let mut new = Vector::default();
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::List(list) => {
                             new = list
                                 .iter()
@@ -288,14 +293,14 @@ impl Instruction for ListIns {
                         },
                         _ => {}
                     }
-                    env.stack.push(Variable::val(Val::List(new)));
+                    env.stack.push(Variable::val(Val::List(Box::new(new))));
                     return Ok(None);
                 }
                 Err(Error::ListReversed)
             },
             Self::Len => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::List(list) => {
                             env.stack.push(Variable::val(Val::Num(Num::Int(list.len() as i64))));
                             return Ok(None);
@@ -308,9 +313,9 @@ impl Instruction for ListIns {
             Self::At => {
                 if let Some(index_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match index_var.val.read().deref() {
+                        match index_var.read().deref() {
                             Val::Num(num) => {
-                                match var.val.read().deref() {
+                                match var.read().deref() {
                                     Val::List(list) => {
                                         if let Some(val) = list.get(num.int() as usize) {
                                             env.stack.push(Variable::refval(val.duplicate(false)));
@@ -331,9 +336,9 @@ impl Instruction for ListIns {
             Self::AtRef => {
                 if let Some(index_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match index_var.val.read().deref() {
+                        match index_var.read().deref() {
                             Val::Num(num) => {
-                                match var.val.read().deref() {
+                                match var.read().deref() {
                                     Val::List(list) => {
                                         if let Some(val) = list.get(num.int() as usize) {
                                             env.stack.push(Variable::refval(val.duplicate(true)));
@@ -353,7 +358,7 @@ impl Instruction for ListIns {
             },
             Self::Empty => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::List(list) => {
                             env.stack.push(Variable::val(Val::Bool(list.is_empty())));
                             return Ok(None);
@@ -365,7 +370,7 @@ impl Instruction for ListIns {
             },
             Self::Any => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::List(list) => {
                             env.stack.push(Variable::val(Val::Bool(!list.is_empty())));
                             return Ok(None);
@@ -377,7 +382,7 @@ impl Instruction for ListIns {
             },
             Self::First => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::List(list) => {
                             if let Some(val) = list.front() {
                                 env.stack.push(Variable::refval(val.duplicate(false)));
@@ -393,7 +398,7 @@ impl Instruction for ListIns {
             },
             Self::Last => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::List(list) => {
                             if let Some(val) = list.back() {
                                 env.stack.push(Variable::refval(val.duplicate(false)));
@@ -409,7 +414,7 @@ impl Instruction for ListIns {
             },
             Self::FirstRef => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::List(list) => {
                             if let Some(val) = list.front() {
                                 env.stack.push(Variable::refval(val.duplicate(true)));
@@ -425,7 +430,7 @@ impl Instruction for ListIns {
             },
             Self::LastRef => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::List(list) => {
                             if let Some(val) = list.back() {
                                 env.stack.push(Variable::refval(val.duplicate(true)));
@@ -442,9 +447,9 @@ impl Instruction for ListIns {
             Self::Join => {
                 if let Some(sep_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match sep_var.val.read().deref() {
+                        match sep_var.read().deref() {
                             Val::Str(sep) => {
-                                match var.val.read().deref() {
+                                match var.read().deref() {
                                     Val::List(list) => {
                                         let mut joined = String::default();
                                         if let Some(first) = list.front() {
@@ -469,10 +474,10 @@ impl Instruction for ListIns {
             Self::Contains => {
                 if let Some(search_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match var.val.read().deref() {
+                        match var.read().deref() {
                             Val::List(list) => {
-                                for list_var in list {
-                                    if search_var.val.read().equal(&list_var.read())?.truthy() {
+                                for list_var in list.iter() {
+                                    if search_var.read().equal(&list_var.read())?.truthy() {
                                         env.stack.push(Variable::val(Val::Bool(true)));
                                         return Ok(None);
                                     }
@@ -489,11 +494,11 @@ impl Instruction for ListIns {
             Self::IndexOf => {
                 if let Some(search_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match var.val.read().deref() {
+                        match var.read().deref() {
                             Val::List(list) => {
                                 let mut index: i64 = 0;
-                                for list_var in list {
-                                    if search_var.val.read().equal(&list_var.read())?.truthy() {
+                                for list_var in list.iter() {
+                                    if search_var.read().equal(&list_var.read())?.truthy() {
                                         env.stack.push(Variable::val(Val::Num(Num::Int(index))));
                                         return Ok(None);
                                     }
@@ -510,10 +515,10 @@ impl Instruction for ListIns {
             },
             Self::Remove => {
                 if let Some(index_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
-                        match index_var.val.read().deref() {
+                    if let Some(mut var) = env.stack.pop() {
+                        match index_var.read().deref() {
                             Val::Num(index) => {
-                                match var.val.write().deref_mut() {
+                                match var.write().deref_mut() {
                                     Val::List(list) => {
                                         let index = index.int() as usize;
                                         if index < list.len() {
@@ -535,19 +540,19 @@ impl Instruction for ListIns {
             },
             Self::RemoveFirst => {
                 if let Some(search_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
-                        if var.val.would_hold_itself(&search_var.val) {
+                    if let Some(mut var) = env.stack.pop() {
+                        if var.would_hold_var(&search_var) {
                             // it can't be one of the list's items (nothing holds itself), and comparing it would read
                             // the list while it's locked
                             env.stack.push(Variable::val(Val::Null));
                             return Ok(None);
                         }
-                        match var.val.write().deref_mut() {
+                        match var.write().deref_mut() {
                             Val::List(list) => {
                                 let mut index: usize = 0;
                                 let mut found = false;
                                 for list_var in list.iter() {
-                                    if search_var.val.read().equal(&list_var.read())?.truthy() {
+                                    if search_var.read().equal(&list_var.read())?.truthy() {
                                         found = true;
                                         break;
                                     }
@@ -569,21 +574,21 @@ impl Instruction for ListIns {
             },
             Self::RemoveLast => {
                 if let Some(search_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
-                        if var.val.would_hold_itself(&search_var.val) {
+                    if let Some(mut var) = env.stack.pop() {
+                        if var.would_hold_var(&search_var) {
                             // it can't be one of the list's items (nothing holds itself), and comparing it would read
                             // the list while it's locked
                             env.stack.push(Variable::val(Val::Null));
                             return Ok(None);
                         }
-                        match var.val.write().deref_mut() {
+                        match var.write().deref_mut() {
                             Val::List(list) => {
                                 // search from the end (an empty list, or no match, finds nothing)
                                 let mut index: usize = list.len();
                                 let mut found = false;
                                 for list_var in list.iter().rev() {
                                     index -= 1;
-                                    if search_var.val.read().equal(&list_var.read())?.truthy() {
+                                    if search_var.read().equal(&list_var.read())?.truthy() {
                                         found = true;
                                         break;
                                     }
@@ -604,19 +609,19 @@ impl Instruction for ListIns {
             },
             Self::RemoveAll => {
                 if let Some(search_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
-                        if var.val.would_hold_itself(&search_var.val) {
+                    if let Some(mut var) = env.stack.pop() {
+                        if var.would_hold_var(&search_var) {
                             // it can't be one of the list's items (nothing holds itself), and comparing it would read
                             // the list while it's locked
                             env.stack.push(Variable::val(Val::Bool(false)));
                             return Ok(None);
                         }
-                        match var.val.write().deref_mut() {
+                        match var.write().deref_mut() {
                             Val::List(list) => {
                                 let mut index: usize = 0;
                                 let mut matches = Vec::new();
                                 for list_var in list.iter() {
-                                    if search_var.val.read().equal(&list_var.read())?.truthy() {
+                                    if search_var.read().equal(&list_var.read())?.truthy() {
                                         matches.push(index);
                                     }
                                     index += 1;
@@ -639,19 +644,19 @@ impl Instruction for ListIns {
             Self::Insert => {
                 if let Some(insert_var) = env.stack.pop() {
                     if let Some(index_var) = env.stack.pop() {
-                        if let Some(var) = env.stack.pop() {
-                            if var.val.would_hold_itself(&insert_var.val) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
-                            match index_var.val.read().deref() {
+                        if let Some(mut var) = env.stack.pop() {
+                            if var.would_hold_var(&insert_var) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
+                            match index_var.read().deref() {
                                 Val::Num(index) => {
-                                    match var.val.write().deref_mut() {
+                                    match var.write().deref_mut() {
                                         Val::List(list) => {
                                             let int = index.int();
                                             if int < 0 {
-                                                list.push_front(insert_var.val);
+                                                list.push_front(insert_var.into_cell());
                                             } else if int as usize >= list.len() { // past the end (or an empty list)
-                                                list.push_back(insert_var.val);
+                                                list.push_back(insert_var.into_cell());
                                             } else {
-                                                list.insert(int as usize, insert_var.val);
+                                                list.insert(int as usize, insert_var.into_cell());
                                             }
                                             return Ok(None);
                                         },
@@ -665,14 +670,32 @@ impl Instruction for ListIns {
                 }
                 Err(Error::ListInsert)
             },
+            Self::Set => {
+                let (Some(value_var), Some(index_var), Some(mut var)) = (env.stack.pop(), env.stack.pop(), env.stack.pop()) else {
+                    return Err(Error::ListReplace);
+                };
+                if var.would_hold_var(&value_var) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
+                let Val::Num(index) = index_var.read().deref().clone() else { return Err(Error::ListReplace); };
+                match var.write().deref_mut() {
+                    Val::List(list) => {
+                        let at = index.int();
+                        if at < 0 || at as usize >= list.len() {
+                            return Err(Error::Custom(format!("index {at} isn't in this list (length {})", list.len()).into()));
+                        }
+                        list.set(at as usize, value_var.into_cell());
+                        Ok(None)
+                    },
+                    _ => Err(Error::ListReplace),
+                }
+            },
             Self::Replace => {
                 if let Some(replace_var) = env.stack.pop() {
                     if let Some(index_var) = env.stack.pop() {
-                        if let Some(var) = env.stack.pop() {
-                            if var.val.would_hold_itself(&replace_var.val) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
-                            match index_var.val.read().deref() {
+                        if let Some(mut var) = env.stack.pop() {
+                            if var.would_hold_var(&replace_var) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
+                            match index_var.read().deref() {
                                 Val::Num(index) => {
-                                    match var.val.write().deref_mut() {
+                                    match var.write().deref_mut() {
                                         Val::List(list) => {
                                             let int = index.int();
                                             let index: usize;
@@ -685,7 +708,7 @@ impl Instruction for ListIns {
                                             }
                                             if let Some(val) = list.get_mut(index) {
                                                 env.stack.push(Variable::refval(val.clone()));
-                                                *val = replace_var.val;
+                                                *val = replace_var.into_cell();
                                             } else {
                                                 env.stack.push(Variable::val(Val::Null));
                                             }
@@ -702,8 +725,8 @@ impl Instruction for ListIns {
                 Err(Error::ListReplace)
             },
             Self::Sort => {
-                if let Some(var) = env.stack.pop() {
-                    match var.val.write().deref_mut() {
+                if let Some(mut var) = env.stack.pop() {
+                    match var.write().deref_mut() {
                         Val::List(list) => {
                             list.sort();
                             return Ok(None);
@@ -716,9 +739,9 @@ impl Instruction for ListIns {
             Self::SortBy => {
                 if let Some(cmp) = env.stack.pop() {
                     if let Some(cmp) = cmp.try_func() {
-                        if let Some(var) = env.stack.pop() {
+                        if let Some(mut var) = env.stack.pop() {
                             // sorted from a copy, not under the list's lock: the compare function may read the list
-                            let snapshot = match var.val.read().deref() {
+                            let snapshot = match var.read().deref() {
                                 Val::List(list) => Some(list.clone()),
                                 _ => None,
                             };
@@ -752,6 +775,7 @@ impl Instruction for ListIns {
                                                 Arc::new(Base::Variable(Variable::refval(b.clone()))) as Arc<dyn Instruction>,
                                             ],
                                             oself: None,
+                                            site: Default::default(),
                                         });
                                         let mut env = env_cell.borrow_mut();
                                         let mut graph = graph_cell.borrow_mut();
@@ -761,7 +785,7 @@ impl Instruction for ListIns {
                                                     match func_ins.exec(&mut env, *graph.deref_mut(), -1) {
                                                         Ok(_res) => {
                                                             if let Some(ret) = (*env.deref_mut()).stack.pop() {
-                                                                match ret.val.read().deref() {
+                                                                match ret.read().deref() {
                                                                     Val::Num(num) => {
                                                                         let i = num.int();
                                                                         if i > 0 { return std::cmp::Ordering::Greater; }
@@ -792,7 +816,7 @@ impl Instruction for ListIns {
                                         return Err(err);
                                     }
                                     let sorted: Vector<_> = items.into_iter().collect();
-                                    if let Val::List(list) = var.val.write().deref_mut() { *list = sorted; }
+                                    if let Val::List(list) = var.write().deref_mut() { *list = Box::new(sorted); }
                                     return Ok(None);
                                 },
                                 _ => {}
@@ -804,7 +828,7 @@ impl Instruction for ListIns {
             },
             Self::IsUniform => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::List(list) => {
                             let mut uniform_type;
                             if list.is_empty() {
@@ -833,12 +857,12 @@ impl Instruction for ListIns {
             },
             Self::ToUniform => {
                 if let Some(type_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
-                        match type_var.val.read().deref() {
+                    if let Some(mut var) = env.stack.pop() {
+                        match type_var.read().deref() {
                             Val::Str(type_str) => {
                                 match parse_type_complete(type_str.as_str()) {
                                     Ok(ctype) => {
-                                        match var.val.write().deref_mut() {
+                                        match var.write().deref_mut() {
                                             Val::List(list) => {
                                                 let context = env.self_ptr();
                                                 for val in list.iter_mut() {

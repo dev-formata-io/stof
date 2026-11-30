@@ -93,13 +93,13 @@ impl Instruction for MapIns {
             Self::PushMap => {
                 if let Some(value_var) = env.stack.pop() {
                     if let Some(key_var) = env.stack.pop() {
-                        if let Some(map_var) = env.stack.pop() {
+                        if let Some(mut map_var) = env.stack.pop() {
                             {
-                                let mut val = map_var.val.write();
+                                let mut val = map_var.write();
                                 let val = val.deref_mut();
                                 match &mut *val {
                                     Val::Map(map) => {
-                                        map.insert(key_var.val, value_var.val);
+                                        map.insert(key_var.into_cell(), value_var.into_cell());
                                     },
                                     _ => {}
                                 }
@@ -127,19 +127,19 @@ impl Instruction for MapIns {
              *****************************************************************************/
             Self::AppendOther => {
                 if let Some(other) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
-                        if std::sync::Arc::ptr_eq(&other.val.0, &var.val.0) { return Ok(None); } // m.append(m): nothing new
+                    if let Some(mut var) = env.stack.pop() {
+                        if other.same_cell(&var) { return Ok(None); } // m.append(m): nothing new
                         // a copy of the other map first, and none of its keys or values may hold this one
-                        let other = match other.val.read().deref() {
+                        let other = match other.read().deref() {
                             Val::Map(other) => Some(other.clone()),
                             _ => None,
                         };
                         if let Some(other) = &other {
-                            if other.iter().any(|(k, v)| var.val.would_hold_itself(k) || var.val.would_hold_itself(v)) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
+                            if other.iter().any(|(k, v)| var.would_hold(k) || var.would_hold(v)) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
                         }
                         match other.as_ref() {
                             Some(other) => {
-                                match var.val.write().deref_mut() {
+                                match var.write().deref_mut() {
                                     Val::Map(map) => {
                                         for (k, v) in other.iter() {
                                             map.insert(k.duplicate(false), v.duplicate(false));
@@ -156,8 +156,8 @@ impl Instruction for MapIns {
                 Err(Error::MapAppendOther)
             },
             Self::Clear => {
-                if let Some(var) = env.stack.pop() {
-                    match var.val.write().deref_mut() {
+                if let Some(mut var) = env.stack.pop() {
+                    match var.write().deref_mut() {
                         Val::Map(map) => {
                             map.clear();
                             return Ok(None);
@@ -170,9 +170,9 @@ impl Instruction for MapIns {
             Self::Contains => {
                 if let Some(test_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match var.val.read().deref() {
+                        match var.read().deref() {
                             Val::Map(map) => {
-                                let contains = map.contains_key(&test_var.val);
+                                let contains = map.contains_key(&test_var.cell());
                                 env.stack.push(Variable::val(Val::Bool(contains)));
                                 return Ok(None);
                             },
@@ -184,10 +184,10 @@ impl Instruction for MapIns {
             },
             Self::First => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Map(map) => {
                             if let Some((key, val)) = map.get_min() {
-                                env.stack.push(Variable::val(Val::Tup(vector![key.duplicate(false), val.duplicate(false)])));
+                                env.stack.push(Variable::val(Val::Tup(Box::new(vector![key.duplicate(false), val.duplicate(false)]))));
                             } else {
                                 env.stack.push(Variable::val(Val::Null));
                             }
@@ -200,10 +200,10 @@ impl Instruction for MapIns {
             },
             Self::Last => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Map(map) => {
                             if let Some((key, val)) = map.get_max() {
-                                env.stack.push(Variable::val(Val::Tup(vector![key.duplicate(false), val.duplicate(false)])));
+                                env.stack.push(Variable::val(Val::Tup(Box::new(vector![key.duplicate(false), val.duplicate(false)]))));
                             } else {
                                 env.stack.push(Variable::val(Val::Null));
                             }
@@ -216,10 +216,10 @@ impl Instruction for MapIns {
             },
             Self::FirstRef => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Map(map) => {
                             if let Some((key, val)) = map.get_min() {
-                                env.stack.push(Variable::val(Val::Tup(vector![key.duplicate(false), val.duplicate(true)])));
+                                env.stack.push(Variable::val(Val::Tup(Box::new(vector![key.duplicate(false), val.duplicate(true)]))));
                             } else {
                                 env.stack.push(Variable::val(Val::Null));
                             }
@@ -232,10 +232,10 @@ impl Instruction for MapIns {
             },
             Self::LastRef => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Map(map) => {
                             if let Some((key, val)) = map.get_max() {
-                                env.stack.push(Variable::val(Val::Tup(vector![key.duplicate(false), val.duplicate(true)])));
+                                env.stack.push(Variable::val(Val::Tup(Box::new(vector![key.duplicate(false), val.duplicate(true)]))));
                             } else {
                                 env.stack.push(Variable::val(Val::Null));
                             }
@@ -249,9 +249,9 @@ impl Instruction for MapIns {
             Self::Get => {
                 if let Some(search_val) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match var.val.read().deref() {
+                        match var.read().deref() {
                             Val::Map(map) => {
-                                if let Some(val) = map.get(&search_val.val) {
+                                if let Some(val) = map.get(&search_val.cell()) {
                                     env.stack.push(Variable::refval(val.duplicate(false)));
                                 } else {
                                     env.stack.push(Variable::val(Val::Null));
@@ -267,9 +267,9 @@ impl Instruction for MapIns {
             Self::GetRef => {
                 if let Some(search_val) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match var.val.read().deref() {
+                        match var.read().deref() {
                             Val::Map(map) => {
-                                if let Some(val) = map.get(&search_val.val) {
+                                if let Some(val) = map.get(&search_val.cell()) {
                                     env.stack.push(Variable::refval(val.duplicate(true)));
                                 } else {
                                     env.stack.push(Variable::val(Val::Null));
@@ -285,11 +285,11 @@ impl Instruction for MapIns {
             Self::Insert => {
                 if let Some(value_var) = env.stack.pop() {
                     if let Some(key_var) = env.stack.pop() {
-                        if let Some(var) = env.stack.pop() {
-                            if var.val.would_hold_itself(&key_var.val) || var.val.would_hold_itself(&value_var.val) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
-                            match var.val.write().deref_mut() {
+                        if let Some(mut var) = env.stack.pop() {
+                            if var.would_hold_var(&key_var) || var.would_hold_var(&value_var) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
+                            match var.write().deref_mut() {
                                 Val::Map(map) => {
-                                    if let Some(old) = map.insert(key_var.val, value_var.val) {
+                                    if let Some(old) = map.insert(key_var.into_cell(), value_var.into_cell()) {
                                         env.stack.push(Variable::refval(old));
                                     } else {
                                         env.stack.push(Variable::val(Val::Null));
@@ -305,7 +305,7 @@ impl Instruction for MapIns {
             },
             Self::Empty => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Map(map) => {
                             env.stack.push(Variable::val(Val::Bool(map.is_empty())));
                             return Ok(None);
@@ -317,7 +317,7 @@ impl Instruction for MapIns {
             },
             Self::Any => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Map(map) => {
                             env.stack.push(Variable::val(Val::Bool(!map.is_empty())));
                             return Ok(None);
@@ -329,7 +329,7 @@ impl Instruction for MapIns {
             },
             Self::Keys => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Map(map) => {
                             let mut keys = OrdSet::default();
                             for key in map.keys() {
@@ -345,13 +345,13 @@ impl Instruction for MapIns {
             },
             Self::Values => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Map(map) => {
                             let mut values = Vector::default();
                             for val in map.values() {
                                 values.push_back(val.duplicate(false));
                             }
-                            env.stack.push(Variable::val(Val::List(values)));
+                            env.stack.push(Variable::val(Val::List(Box::new(values))));
                             return Ok(None);
                         },
                         _ => {}
@@ -361,13 +361,13 @@ impl Instruction for MapIns {
             },
             Self::ValuesRef => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Map(map) => {
                             let mut values = Vector::default();
                             for val in map.values() {
                                 values.push_back(val.duplicate(true));
                             }
-                            env.stack.push(Variable::val(Val::List(values)));
+                            env.stack.push(Variable::val(Val::List(Box::new(values))));
                             return Ok(None);
                         },
                         _ => {}
@@ -377,7 +377,7 @@ impl Instruction for MapIns {
             },
             Self::Len => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Map(map) => {
                             env.stack.push(Variable::val(Val::Num(Num::Int(map.len() as i64))));
                             return Ok(None);
@@ -390,13 +390,13 @@ impl Instruction for MapIns {
             Self::At => {
                 if let Some(index_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match var.val.read().deref() {
+                        match var.read().deref() {
                             Val::Map(map) => {
-                                match index_var.val.read().deref() {
+                                match index_var.read().deref() {
                                     Val::Num(num) => {
                                         let index = num.int() as usize;
                                         if let Some((key, val)) = map.iter().nth(index) {
-                                            env.stack.push(Variable::val(Val::Tup(vector![key.duplicate(false), val.duplicate(false)])));
+                                            env.stack.push(Variable::val(Val::Tup(Box::new(vector![key.duplicate(false), val.duplicate(false)]))));
                                         } else {
                                             env.stack.push(Variable::val(Val::Null));
                                         }
@@ -414,13 +414,13 @@ impl Instruction for MapIns {
             Self::AtRef => {
                 if let Some(index_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match var.val.read().deref() {
+                        match var.read().deref() {
                             Val::Map(map) => {
-                                match index_var.val.read().deref() {
+                                match index_var.read().deref() {
                                     Val::Num(num) => {
                                         let index = num.int() as usize;
                                         if let Some((key, val)) = map.iter().nth(index) {
-                                            env.stack.push(Variable::val(Val::Tup(vector![key.duplicate(false), val.duplicate(true)])));
+                                            env.stack.push(Variable::val(Val::Tup(Box::new(vector![key.duplicate(false), val.duplicate(true)]))));
                                         } else {
                                             env.stack.push(Variable::val(Val::Null));
                                         }
@@ -436,14 +436,14 @@ impl Instruction for MapIns {
                 Err(Error::MapAt)
             },
             Self::PopFirst => {
-                if let Some(var) = env.stack.pop() {
-                    match var.val.write().deref_mut() {
+                if let Some(mut var) = env.stack.pop() {
+                    match var.write().deref_mut() {
                         Val::Map(map) => {
                             let (value, new_map) = map.without_min_with_key();
                             *map = new_map;
 
                             if let Some((key, val)) = value {
-                                env.stack.push(Variable::val(Val::Tup(vector![key, val])));
+                                env.stack.push(Variable::val(Val::Tup(Box::new(vector![key, val]))));
                             } else {
                                 env.stack.push(Variable::val(Val::Null));
                             }
@@ -455,14 +455,14 @@ impl Instruction for MapIns {
                 Err(Error::MapPopFirst)
             },
             Self::PopLast => {
-                if let Some(var) = env.stack.pop() {
-                    match var.val.write().deref_mut() {
+                if let Some(mut var) = env.stack.pop() {
+                    match var.write().deref_mut() {
                         Val::Map(map) => {
                             let (value, new_map) = map.without_max_with_key();
                             *map = new_map;
                             
                             if let Some((key, val)) = value {
-                                env.stack.push(Variable::val(Val::Tup(vector![key, val])));
+                                env.stack.push(Variable::val(Val::Tup(Box::new(vector![key, val]))));
                             } else {
                                 env.stack.push(Variable::val(Val::Null));
                             }
@@ -475,15 +475,15 @@ impl Instruction for MapIns {
             },
             Self::Remove => {
                 if let Some(search_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
-                        if var.val.would_hold_itself(&search_var.val) {
+                    if let Some(mut var) = env.stack.pop() {
+                        if var.would_hold_var(&search_var) {
                             // not a key (nothing holds itself), and comparing it would read the map while it's locked
                             env.stack.push(Variable::val(Val::Null));
                             return Ok(None);
                         }
-                        match var.val.write().deref_mut() {
+                        match var.write().deref_mut() {
                             Val::Map(map) => {
-                                if let Some(val) = map.remove(&search_var.val) {
+                                if let Some(val) = map.remove(&search_var.cell()) {
                                     env.stack.push(Variable::refval(val));
                                 } else {
                                     env.stack.push(Variable::val(Val::Null));

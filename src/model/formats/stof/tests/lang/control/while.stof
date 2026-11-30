@@ -175,3 +175,37 @@ Loop: {
         assert_eq(i, 6);
     }
 }
+
+
+/// Counts with a loop that branches, continues, breaks, catches, and calls itself: each call runs the same (shared)
+/// instructions, so every jump has to land in its own call's loop.
+fn walk(n: int) -> int {
+    let total = 0;
+    let i = 0;
+    while (true) {
+        i += 1;
+        if (i > n) break;
+        if (i % 2 == 0) { total += 10; continue; }
+        else if (i % 3 == 0) total += 100;
+        else total += 1;
+        try {
+            if (i == 5) throw('five');
+        } catch {
+            total += 1000;
+        }
+        if (n > 2 && i == 1) total += self.walk(n - 2);
+    }
+    return total;
+}
+
+#[test]
+fn shared_code_jumps() {
+    // walk(n): evens add 10, odd multiples of 3 add 100, other odds 1, and 5 adds 1000 more; at i == 1, walk(n - 2)
+    assert_eq(self.walk(1), 1);
+    assert_eq(self.walk(2), 11);
+    assert_eq(self.walk(3), 111 + self.walk(1));
+    assert_eq(self.walk(6), 1132 + self.walk(4));
+    for (let round = 0; round < 3; round += 1) {
+        assert_eq(self.walk(7), 1133 + self.walk(5)); // the same again: nothing remembered goes stale
+    }
+}

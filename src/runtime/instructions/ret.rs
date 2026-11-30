@@ -27,6 +27,17 @@ pub struct RetIns {
 #[typetag::serde(name = "RetIns")]
 impl Instruction for RetIns {
     fn exec(&self, _env: &mut ProcEnv, _graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        Ok(Some(self.expansion()))
+    }
+
+    fn expand_static(&self) -> Option<Vec<Arc<dyn Instruction>>> {
+        Some(self.expansion().instructions.into())
+    }
+}
+impl RetIns {
+    /// What this always expands into, whatever the process and graph: a frame holds these in its place
+    /// (see `Instruction::expand_static`).
+    fn expansion(&self) -> Instructions {
         let mut instructions = Instructions::default();
         
         if let Some(ins) = &self.expr {
@@ -34,6 +45,6 @@ impl Instruction for RetIns {
         }
 
         instructions.push(FN_RETURN.clone());
-        Ok(Some(instructions))
+        instructions
     }
 }

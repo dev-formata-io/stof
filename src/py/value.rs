@@ -47,7 +47,7 @@ pub fn py_any_to_val(py: &Bound<'_, PyAny>, graph: &Graph) -> Val {
                     if id_type.len() == 2 {
                         let pid = SId::from(id_type[0]);
                         let Ok(ty) = crate::parser::types::parse_type_complete(id_type[1]) else { return Val::Str(value.into()); };
-                        return Val::Promise(pid, ty);
+                        return Val::Promise(pid, Box::new(ty));
                     }
                 }
             }
@@ -83,14 +83,14 @@ pub fn py_any_to_val(py: &Bound<'_, PyAny>, graph: &Graph) -> Val {
         for val in res {
             list.push_back(ValRef::new(py_any_to_val(&val, graph)));
         }
-        return Val::List(list);
+        return Val::List(Box::new(list));
     }
     if let Ok(res) = py.cast::<PyTuple>() {
         let mut tup = Vector::default();
         for val in res {
             tup.push_back(ValRef::new(py_any_to_val(&val, graph)));
         }
-        return Val::Tup(tup);
+        return Val::Tup(Box::new(tup));
     }
     if let Ok(res) = py.cast::<PyRange>() {
         if let Ok(iter) = res.try_iter() {
@@ -103,7 +103,7 @@ pub fn py_any_to_val(py: &Bound<'_, PyAny>, graph: &Graph) -> Val {
                     Err(_) => {},
                 }
             }
-            return Val::List(list);
+            return Val::List(Box::new(list));
         }
     }
 
@@ -169,7 +169,7 @@ pub fn py_any_to_raw_val(py: &Bound<'_, PyAny>) -> Val {
                     if id_type.len() == 2 {
                         let pid = SId::from(id_type[0]);
                         let Ok(ty) = crate::parser::types::parse_type_complete(id_type[1]) else { return Val::Str(value.into()); };
-                        return Val::Promise(pid, ty);
+                        return Val::Promise(pid, Box::new(ty));
                     }
                 }
             }
@@ -205,14 +205,14 @@ pub fn py_any_to_raw_val(py: &Bound<'_, PyAny>) -> Val {
         for val in res {
             list.push_back(ValRef::new(py_any_to_raw_val(&val)));
         }
-        return Val::List(list);
+        return Val::List(Box::new(list));
     }
     if let Ok(res) = py.cast::<PyTuple>() {
         let mut tup = Vector::default();
         for val in res {
             tup.push_back(ValRef::new(py_any_to_raw_val(&val)));
         }
-        return Val::Tup(tup);
+        return Val::Tup(Box::new(tup));
     }
     if let Ok(res) = py.cast::<PyRange>() {
         if let Ok(iter) = res.try_iter() {
@@ -225,7 +225,7 @@ pub fn py_any_to_raw_val(py: &Bound<'_, PyAny>) -> Val {
                     Err(_) => {},
                 }
             }
-            return Val::List(list);
+            return Val::List(Box::new(list));
         }
     }
 
@@ -321,14 +321,14 @@ pub fn val_to_py(py: Python<'_>, val: Val) -> Bound<'_, PyAny> {
         },
         Val::List(list) => {
             let mut items = vec![];
-            for v in list {
+            for v in *list {
                 items.push(val_to_py(py, v.read().clone()));
             }
             PyList::new(py, items).map(|list| list.into_any()).unwrap_or_else(|_| PyList::empty(py).into_any())
         },
         Val::Tup(tup) => {
             let mut items = vec![];
-            for v in tup {
+            for v in *tup {
                 items.push(val_to_py(py, v.read().clone()));
             }
             PyTuple::new(py, items).map(|tup| tup.into_any()).unwrap_or_else(|_| PyTuple::empty(py).into_any())

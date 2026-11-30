@@ -17,7 +17,8 @@
 use std::sync::Arc;
 use arcstr::ArcStr;
 use imbl::{vector, Vector};
-use nom::{bytes::complete::tag, branch::alt, character::complete::{char, multispace0}, combinator::opt, sequence::{delimited, preceded, terminated}, IResult, Parser};
+use nom::{branch::alt, character::complete::{char, multispace0}, combinator::opt, sequence::{delimited, preceded, terminated}, IResult, Parser};
+use crate::parser::ident::keyword;
 use crate::{parser::{doc::StofParseError, expr::expr, ident::ident, statement::{assign::assign, declare::declare_statement, noscope_block, statement}, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{block::Block, whiles::WhileIns, Base}, Val}};
 
 
@@ -26,7 +27,7 @@ pub fn for_loop(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, Stof
     let (input, _) = whitespace(input)?;
 
     let (input, loop_tag) = opt(terminated(preceded(char('^'), ident), multispace0)).parse(input)?;
-    let (input, control) = preceded(terminated(tag("for"), multispace0), delimited(char('('), declare_test_inc, char(')'))).parse(input)?;
+    let (input, control) = preceded(terminated(keyword("for"), multispace0), delimited(char('('), declare_test_inc, char(')'))).parse(input)?;
     let (input, ins) = alt((
         noscope_block,
         statement

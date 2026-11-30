@@ -670,6 +670,7 @@ impl<'ctx> Drop for ParseContext<'ctx> {
                     search: None,
                     args: vector![],
                     oself: None,
+                    site: Default::default(),
                 });
                 self.runtime.push_running_proc(Process::from(ins), &mut self.graph);
             }

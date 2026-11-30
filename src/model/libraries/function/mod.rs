@@ -149,9 +149,9 @@ impl Instruction for FuncIns {
                                     ValRef::new(Val::Str(param.name.as_ref().into())),
                                     ValRef::new(Val::Str(param.param_type.rt_type_of(&graph)))
                                 ];
-                                params.push_back(ValRef::new(Val::Tup(tup)));
+                                params.push_back(ValRef::new(Val::Tup(Box::new(tup))));
                             }
-                            env.stack.push(Variable::val(Val::List(params)));
+                            env.stack.push(Variable::val(Val::List(Box::new(params))));
                             return Ok(None);
                         }
                     }
@@ -174,7 +174,7 @@ impl Instruction for FuncIns {
                     if let Some(var) = env.stack.pop() {
                         if let Some(dref) = var.try_func() {
                             if let Some(func) = graph.get_stof_data::<Func>(&dref) {
-                                match attr_var.val.read().deref() {
+                                match attr_var.read().deref() {
                                     Val::Str(attr) => {
                                         let res = func.attributes.contains_key(attr.as_str());
                                         env.stack.push(Variable::val(Val::Bool(res)));
@@ -208,11 +208,11 @@ impl Instruction for FuncIns {
                 let name = env.stack.pop();
                 let func = env.stack.pop().and_then(|var| var.try_func());
                 let (Some(func), Some(name)) = (func, name) else { return Err(Error::FnAttributes) };
-                let name = match name.val.read().deref() {
+                let name = match name.read().deref() {
                     Val::Str(name) => name.to_string(),
                     _ => return Err(Error::FnAttributes),
                 };
-                let changed = graph.set_attribute(Err(func.dref), &name, value.map(|value| value.val.read().clone()))?;
+                let changed = graph.set_attribute(Err(func.dref), &name, value.map(|value| value.get()))?;
                 env.stack.push(Variable::val(Val::Bool(changed)));
                 Ok(None)
             },
@@ -234,7 +234,7 @@ impl Instruction for FuncIns {
                         for node in dref.data_nodes(&graph) {
                             nodes.push_back(ValRef::new(Val::Obj(node)));
                         }
-                        env.stack.push(Variable::val(Val::List(nodes)));
+                        env.stack.push(Variable::val(Val::List(Box::new(nodes))));
                         return Ok(None);
                     }
                 }
@@ -270,6 +270,7 @@ impl Instruction for FuncIns {
                             stack: false,
                             args,
                             oself: None,
+                            site: Default::default(),
                         }));
                         return Ok(Some(instructions));
                     }
@@ -286,9 +287,9 @@ impl Instruction for FuncIns {
                         }
                     }
                     for var in vars.into_iter().rev() {
-                        match var.val.read().deref() {
+                        match var.read().deref() {
                             Val::List(list_args) => {
-                                for larg in list_args {
+                                for larg in list_args.iter() {
                                     args.push_back(Arc::new(Base::Variable(Variable::refval(larg.clone()))));
                                 }
                             },
@@ -298,7 +299,7 @@ impl Instruction for FuncIns {
                                 }
                             },
                             _ => {
-                                args.push_back(Arc::new(Base::Variable(Variable::refval(var.val.clone()))));
+                                args.push_back(Arc::new(Base::Variable(Variable::refval(var.cell()))));
                             }
                         }
                     }
@@ -314,6 +315,7 @@ impl Instruction for FuncIns {
                             stack: false,
                             args,
                             oself: None,
+                            site: Default::default(),
                         }));
                         return Ok(Some(instructions));
                     }

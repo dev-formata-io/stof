@@ -45,7 +45,7 @@ pub fn to_graph_value(js: JsValue, doc: &Graph) -> Val {
             if id_type.len() == 2 {
                 let pid = SId::from(id_type[0]);
                 let Ok(ty) = crate::parser::types::parse_type_complete(id_type[1]) else { return Val::Str(val.into()); };
-                return Val::Promise(pid, ty);
+                return Val::Promise(pid, Box::new(ty));
             }
         }
         return Val::Str(val.into());
@@ -56,7 +56,7 @@ pub fn to_graph_value(js: JsValue, doc: &Graph) -> Val {
         for val in array {
             res.push_back(ValRef::new(to_graph_value(val, doc)));
         }
-        return Val::List(res);
+        return Val::List(Box::new(res));
     }
 
     #[allow(irrefutable_let_patterns)]
@@ -141,7 +141,7 @@ pub fn to_raw_value(js: JsValue) -> Val {
         for val in array {
             res.push_back(ValRef::new(to_raw_value(val)));
         }
-        return Val::List(res);
+        return Val::List(Box::new(res));
     }
 
     #[allow(irrefutable_let_patterns)]
@@ -233,14 +233,14 @@ impl From<Val> for JsValue {
             Val::Obj(nref) => Self::from_str(nref.as_ref()),
             Val::List(vals) => {
                 let array = Array::new();
-                for val in vals {
+                for val in *vals {
                     array.push(&Self::from(val.read().clone()));
                 }
                 Self::from(array)
             },
             Val::Tup(vals) => {
                 let array = Array::new();
-                for val in vals {
+                for val in *vals {
                     array.push(&Self::from(val.read().clone()));
                 }
                 Self::from(array)

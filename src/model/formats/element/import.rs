@@ -196,7 +196,7 @@ fn content(graph: &mut Graph, node: &NodeRef, elem: Elem) {
                     list.push_back(ValRef::new(Val::Obj(child)));
                 }
             }
-            insert(graph, node, &name, Val::List(list), FxHashMap::default());
+            insert(graph, node, &name, Val::List(Box::new(list)), FxHashMap::default());
         }
     }
 

@@ -300,3 +300,35 @@ fn a_variable_declared_after_the_arrow_is_still_seen_by_a_call_from_here() {
     const later = 3;
     assert_eq(read(), 3);
 }
+
+
+/*****************************************************************************
+ * Scopes with many variables.
+ *****************************************************************************/
+
+#[test]
+/// Each variable is found by its name among many in one scope, an inner scope's variable hides an outer one only
+/// inside it, and a name is free to declare again once its scope ends.
+fn many_variables_in_scopes() {
+    const a0 = 0; const a1 = 1; const a2 = 2; const a3 = 3; const a4 = 4; const a5 = 5; const a6 = 6; const a7 = 7;
+    const a8 = 8; const a9 = 9; const b0 = 10; const b1 = 11; const b2 = 12; const b3 = 13; const b4 = 14;
+    const b5 = 15; const b6 = 16; const b7 = 17; const b8 = 18; const b9 = 19; const c0 = 20; const c1 = 21;
+    const c2 = 22; const c3 = 23; const c4 = 24; const c5 = 25; const c6 = 26; const c7 = 27; const c8 = 28;
+    const c9 = 29; const d0 = 30; const d1 = 31; const d2 = 32; const d3 = 33; const d4 = 34; const d5 = 35;
+    let total = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9;
+    total += c0 + c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8 + c9 + d0 + d1 + d2 + d3 + d4 + d5;
+    assert_eq(total, 630);
+    {
+        const a0 = 'inner';
+        const fresh = 1;
+        assert_eq(a0, 'inner');
+        assert_eq(d5, 35);
+        total += fresh;
+    }
+    assert_eq(a0, 0);
+    assert_eq(total, 631);
+    const fresh = 2; // its earlier scope has ended
+    assert_eq(fresh, 2);
+    const read = (): int => c4 + d5; // an arrow that captures from a scope with many variables
+    assert_eq(read(), 59);
+}

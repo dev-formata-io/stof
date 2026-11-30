@@ -47,7 +47,7 @@ pub(super) fn parse_toml_field_value(graph: &mut Graph, node: &NodeRef, value: V
         Value::Array(vals) => {
             let mut tf_arr = Vector::default();
             parse_toml_array_values(graph, node, vals, &mut tf_arr);
-            Field::new(Variable::new(graph, true, Val::List(tf_arr), false), None)
+            Field::new(Variable::new(graph, true, Val::List(Box::new(tf_arr)), false), None)
         },
         Value::Table(value) => {
             // Parsing into an object that already has this object field: continue into it (merge)
@@ -87,7 +87,7 @@ pub(super) fn parse_toml_array_values(graph: &mut Graph, node: &NodeRef, vals: V
             Value::Array(vals) => {
                 let mut tf_arr = Vector::default();
                 parse_toml_array_values(graph, node, vals, &mut tf_arr);
-                res.push_back(ValRef::new(Val::List(tf_arr)));
+                res.push_back(ValRef::new(Val::List(Box::new(tf_arr))));
             },
             Value::Table(table) => {
                 let id = SId::default();

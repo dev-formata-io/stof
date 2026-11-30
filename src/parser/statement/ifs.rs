@@ -17,13 +17,14 @@
 use std::sync::Arc;
 use imbl::{vector, Vector};
 use nom::{branch::alt, bytes::complete::tag, character::complete::{char, multispace0}, combinator::opt, multi::many0, sequence::{delimited, preceded, terminated}, IResult, Parser};
+use crate::parser::ident::keyword;
 use crate::{parser::{doc::StofParseError, expr::expr, statement::{block, statement}, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::ifs::IfIns}};
 
 
 /// If statement.
 pub fn if_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
     let (input, _) = whitespace(input)?;
-    let (input, if_expr_test) = preceded(terminated(tag("if"), multispace0), delimited(char('('), expr, char(')'))).parse(input)?;
+    let (input, if_expr_test) = preceded(terminated(keyword("if"), multispace0), delimited(char('('), expr, char(')'))).parse(input)?;
 
     let (input, if_statements) = alt((
         block,
@@ -85,7 +86,7 @@ pub(self) fn else_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruc
     let (input, _) = whitespace(input)?;
     let (input, else_statements) = preceded(
         terminated(
-            tag("else"),
+            keyword("else"),
             multispace0),
             alt((
                 block,

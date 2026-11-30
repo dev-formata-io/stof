@@ -60,7 +60,7 @@ pub enum KeyIns {
 #[typetag::serde(name = "KeyIns")]
 impl Instruction for KeyIns {
     fn exec(&self, env: &mut ProcEnv, _graph: &mut Graph) -> Result<Option<Instructions>, Error> {
-        let mut pop = || env.stack.pop().map(|var| var.val.read().clone()).unwrap_or(Val::Null);
+        let mut pop = || env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
         let res = match self {
             Self::Generate => Val::Str(seal::generate_key().into()),
             Self::Public => {

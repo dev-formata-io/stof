@@ -27,6 +27,7 @@ pub(self) const TUP_LIB: ArcStr = literal!("Tup");
 pub fn insert_tup_lib(graph: &mut Graph) {
     graph.insert_libfunc(tup_len());
     graph.insert_libfunc(tup_at());
+    graph.insert_libfunc(super::renamed(tup_at(), "get", "# Tup::get(tup: (unknown, unknown), index: int) -> unknown\nThe value at an index (`tup[i]` calls this), optionally by reference: the same as `at`, which a `for` loop calls.\n```rust\nconst tup = (1, 'two');\nassert_eq(tup[1], 'two'); // Tup::get(tup, 1)\n```"));
 }
 
 

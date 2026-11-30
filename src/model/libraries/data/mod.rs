@@ -142,7 +142,7 @@ impl Instruction for DataIns {
                             .into_iter()
                             .map(|nref| ValRef::new(Val::Obj(nref)))
                             .collect::<Vector<_>>();
-                        env.stack.push(Variable::val(Val::List(nodes)));
+                        env.stack.push(Variable::val(Val::List(Box::new(nodes))));
                         return Ok(None);
                     }
                 }
@@ -213,7 +213,7 @@ impl Instruction for DataIns {
             Self::Invalidate => {
                 let mut symbol = INVALID_DATA_VALUE;
                 if let Some(symbol_var) = env.stack.pop() {
-                    match symbol_var.val.read().deref() {
+                    match symbol_var.read().deref() {
                         Val::Str(sym) => {
                             symbol = sym.clone();
                         },
@@ -234,7 +234,7 @@ impl Instruction for DataIns {
             Self::Validate => {
                 let mut symbol = None;
                 if let Some(symbol_var) = env.stack.pop() {
-                    match symbol_var.val.read().deref() {
+                    match symbol_var.read().deref() {
                         Val::Str(sym) => {
                             symbol = Some(sym.clone());
                         },
@@ -260,7 +260,7 @@ impl Instruction for DataIns {
 
             Self::FromId => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(id) => {
                             env.stack.push(Variable::val(Val::Data(SId::from(id.as_str()))));
                             return Ok(None);
@@ -273,7 +273,7 @@ impl Instruction for DataIns {
             Self::FromBlob => {
                 let mut context = env.self_ptr();
                 if let Some(context_var) = env.stack.pop() {
-                    match context_var.val.read().deref() {
+                    match context_var.read().deref() {
                         Val::Obj(cid) => {
                             context = cid.clone();
                         },
@@ -281,7 +281,7 @@ impl Instruction for DataIns {
                             // cheat a little, puts the loaded path/var on the stack for us to use
                             Base::LoadVariable(path.clone(), false, false).exec(env, graph)?;
                             if let Some(var) = env.stack.pop() {
-                                match var.val.read().deref() {
+                                match var.read().deref() {
                                     Val::Obj(cid) => {
                                         context = cid.clone();
                                     },
@@ -295,7 +295,7 @@ impl Instruction for DataIns {
                     }
                 }
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Blob(bytes) => {
                             if let Ok(mut data) = crate::model::cautious::bincode_deserialize::<Data>(bytes) {
                                 // avoid colliding with existing data
@@ -319,7 +319,7 @@ impl Instruction for DataIns {
             },
             Self::Field => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(path) => {
                             let mut context = None;
                             if path.starts_with(SELF_STR_KEYWORD.as_str()) || path.starts_with(SUPER_STR_KEYWORD.as_str()) {
