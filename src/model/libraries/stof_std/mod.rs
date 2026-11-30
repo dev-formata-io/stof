@@ -14,6 +14,7 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use std::{mem::swap, ops::{Deref, DerefMut}, sync::Arc, time::Duration};
 use arcstr::{literal, ArcStr};
 use imbl::{vector, OrdSet, Vector};
@@ -23,7 +24,7 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "log")]
 use crate::model::stof_std::print::{std_log_debug, std_log_error, std_log_info, std_log_trace, std_log_warn};
-use crate::{model::{Field, Func, Graph, Profile, Prototype, SELF_STR_KEYWORD, SPath, SUPER_STR_KEYWORD, stof_std::{assert::{assert, assert_eq, assert_neq, assert_not, assert_not_null, assert_null, throw}, containers::{std_copy, std_drop, std_funcs, std_list, std_map, std_set, std_shallow_drop, std_swap}, exit::stof_exit, ops::{std_blobify, std_callstack, std_format_content_type, std_formats, std_graph_id, std_has_format, std_has_lib, std_libs, std_max, std_min, std_inf, std_nan, std_nanoid, std_sha256, std_parse, std_peek, std_stringify, std_trace, std_tracestack}, print::{dbg, err, pln, prompt, string, xmltag}, sleep::stof_sleep}}, runtime::{Error, Prompt, Type, Units, Val, ValRef, Variable, instruction::{Instruction, Instructions}, instructions::{Base, DUPLICATE, EXIT, call::FuncCall, list::{NEW_LIST, PUSH_LIST}, map::{NEW_MAP, PUSH_MAP}, set::{NEW_SET, PUSH_SET}}, memory, proc::ProcEnv}};
+use crate::{model::{Field, Func, Graph, Profile, Prototype, SELF_STR_KEYWORD, SPath, SUPER_STR_KEYWORD, stof_std::{assert::{assert, assert_eq, assert_neq, assert_not, assert_not_null, assert_null, throw}, containers::{std_copy, std_drop, std_funcs, std_list, std_map, std_set, std_shallow_drop, std_swap}, exit::stof_exit, ops::{std_blobify, std_callstack, std_format_content_type, std_formats, std_graph_id, std_has_format, std_has_lib, std_libs, std_max, std_min, std_inf, std_nan, std_nanoid, std_sha256, std_parse, std_peek, std_stringify, std_trace, std_tracestack}, print::{dbg, err, pln, prompt, string, xmltag}, sleep::stof_sleep}}, runtime::{Error, Prompt, Type, Units, Val, Variable, instruction::{Instruction, Instructions}, instructions::{Base, DUPLICATE, EXIT, call::FuncCall, list::{NEW_LIST, PUSH_LIST}, map::{NEW_MAP, PUSH_MAP}, set::{NEW_SET, PUSH_SET}}, memory, proc::ProcEnv}};
 
 #[cfg(feature = "system")]
 use crate::model::stof_std::ops::{std_env, std_set_env, std_remove_env, std_env_vars};
@@ -587,9 +588,23 @@ impl Instruction for StdIns {
                 }
             },
             Self::Swap => {
-                if let Some(mut first) = env.stack.pop() {
-                    if let Some(mut second) = env.stack.pop() {
-                        if !first.same_cell(&second) {
+                if let Some(first) = env.stack.pop() {
+                    if let Some(second) = env.stack.pop() {
+                        let (mut first, mut second) = (first, second);
+                        if first.is_slot() || second.is_slot() {
+                            // a reference to an item: each place gets the other's value (as assigning it would), so
+                            // a copy of the collection made before keeps its items
+                            if first.same_cell(&second) { return Ok(None); }
+                            if first.would_hold_var(&second) || second.would_hold_var(&first) {
+                                return Err(Error::Custom(crate::runtime::HOLDS_ITSELF.into()));
+                            }
+                            let (a, b) = (first.get(), second.get());
+                            first.replace(b)?;
+                            second.replace(a)?;
+                            for obj in [first.try_obj(), second.try_obj()].into_iter().flatten() {
+                                graph.add_field_holder(&obj, None);
+                            }
+                        } else if !first.same_cell(&second) {
                             // swapped in place: neither may then hold itself (Ex. swap(a, b) with b = [a])
                             if first.would_hold_var(&second) || second.would_hold_var(&first) {
                                 return Err(Error::Custom(crate::runtime::HOLDS_ITSELF.into()));
@@ -617,7 +632,7 @@ impl Instruction for StdIns {
                         Val::Null => {
                             let functions = Func::all_functions(&graph, &None)
                                 .into_iter()
-                                .map(|dref| ValRef::new(Val::Fn(dref.into())))
+                                .map(|dref| Item::new(Val::Fn(dref.into())))
                                 .collect::<Vector<_>>();
                             env.stack.push(Variable::val(Val::List(Box::new(functions))));
                             return Ok(None);
@@ -627,7 +642,7 @@ impl Instruction for StdIns {
                             attributes.insert(attr.to_string());
                             let functions = Func::all_functions(&graph, &Some(attributes))
                                 .into_iter()
-                                .map(|dref| ValRef::new(Val::Fn(dref.into())))
+                                .map(|dref| Item::new(Val::Fn(dref.into())))
                                 .collect::<Vector<_>>();
                             env.stack.push(Variable::val(Val::List(Box::new(functions))));
                             return Ok(None);
@@ -643,7 +658,7 @@ impl Instruction for StdIns {
                             }
                             let functions = Func::all_functions(&graph, &Some(attributes))
                                 .into_iter()
-                                .map(|dref| ValRef::new(Val::Fn(dref.into())))
+                                .map(|dref| Item::new(Val::Fn(dref.into())))
                                 .collect::<Vector<_>>();
                             env.stack.push(Variable::val(Val::List(Box::new(functions))));
                             return Ok(None);
@@ -658,7 +673,7 @@ impl Instruction for StdIns {
                             }
                             let functions = Func::all_functions(&graph, &Some(attributes))
                                 .into_iter()
-                                .map(|dref| ValRef::new(Val::Fn(dref.into())))
+                                .map(|dref| Item::new(Val::Fn(dref.into())))
                                 .collect::<Vector<_>>();
                             env.stack.push(Variable::val(Val::List(Box::new(functions))));
                             return Ok(None);
@@ -727,23 +742,23 @@ impl Instruction for StdIns {
                                 context = Some(env.self_ptr());
                             }
                             let dropped = graph.drop_path(path.as_str(), context, false);
-                            results.push_back(ValRef::new(Val::Bool(dropped)));
+                            results.push_back(Item::new(Val::Bool(dropped)));
                         },
                         Val::Obj(nref) => {
                             // cleans up fields that reference this obj as well
-                            results.push_back(ValRef::new(Val::Bool(graph.remove_node(nref, true))));
+                            results.push_back(Item::new(Val::Bool(graph.remove_node(nref, true))));
                         },
                         Val::Fn(dref) => {
-                            results.push_back(ValRef::new(Val::Bool(graph.remove_data(dref, None))));
+                            results.push_back(Item::new(Val::Bool(graph.remove_data(dref, None))));
                         },
                         Val::Data(dref) => {
-                            results.push_back(ValRef::new(Val::Bool(graph.remove_data(dref, None))));
+                            results.push_back(Item::new(Val::Bool(graph.remove_data(dref, None))));
                         },
                         _ => {}
                     }
                 }
                 if results.len() == 1 {
-                    env.stack.push(Variable::refval(results.pop_front().unwrap()));
+                    env.stack.push(Variable::from_item(results.pop_front().unwrap()));
                 } else if results.len() > 1 {
                     env.stack.push(Variable::val(Val::List(Box::new(results))));
                 }
@@ -762,23 +777,23 @@ impl Instruction for StdIns {
                                 context = Some(env.self_ptr());
                             }
                             let dropped = graph.drop_path(path.as_str(), context, true);
-                            results.push_back(ValRef::new(Val::Bool(dropped)));
+                            results.push_back(Item::new(Val::Bool(dropped)));
                         },
                         Val::Obj(nref) => {
                             // cleans up fields that reference this obj as well
-                            results.push_back(ValRef::new(Val::Bool(graph.remove_node(nref, true))));
+                            results.push_back(Item::new(Val::Bool(graph.remove_node(nref, true))));
                         },
                         Val::Fn(dref) => {
-                            results.push_back(ValRef::new(Val::Bool(graph.remove_data(dref, None))));
+                            results.push_back(Item::new(Val::Bool(graph.remove_data(dref, None))));
                         },
                         Val::Data(dref) => {
-                            results.push_back(ValRef::new(Val::Bool(graph.remove_data(dref, None))));
+                            results.push_back(Item::new(Val::Bool(graph.remove_data(dref, None))));
                         },
                         _ => {}
                     }
                 }
                 if results.len() == 1 {
-                    env.stack.push(Variable::refval(results.pop_front().unwrap()));
+                    env.stack.push(Variable::from_item(results.pop_front().unwrap()));
                 } else if results.len() > 1 {
                     env.stack.push(Variable::val(Val::List(Box::new(results))));
                 }
@@ -941,8 +956,8 @@ impl Instruction for StdIns {
             Self::Formats => {
                 let formats = graph.available_formats()
                     .into_iter()
-                    .map(|fmt| ValRef::new(Val::Str(fmt.into())))
-                    .collect::<OrdSet<ValRef<Val>>>();
+                    .map(|fmt| Item::new(Val::Str(fmt.into())))
+                    .collect::<OrdSet<Item>>();
                 env.stack.push(Variable::val(Val::Set(formats)));
             },
             Self::FormatContentType => {
@@ -1002,8 +1017,8 @@ impl Instruction for StdIns {
             Self::Libs => {
                 let libs = graph.libfuncs.keys()
                     .into_iter()
-                    .map(|fmt| ValRef::new(Val::Str(fmt.into())))
-                    .collect::<OrdSet<ValRef<Val>>>();
+                    .map(|fmt| Item::new(Val::Str(fmt.into())))
+                    .collect::<OrdSet<Item>>();
                 env.stack.push(Variable::val(Val::Set(libs)));
             },
 
@@ -1078,7 +1093,7 @@ impl Instruction for StdIns {
             Self::Callstack => {
                 let callstack = env.call_stack.iter()
                     .cloned()
-                    .map(|id| ValRef::new(Val::Fn(id.into())))
+                    .map(|id| Item::new(Val::Fn(id.into())))
                     .collect::<Vector<_>>();
                 env.stack.push(Variable::val(Val::List(Box::new(callstack))));
             },
@@ -1199,7 +1214,7 @@ impl Instruction for StdIns {
                 use imbl::OrdMap;
                 let mut map = OrdMap::default();
                 for (k, v) in std::env::vars() {
-                    map.insert(ValRef::new(Val::Str(k.into())), ValRef::new(Val::Str(v.into())));
+                    map.insert(Item::new(Val::Str(k.into())), Item::new(Val::Str(v.into())));
                 }
                 env.stack.push(Variable::val(Val::Map(map)));
                 return Ok(None);

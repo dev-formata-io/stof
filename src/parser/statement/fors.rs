@@ -57,6 +57,7 @@ pub fn for_loop(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, Stof
         ins,
         declare,
         inc,
+        expanded: Default::default(),
     };
     Ok((input, vector![Arc::new(while_ins) as Arc<dyn Instruction>]))
 }

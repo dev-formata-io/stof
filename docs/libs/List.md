@@ -223,8 +223,9 @@ assert_eq(other, [3, 2, 1]);
 ```
 
 # List::set(list: list, index: int, value: unknown) -> void
-Set the item at an index (`list[i] = value` calls this). An index that isn't in the list (past its end, or negative) is
-an error; `replace` keeps to the list's ends and returns the old item.
+Set the item at an index (`list[i] = value` calls this). The value is assigned, as a variable is: a list given here is a
+copy, where `push_back` and `replace` share it. An index that isn't in the list (past its end, or negative) is an error;
+`replace` keeps to the list's ends and returns the old item.
 ```rust
 const array = [1, 2, 3];
 array[1] = 5; // List::set(array, 1, 5)

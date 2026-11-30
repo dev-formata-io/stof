@@ -14,6 +14,7 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use std::{ops::Deref, sync::Arc};
 use arcstr::{literal, ArcStr};
 use imbl::{vector, OrdMap, Vector};
@@ -268,7 +269,7 @@ impl Instruction for ObjIns {
                         if let Some(node) = obj.node(&graph) {
                             let children = node.children
                                 .iter()
-                                .map(|nref| ValRef::new(Val::Obj(nref.clone())))
+                                .map(|nref| Item::new(Val::Obj(nref.clone())))
                                 .collect::<Vector<_>>();
                             env.stack.push(Variable::val(Val::List(Box::new(children))));
                             return Ok(None);
@@ -307,7 +308,7 @@ impl Instruction for ObjIns {
                             env.stack.push(Variable::val(Val::Obj(proto_nrefs.pop().unwrap())));
                         } else if proto_nrefs.len() > 1 {
                             let protos = proto_nrefs.into_iter()
-                                .map(|nref| ValRef::new(Val::Obj(nref)))
+                                .map(|nref| Item::new(Val::Obj(nref)))
                                 .collect::<Vector<_>>();
                             env.stack.push(Variable::val(Val::List(Box::new(protos))));
                         } else {
@@ -459,7 +460,7 @@ impl Instruction for ObjIns {
                                     let index = num.int() as usize;
                                     if let Some((name, field_ref)) = Field::fields_at(graph, &obj, index) {
                                         if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
-                                            env.stack.push(Variable::val(Val::Tup(Box::new(vector![ValRef::new(Val::Str(name.into())), graph.field_val(&field_ref, &field.value, false)]))));
+                                            env.stack.push(Variable::val(Val::Tup(Box::new(vector![Item::new(Val::Str(name.into())), Item::from(graph.field_val(&field_ref, &field.value, false))]))));
                                         } else {
                                             env.stack.push(Variable::val(Val::Null));
                                         }
@@ -484,7 +485,7 @@ impl Instruction for ObjIns {
                                     let index = num.int() as usize;
                                     if let Some((name, field_ref)) = Field::fields_at(graph, &obj, index) {
                                         if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
-                                            env.stack.push(Variable::val(Val::Tup(Box::new(vector![ValRef::new(Val::Str(name.into())), graph.field_val(&field_ref, &field.value, true)]))));
+                                            env.stack.push(Variable::val(Val::Tup(Box::new(vector![Item::new(Val::Str(name.into())), Item::from(graph.field_val(&field_ref, &field.value, true))]))));
                                         } else {
                                             env.stack.push(Variable::val(Val::Null));
                                         }
@@ -762,7 +763,7 @@ impl Instruction for ObjIns {
                         for (name, field_ref) in Field::fields(graph, &obj) {
                             if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
                                 let value = graph.field_val(&field_ref, &field.value, false);
-                                fields.push_back(ValRef::new(Val::Tup(Box::new(vector![ValRef::new(Val::Str(name.into())), value]))));
+                                fields.push_back(Item::new(Val::Tup(Box::new(vector![Item::new(Val::Str(name.into())), Item::from(value)]))));
                             }
                         }
                         env.stack.push(Variable::val(Val::List(Box::new(fields))));
@@ -780,7 +781,7 @@ impl Instruction for ObjIns {
                                 Val::Null => {
                                     let functions = Func::functions(&graph, &obj, &None, false)
                                         .into_iter()
-                                        .map(|dref| ValRef::new(Val::Fn(dref.into())))
+                                        .map(|dref| Item::new(Val::Fn(dref.into())))
                                         .collect::<Vector<_>>();
                                     env.stack.push(Variable::val(Val::List(Box::new(functions))));
                                     return Ok(None);
@@ -790,7 +791,7 @@ impl Instruction for ObjIns {
                                     attributes.insert(attr.to_string());
                                     let functions = Func::functions(&graph, &obj, &Some(attributes), false)
                                         .into_iter()
-                                        .map(|dref| ValRef::new(Val::Fn(dref.into())))
+                                        .map(|dref| Item::new(Val::Fn(dref.into())))
                                         .collect::<Vector<_>>();
                                     env.stack.push(Variable::val(Val::List(Box::new(functions))));
                                     return Ok(None);
@@ -806,7 +807,7 @@ impl Instruction for ObjIns {
                                     }
                                     let functions = Func::functions(&graph, &obj, &Some(attributes), false)
                                         .into_iter()
-                                        .map(|dref| ValRef::new(Val::Fn(dref.into())))
+                                        .map(|dref| Item::new(Val::Fn(dref.into())))
                                         .collect::<Vector<_>>();
                                     env.stack.push(Variable::val(Val::List(Box::new(functions))));
                                     return Ok(None);
@@ -821,7 +822,7 @@ impl Instruction for ObjIns {
                                     }
                                     let functions = Func::functions(&graph, &obj, &Some(attributes), false)
                                         .into_iter()
-                                        .map(|dref| ValRef::new(Val::Fn(dref.into())))
+                                        .map(|dref| Item::new(Val::Fn(dref.into())))
                                         .collect::<Vector<_>>();
                                     env.stack.push(Variable::val(Val::List(Box::new(functions))));
                                     return Ok(None);
@@ -865,7 +866,7 @@ impl Instruction for ObjIns {
                                         if let Some(field) = graph.get_stof_data::<Field>(&field) {
                                             let mut map = OrdMap::default();
                                             for (k, v) in &field.attributes {
-                                                map.insert(ValRef::new(Val::Str(ArcStr::from(k))), ValRef::new(v.clone()));
+                                                map.insert(Item::new(Val::Str(ArcStr::from(k))), Item::new(v.clone()));
                                             }
                                             env.stack.push(Variable::val(Val::Map(map)));
                                             return Ok(None);
@@ -874,7 +875,7 @@ impl Instruction for ObjIns {
                                         if let Some(func) = graph.get_stof_data::<Func>(&func) {
                                             let mut map = OrdMap::default();
                                             for (k, v) in &func.attributes {
-                                                map.insert(ValRef::new(Val::Str(ArcStr::from(k))), ValRef::new(v.clone()));
+                                                map.insert(Item::new(Val::Str(ArcStr::from(k))), Item::new(v.clone()));
                                             }
                                             env.stack.push(Variable::val(Val::Map(map)));
                                             return Ok(None);
@@ -883,7 +884,7 @@ impl Instruction for ObjIns {
                                         if let Some(node) = obj.node(&graph) {
                                             let mut map = OrdMap::default();
                                             for (k, v) in &node.attributes {
-                                                map.insert(ValRef::new(Val::Str(ArcStr::from(k))), ValRef::new(v.clone()));
+                                                map.insert(Item::new(Val::Str(ArcStr::from(k))), Item::new(v.clone()));
                                             }
                                             env.stack.push(Variable::val(Val::Map(map)));
                                             return Ok(None);
@@ -896,7 +897,7 @@ impl Instruction for ObjIns {
                                     if let Some(node) = obj.node(&graph) {
                                         let mut map = OrdMap::default();
                                         for (k, v) in &node.attributes {
-                                            map.insert(ValRef::new(Val::Str(ArcStr::from(k))), ValRef::new(v.clone()));
+                                            map.insert(Item::new(Val::Str(ArcStr::from(k))), Item::new(v.clone()));
                                         }
                                         env.stack.push(Variable::val(Val::Map(map)));
                                         return Ok(None);
@@ -1189,7 +1190,7 @@ impl Instruction for ObjIns {
                         let mut map = OrdMap::default();
                         for (name, fref) in Field::fields(graph, &obj) {
                             if let Some(field) = graph.get_stof_data::<Field>(&fref) {
-                                map.insert(ValRef::new(Val::Str(name.into())), graph.field_val(&fref, &field.value, false));
+                                map.insert(Item::new(Val::Str(name.into())), Item::from(graph.field_val(&fref, &field.value, false)));
                             }
                         }
                         env.stack.push(Variable::val(Val::Map(map)));
@@ -1204,7 +1205,7 @@ impl Instruction for ObjIns {
                         let mut map = OrdMap::default();
                         for (name, fref) in Field::fields(graph, &obj) {
                             if let Some(field) = graph.get_stof_data::<Field>(&fref) {
-                                map.insert(ValRef::new(Val::Str(name.into())), graph.field_val(&fref, &field.value, true));
+                                map.insert(Item::new(Val::Str(name.into())), Item::from(graph.field_val(&fref, &field.value, true)));
                             }
                         }
                         env.stack.push(Variable::val(Val::Map(map)));

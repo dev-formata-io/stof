@@ -52,7 +52,7 @@ pub struct Node {
     pub name: SId,
     pub parent: Option<NodeRef>,
     pub children: IndexSet<NodeRef>,
-    pub data: IndexMap<String, DataRef>,
+    pub data: IndexMap<String, DataRef, rustc_hash::FxBuildHasher>,
     pub attributes: FxHashMap<String, Val>,
 
     #[serde(skip)]

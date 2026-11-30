@@ -47,14 +47,29 @@ pub struct ValueIns {
 }
 #[typetag::serde(name = "ValueIns")]
 impl Instruction for ValueIns {
-    fn exec(&self, env: &mut ProcEnv, _graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+    fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        let size = env.stack.len();
+        let ensure = match ENSURE_VALUE.get(size) {
+            Some(ins) => ins.clone(), // shared for the usual stack sizes, so a call's value costs no allocation
+            None => Arc::new(Base::EnsureValue(size)) as Arc<dyn Instruction>,
+        };
+        if let Some(call) = self.ins.as_dyn_any().downcast_ref::<FuncCall>() {
+            // a call (the usual value): its expansion and the check run in one frame, not a frame for the call
+            // inside one for this (a call is an ordinary instruction to the frame that runs it)
+            return match call.exec(env, graph)? {
+                Some(mut expansion) => {
+                    expansion.push(ensure);
+                    Ok(Some(expansion))
+                },
+                None => {
+                    if env.stack.len() == size { env.stack.push(crate::runtime::Variable::val(crate::runtime::Val::Null)); }
+                    Ok(None)
+                },
+            };
+        }
         let mut instructions = Instructions::default();
         instructions.push(self.ins.clone());
-        let size = env.stack.len();
-        instructions.push(match ENSURE_VALUE.get(size) {
-            Some(ins) => ins.clone(), // shared for the usual stack sizes, so a call's value costs no allocation
-            None => Arc::new(Base::EnsureValue(size)),
-        });
+        instructions.push(ensure);
         Ok(Some(instructions))
     }
 }

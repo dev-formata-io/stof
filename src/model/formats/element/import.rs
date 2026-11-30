@@ -26,10 +26,11 @@
 //!
 //! Elements of different names that alternate (`<a/><b/><a/>`) come back grouped by name: each name keeps its order.
 
+use crate::runtime::Item;
 use imbl::Vector;
 use quick_xml::{Reader, events::{BytesStart, Event}};
 use rustc_hash::FxHashMap;
-use crate::{model::{Field, Graph, NodeRef, NOEXPORT_FIELD_ATTR, SId}, runtime::{Error, Val, ValRef, Variable}};
+use crate::{model::{Field, Graph, NodeRef, NOEXPORT_FIELD_ATTR, SId}, runtime::{Error, Val, Variable}};
 use super::{ATTR_ATTR, TAG_ATTR, TEXT_ATTR};
 
 
@@ -188,12 +189,12 @@ fn content(graph: &mut Graph, node: &NodeRef, elem: Elem) {
             let mut list = Vector::default();
             for item in items {
                 if item.simple() {
-                    list.push_back(ValRef::new(Val::Str(item.text.into())));
+                    list.push_back(Item::new(Val::Str(item.text.into())));
                 } else {
                     let id = SId::default();
                     let child = graph.insert_node_id(&id, &id, Some(node.clone()), false);
                     content(graph, &child, item);
-                    list.push_back(ValRef::new(Val::Obj(child)));
+                    list.push_back(Item::new(Val::Obj(child)));
                 }
             }
             insert(graph, node, &name, Val::List(Box::new(list)), FxHashMap::default());

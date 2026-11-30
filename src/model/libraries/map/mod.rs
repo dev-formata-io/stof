@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 use arcstr::{literal, ArcStr};
-use crate::{model::{Graph, LibFunc, Param}, runtime::{instruction::Instructions, instructions::map::{ANY_MAP, APPEND_MAP, AT_MAP, AT_REF_MAP, CLEAR_MAP, CONTAINS_MAP, EMPTY_MAP, FIRST_MAP, FIRST_REF_MAP, GET_MAP, GET_REF_MAP, INSERT_MAP, KEYS_MAP, LAST_MAP, LAST_REF_MAP, LEN_MAP, POP_FIRST_MAP, POP_LAST_MAP, REMOVE_MAP, VALUES_MAP, VALUES_REF_MAP}, NumT, Type}};
+use crate::{model::{Graph, LibFunc, Param}, runtime::{instruction::Instructions, instructions::map::{ANY_MAP, APPEND_MAP, AT_MAP, AT_REF_MAP, CLEAR_MAP, CONTAINS_MAP, EMPTY_MAP, FIRST_MAP, FIRST_REF_MAP, GET_MAP, GET_REF_MAP, INSERT_MAP, SET_MAP, KEYS_MAP, LAST_MAP, LAST_REF_MAP, LEN_MAP, POP_FIRST_MAP, POP_LAST_MAP, REMOVE_MAP, VALUES_MAP, VALUES_REF_MAP}, NumT, Type}};
 
 
 /// Library name.
@@ -38,7 +38,7 @@ pub fn insert_map_lib(graph: &mut Graph) {
     graph.insert_libfunc(map_values());
     graph.insert_libfunc(map_len());
     graph.insert_libfunc(map_at());
-    graph.insert_libfunc(super::renamed(map_insert(), "set", "# Map::set(map: map, key: unknown, value: unknown) -> unknown\nSet the value for a key (`map[key] = value` calls this): the same as `insert`, returning the old value (or null).\n```rust\nconst m = map();\nm['a'] = 1; // Map::set(m, 'a', 1)\nassert_eq(m['a'], 1);\n```"));
+    graph.insert_libfunc(super::renamed(map_set(), "set", "# Map::set(map: map, key: unknown, value: unknown) -> unknown\nSet the value for a key (`map[key] = value` calls this), returning the old value (or null). The value is assigned, as a variable is: a list given here is a copy, where `insert` shares it.\n```rust\nconst m = map();\nm['a'] = 1; // Map::set(m, 'a', 1)\nassert_eq(m['a'], 1);\n```"));
     graph.insert_libfunc(map_pop_first());
     graph.insert_libfunc(map_pop_last());
     graph.insert_libfunc(map_remove());
@@ -245,6 +245,17 @@ assert_eq(map, {"a": 3});
             Ok(instructions)
         })
     }
+}
+
+/// Set (`map[key] = value`): `insert`, with the value assigned (a copy, as a variable takes).
+fn map_set() -> LibFunc {
+    let mut func = map_insert();
+    func.func = Arc::new(|_as_ref, _arg_count, _env, _graph| {
+        let mut instructions = Instructions::default();
+        instructions.push(SET_MAP.clone());
+        Ok(instructions)
+    });
+    func
 }
 
 /// Empty?

@@ -18,10 +18,11 @@
 //! Each call runs in the calling process (one call per item, in order), so a function can do anything a normal call
 //! can: an error fails the list function, and an async function's result is its promise (await the list of them).
 
+use crate::runtime::Item;
 use std::{ops::Deref, sync::Arc};
 use imbl::{vector, Vector};
 use serde::{Deserialize, Serialize};
-use crate::{model::{Graph, LibFunc, Param}, runtime::{Error, Type, Val, ValRef, Variable, instruction::{Instruction, Instructions}, instructions::{Base, call::FuncCall, empty::ValueIns}, proc::ProcEnv}};
+use crate::{model::{Graph, LibFunc, Param}, runtime::{Error, Type, Val, Variable, instruction::{Instruction, Instructions}, instructions::{Base, call::FuncCall, empty::ValueIns}, proc::ProcEnv}};
 use super::LIST_LIB;
 
 
@@ -113,8 +114,8 @@ impl Instruction for CallEach {
             Each::Filter => Error::ListFilter,
             Each::Any => Error::ListAny,
         };
-        let Some(func_var) = env.stack.pop() else { return Err(fail()); };
-        let Some(list_var) = env.stack.pop() else { return Err(fail()); };
+        let Some(func_var) = env.stack.pop().map(Variable::resolved) else { return Err(fail()); };
+        let Some(list_var) = env.stack.pop().map(Variable::resolved) else { return Err(fail()); };
         let items = match list_var.read().deref() {
             Val::List(items) => items.clone(),
             _ => return Err(fail()),
@@ -143,7 +144,7 @@ impl Instruction for CallEach {
                 stack: false,
                 as_ref: false,
                 cnull: false,
-                args: vector![Arc::new(Base::Variable(Variable::refval(item.clone()))) as Arc<dyn Instruction>],
+                args: vector![Arc::new(Base::Variable(Variable::from_item(item.clone()))) as Arc<dyn Instruction>],
                 oself: None,
                 site: Default::default(),
             }) }));
@@ -161,19 +162,19 @@ impl Instruction for CallEach {
 pub struct CollectEach {
     pub each: Each,
     #[serde(skip, default = "no_item")]
-    pub item: ValRef<Val>,
+    pub item: Item,
 }
-fn no_item() -> ValRef<Val> { ValRef::new(Val::Null) }
+fn no_item() -> Item { Item::new(Val::Null) }
 #[typetag::serde(name = "ListCollectEach")]
 impl Instruction for CollectEach {
     fn exec(&self, env: &mut ProcEnv, _graph: &mut Graph) -> Result<Option<Instructions>, Error> {
         let fail = || match self.each { Each::Map => Error::ListMap, Each::Filter => Error::ListFilter, Each::Any => Error::ListAny };
-        let Some(res) = env.stack.pop() else { return Err(fail()); };
+        let Some(res) = env.stack.pop().map(Variable::resolved) else { return Err(fail()); };
         let Some(acc) = env.stack.last_mut() else { return Err(fail()); };
         let mut acc = acc.write();
         match (self.each, &mut *acc) {
-            (Each::Map, Val::List(results)) => results.push_back(ValRef::new(res.read().deref().clone())),
-            (Each::Filter, Val::List(results)) => if res.truthy() { results.push_back(self.item.clone()); },
+            (Each::Map, Val::List(results)) => results.push_back(Item::new(res.read().deref().clone())),
+            (Each::Filter, Val::List(results)) => if res.truthy() { results.push_back(Item::from(self.item.clone())); },
             (Each::Any, Val::Bool(any)) => if res.truthy() { *any = true; },
             _ => return Err(fail()),
         }
@@ -186,7 +187,7 @@ impl Instruction for CollectEach {
 mod tests {
     use std::sync::Arc;
     use imbl::Vector;
-    use crate::{model::{Func, Graph, Profile}, runtime::{Num, Val, ValRef, instruction::Instructions, instructions::Base, proc::{ProcEnv, ProcRes}}};
+    use crate::{model::{Func, Graph, Profile}, runtime::{Item, Num, Val, instruction::Instructions, instructions::Base, proc::{ProcEnv, ProcRes}}};
     use super::{CallEach, Each};
 
     /// Runs `each` with `func` (a function in the document) over 0..len on a process whose stack holds at most 64
@@ -200,7 +201,7 @@ mod tests {
         "#, None, Profile::default()).unwrap();
         let root = graph.ensure_main_root();
         let func = Func::func_from_path(&graph, func, Some(root.clone())).expect("function");
-        let items: Vector<ValRef<Val>> = (0..len).map(|i| ValRef::new(Val::Num(Num::Int(i)))).collect();
+        let items: Vector<Item> = (0..len).map(|i| Item::new(Val::Num(Num::Int(i)))).collect();
 
         let mut instructions = Instructions::default();
         instructions.push(Arc::new(Base::Literal(Val::List(Box::new(items)))));

@@ -14,13 +14,14 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use std::{ops::{Deref, DerefMut}, sync::Arc};
 use arcstr::{literal, ArcStr};
 use imbl::{Vector, vector};
 use lazy_static::lazy_static;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use crate::{model::{Graph, string::ops::{str_at, str_contains, str_ends_with, str_find_matches, str_first, str_index_of, str_last, str_len, str_lower, str_matches, str_push, str_replace, str_split, str_starts_with, str_substr, str_trim, str_trim_end, str_trim_start, str_upper, str_chars, str_char_len, str_char_at, str_char_index_of, str_char_substring}}, runtime::{Error, Num, Val, ValRef, Variable, instruction::{Instruction, Instructions}, memory, proc::ProcEnv}};
+use crate::{model::{Graph, string::ops::{str_at, str_contains, str_ends_with, str_find_matches, str_first, str_index_of, str_last, str_len, str_lower, str_matches, str_push, str_replace, str_split, str_starts_with, str_substr, str_trim, str_trim_end, str_trim_start, str_upper, str_chars, str_char_len, str_char_at, str_char_index_of, str_char_substring}}, runtime::{Error, Num, Val, Variable, instruction::{Instruction, Instructions}, memory, proc::ProcEnv}};
 
 mod ops;
 
@@ -353,8 +354,8 @@ impl Instruction for StrIns {
                                             memory::check_elements(env.max_memory, count, memory::ELEMENT_COST)?;
                                         }
                                         let list = str.split(split.as_str())
-                                            .map(|v| ValRef::new(Val::Str(ArcStr::from(v))))
-                                            .collect::<Vector<ValRef<Val>>>();
+                                            .map(|v| Item::new(Val::Str(ArcStr::from(v))))
+                                            .collect::<Vector<Item>>();
                                         env.stack.push(Variable::val(Val::List(Box::new(list))));
                                         return Ok(None);
                                     },
@@ -431,7 +432,7 @@ impl Instruction for StrIns {
                 let text = pop_str(env, "chars")?;
                 let count = text.chars().count();
                 memory::check_elements(env.max_memory, count, memory::ELEMENT_COST)?;
-                let list = text.chars().map(|c| ValRef::new(Val::Str(String::from(c).into()))).collect::<Vector<ValRef<Val>>>();
+                let list = text.chars().map(|c| Item::new(Val::Str(String::from(c).into()))).collect::<Vector<Item>>();
                 env.stack.push(Variable::val(Val::List(Box::new(list))));
                 Ok(None)
             },
@@ -555,11 +556,11 @@ impl Instruction for StrIns {
                                             let mut list = vector![];
                                             for re_match in regex.find_iter(&val) {
                                                 let tup = vector![
-                                                    ValRef::new(Val::Str(re_match.as_str().into())),
-                                                    ValRef::new(Val::Num(Num::Int(re_match.start() as i64))),
-                                                    ValRef::new(Val::Num(Num::Int(re_match.end() as i64))),
+                                                    Item::new(Val::Str(re_match.as_str().into())),
+                                                    Item::new(Val::Num(Num::Int(re_match.start() as i64))),
+                                                    Item::new(Val::Num(Num::Int(re_match.end() as i64))),
                                                 ];
-                                                list.push_back(ValRef::new(Val::Tup(Box::new(tup))));
+                                                list.push_back(Item::new(Val::Tup(Box::new(tup))));
                                             }
                                             env.stack.push(Variable::val(Val::List(Box::new(list))));
                                             return Ok(None);

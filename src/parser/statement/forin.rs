@@ -141,6 +141,7 @@ pub fn for_in_loop(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, S
         ins: inner_instructions.instructions.into_iter().collect(),
         declare: Some(Arc::new(Block { ins: declare_instructions.instructions.into_iter().collect() })),
         inc: Some(Arc::new(Block { ins: inc_instructions.instructions.into_iter().collect() })),
+        expanded: Default::default(),
     });
     Ok((input, vector![while_ins]))
 }

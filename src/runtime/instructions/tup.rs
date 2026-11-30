@@ -14,6 +14,7 @@
 // limitations under the License.
 //
 
+use crate::runtime::{Slot, SlotKey};
 use std::{ops::{Deref, DerefMut}, sync::Arc};
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
@@ -54,14 +55,14 @@ impl Instruction for TupIns {
                 Ok(None)
             },
             Self::PushTup => {
-                if let Some(push_var) = env.stack.pop() {
-                    if let Some(mut tup_var) = env.stack.pop() {
+                if let Some(push_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(mut tup_var) = env.stack.pop().map(Variable::resolved) {
                         {
                             let mut val = tup_var.write();
                             let val = val.deref_mut();
                             match &mut *val {
                                 Val::Tup(values) => {
-                                    values.push_back(push_var.into_cell());
+                                    values.push_back(push_var.into_item());
                                 },
                                 _ => {}
                             }
@@ -86,7 +87,7 @@ impl Instruction for TupIns {
              * Library.
              *****************************************************************************/
             Self::Len => {
-                if let Some(var) = env.stack.pop() {
+                if let Some(var) = env.stack.pop().map(Variable::resolved) {
                     match var.read().deref() {
                         Val::Tup(tup) => {
                             env.stack.push(Variable::val(Val::Num(Num::Int(tup.len() as i64))));
@@ -98,8 +99,8 @@ impl Instruction for TupIns {
                 Err(Error::TupLen)
             },
             Self::At => {
-                if let Some(index_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(index_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(var) = env.stack.pop().map(Variable::resolved) {
                         match index_var.read().deref() {
                             Val::Num(num) => {
                                 match var.read().deref() {
@@ -121,14 +122,15 @@ impl Instruction for TupIns {
                 Err(Error::TupAt)
             },
             Self::AtRef => {
-                if let Some(index_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(index_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(var) = env.stack.pop().map(Variable::resolved) {
+                        let collection = var.cell(); // a reference refers to the item's place in it
                         match index_var.read().deref() {
                             Val::Num(num) => {
                                 match var.read().deref() {
                                     Val::Tup(tup) => {
-                                        if let Some(val) = tup.get(num.int() as usize) {
-                                            env.stack.push(Variable::refval(val.duplicate(true)));
+                                        if tup.get(num.int() as usize).is_some() {
+                                            env.stack.push(Variable::slot(Slot { collection, key: SlotKey::Index(num.int() as usize) }));
                                         } else {
                                             env.stack.push(Variable::val(Val::Null));
                                         }

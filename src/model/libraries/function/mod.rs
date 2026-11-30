@@ -14,12 +14,13 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use std::{ops::Deref, sync::Arc};
 use arcstr::{literal, ArcStr};
 use imbl::{vector, OrdMap, Vector};
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
-use crate::{model::{ASYNC_FUNC_ATTR, Func, Graph, function::ops::fn_bind, libraries::function::ops::{fn_attributes, fn_set_attribute, fn_remove_attribute, fn_call, fn_data, fn_exp_call, fn_has_attr, fn_id, fn_is_async, fn_name, fn_obj, fn_objs, fn_params, fn_return_type}}, runtime::{Error, Val, ValRef, Variable, instruction::{Instruction, Instructions}, instructions::{Base, call::FuncCall}, proc::ProcEnv}};
+use crate::{model::{ASYNC_FUNC_ATTR, Func, Graph, function::ops::fn_bind, libraries::function::ops::{fn_attributes, fn_set_attribute, fn_remove_attribute, fn_call, fn_data, fn_exp_call, fn_has_attr, fn_id, fn_is_async, fn_name, fn_obj, fn_objs, fn_params, fn_return_type}}, runtime::{Error, Val, Variable, instruction::{Instruction, Instructions}, instructions::{Base, call::FuncCall}, proc::ProcEnv}};
 mod ops;
 
 
@@ -146,10 +147,10 @@ impl Instruction for FuncIns {
                             let mut params = vector![];
                             for param in func.params.iter() {
                                 let tup = vector![
-                                    ValRef::new(Val::Str(param.name.as_ref().into())),
-                                    ValRef::new(Val::Str(param.param_type.rt_type_of(&graph)))
+                                    Item::new(Val::Str(param.name.as_ref().into())),
+                                    Item::new(Val::Str(param.param_type.rt_type_of(&graph)))
                                 ];
-                                params.push_back(ValRef::new(Val::Tup(Box::new(tup))));
+                                params.push_back(Item::new(Val::Tup(Box::new(tup))));
                             }
                             env.stack.push(Variable::val(Val::List(Box::new(params))));
                             return Ok(None);
@@ -194,7 +195,7 @@ impl Instruction for FuncIns {
                         if let Some(func) = graph.get_stof_data::<Func>(&dref) {
                             let mut map = OrdMap::default();
                             for (k, v) in &func.attributes {
-                                map.insert(ValRef::new(Val::Str(ArcStr::from(k))), ValRef::new(v.clone()));
+                                map.insert(Item::new(Val::Str(ArcStr::from(k))), Item::new(v.clone()));
                             }
                             env.stack.push(Variable::val(Val::Map(map)));
                             return Ok(None);
@@ -232,7 +233,7 @@ impl Instruction for FuncIns {
                     if let Some(dref) = var.try_func() {
                         let mut nodes = vector![];
                         for node in dref.data_nodes(&graph) {
-                            nodes.push_back(ValRef::new(Val::Obj(node)));
+                            nodes.push_back(Item::new(Val::Obj(node)));
                         }
                         env.stack.push(Variable::val(Val::List(Box::new(nodes))));
                         return Ok(None);
@@ -290,12 +291,12 @@ impl Instruction for FuncIns {
                         match var.read().deref() {
                             Val::List(list_args) => {
                                 for larg in list_args.iter() {
-                                    args.push_back(Arc::new(Base::Variable(Variable::refval(larg.clone()))));
+                                    args.push_back(Arc::new(Base::Variable(Variable::from_item(larg.clone()))));
                                 }
                             },
                             Val::Set(set_args) => {
                                 for sarg in set_args {
-                                    args.push_back(Arc::new(Base::Variable(Variable::refval(sarg.clone()))));
+                                    args.push_back(Arc::new(Base::Variable(Variable::from_item(sarg.clone()))));
                                 }
                             },
                             _ => {

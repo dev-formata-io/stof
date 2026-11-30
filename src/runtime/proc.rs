@@ -53,6 +53,16 @@ pub struct CallRecord {
 
 
 #[derive(Clone, Debug)]
+/// A loop that's running: its tag, where `break` and `continue` go, and how deep the symbol table was when it started
+/// (its own scope is the one after), so the loop's code needs no depths of its own (and is the same every time).
+pub struct LoopEntry {
+    pub tag: ArcStr,
+    pub break_tag: ArcStr,
+    pub continue_tag: ArcStr,
+    pub scope_depth: usize,
+}
+
+#[derive(Clone, Debug)]
 /// Process Env.
 pub struct ProcEnv {
     pub pid: SId,
@@ -69,7 +79,7 @@ pub struct ProcEnv {
     pub max_stack_size: usize,
     pub stack: Vec<Variable>,
     pub table: Box<SymbolTable>,
-    pub loop_stack: Vec<ArcStr>,
+    pub loop_stack: Vec<LoopEntry>,
     pub return_stack: Vec<ArcStr>,
     pub ret_valid_stack: Vec<usize>,
     /// Open try blocks: each catch's tag, and how deep the call stack was when it opened.

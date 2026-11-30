@@ -31,10 +31,11 @@
 //!   'none' (only the object's own steps), or 'only' (only the type's steps, run on this object).
 //! - 'steps': a list of step names to run, in that order (only those steps run).
 
+use crate::runtime::Item;
 use std::{ops::Deref, sync::Arc};
 use imbl::{vector, Vector};
 use rustc_hash::FxHashMap;
-use crate::{model::{DataRef, Field, Func, Graph, NodeRef, Prototype}, runtime::{Error, FnRef, Val, ValRef, Variable, instruction::{Instruction, Instructions}, instructions::{AWAIT, Base, block::Block, call::FuncCall, empty::EmptyIns}}};
+use crate::{model::{DataRef, Field, Func, Graph, NodeRef, Prototype}, runtime::{Error, FnRef, Val, Variable, instruction::{Instruction, Instructions}, instructions::{AWAIT, Base, block::Block, call::FuncCall, empty::EmptyIns}}};
 use super::RUN;
 
 
@@ -65,7 +66,7 @@ struct RunStep {
     /// Explicit order, if given (unnumbered steps are 0).
     order: Option<f64>,
     /// Arguments for function steps (#[run({'args': [..]})]).
-    args: Option<ValRef<Val>>,
+    args: Option<Item>,
     /// What runs.
     action: RunAction,
     /// Defined on a type (prototype) rather than the object itself.
@@ -188,10 +189,10 @@ fn run_options(graph: &Graph, obj: &NodeRef, mode: Option<Val>, steps: Option<Va
     if let Some(node) = obj.node(graph) {
         if let Some(Val::Map(map)) = node.attributes.get("run") {
             if mode.is_none() {
-                mode = map.get(&ValRef::new(Val::Str("prototype".into()))).map(|val| val.read().clone());
+                mode = map.get(&Item::new(Val::Str("prototype".into()))).map(|val| val.read().clone());
             }
             if steps.is_none() {
-                steps = map.get(&ValRef::new(Val::Str("steps".into()))).map(|val| val.read().clone());
+                steps = map.get(&Item::new(Val::Str("steps".into()))).map(|val| val.read().clone());
             }
         }
     }
@@ -245,13 +246,13 @@ fn level_run_steps(graph: &mut Graph, node: &NodeRef, from_prototype: bool) -> V
         match attr {
             Val::Num(num) => order = Some(num.float(None)),
             Val::Map(map) => {
-                if let Some(val) = map.get(&ValRef::new(Val::Str("order".into()))) {
+                if let Some(val) = map.get(&Item::new(Val::Str("order".into()))) {
                     if let Val::Num(num) = val.read().deref() { order = Some(num.float(None)); }
                 }
-                if let Some(val) = map.get(&ValRef::new(Val::Str("args".into()))) {
+                if let Some(val) = map.get(&Item::new(Val::Str("args".into()))) {
                     args = Some(val.clone());
                 }
-                if let Some(val) = map.get(&ValRef::new(Val::Str("name".into()))) {
+                if let Some(val) = map.get(&Item::new(Val::Str("name".into()))) {
                     if let Val::Str(step_name) = val.read().deref() { name = step_name.to_string(); }
                 }
             },
@@ -264,12 +265,12 @@ fn level_run_steps(graph: &mut Graph, node: &NodeRef, from_prototype: bool) -> V
 
 
 /// Argument instructions for a function step.
-fn step_arguments(args: &Option<ValRef<Val>>) -> Vector<Arc<dyn Instruction>> {
+fn step_arguments(args: &Option<Item>) -> Vector<Arc<dyn Instruction>> {
     let mut arguments: Vector<Arc<dyn Instruction>> = vector![];
     if let Some(args) = args {
         if let Val::List(args) = args.read().deref() {
             for arg in args.iter() {
-                arguments.push_back(Arc::new(Base::Variable(Variable::refval(arg.clone()))));
+                arguments.push_back(Arc::new(Base::Variable(Variable::from_item(arg.clone()))));
             }
         }
     }

@@ -121,7 +121,7 @@ assert_eq(map, {"a": 1});
 ```
 
 # Map::set(map: map, key: unknown, value: unknown) -> unknown
-Set the value for a key (`map[key] = value` calls this): the same as `insert`, returning the old value (or null).
+Set the value for a key (`map[key] = value` calls this), returning the old value (or null). The value is assigned, as a variable is: a list given here is a copy, where `insert` shares it.
 ```rust
 const m = map();
 m['a'] = 1; // Map::set(m, 'a', 1)

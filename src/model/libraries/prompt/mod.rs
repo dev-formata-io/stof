@@ -15,13 +15,14 @@
 //
 
 mod ops;
+use crate::runtime::Item;
 use ops::{prompt_str};
 use std::{ops::{Deref, DerefMut}, sync::Arc};
 use arcstr::{literal, ArcStr};
 use imbl::Vector;
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
-use crate::{model::{prompt::ops::{prompt_any, prompt_at, prompt_clear, prompt_empty, prompt_insert, prompt_len, prompt_pop, prompt_prompts, prompt_push, prompt_remove, prompt_replace, prompt_reverse, prompt_set_tag, prompt_set_text, prompt_tag, prompt_text}, Graph}, runtime::{instruction::{Instruction, Instructions}, proc::ProcEnv, Error, Num, Prompt, Val, ValRef, Variable}};
+use crate::{model::{prompt::ops::{prompt_any, prompt_at, prompt_clear, prompt_empty, prompt_insert, prompt_len, prompt_pop, prompt_prompts, prompt_push, prompt_remove, prompt_replace, prompt_reverse, prompt_set_tag, prompt_set_text, prompt_tag, prompt_text}, Graph}, runtime::{instruction::{Instruction, Instructions}, proc::ProcEnv, Error, Num, Prompt, Val, Variable}};
 
 
 /// Prompt lib.
@@ -149,7 +150,7 @@ impl Instruction for PromptIns {
                         Val::Prompt(prompt) => {
                             let mut list = Vector::default();
                             for sub in &prompt.prompts {
-                                list.push_back(ValRef::new(Val::Prompt(sub.clone().into())));
+                                list.push_back(Item::new(Val::Prompt(sub.clone().into())));
                             }
                             env.stack.push(Variable::val(Val::List(Box::new(list))));
                             return Ok(None);

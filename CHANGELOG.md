@@ -172,8 +172,11 @@ first entry as a `(key, value)` tuple) and `m['a']` was an error. Indexing and l
   (`list[1]`, `list[1] = v`). `&x[k]` is `get` by reference: a reference to an object's field is the field itself.
 - **A `for` loop still uses `len` and `at`** (by position), so an object can define how it's indexed (`fn get(k)` and
   `fn set(k, v)`) and how it's looped over (`len` and `at`) on its own.
+- **`x[k] = v` assigns, as `a = v` does:** the item gets a new value, so a list given this way is a copy
+  (`l[0] = x; x.push_back(1);` leaves `l[0]` as it was, and `l[0] = l` makes `[[...]]`), where the methods
+  (`push_back`, `insert`, `replace`) share it, as before.
 - **New:** `List.set(list, index, value)` (an index that isn't in the list, past its end or negative, is an error,
-  where `replace` keeps to the list's ends), `Map.set` (the same as `insert`), and `get` for lists, tuples, strings,
+  where `replace` keeps to the list's ends), `Map.set` (`insert`, with the value assigned), and `get` for lists, tuples, strings,
   blobs, prompts, and sets (the same as their `at`). `x[k] = v` works on a variable, a field, a nested item
   (`self.items[2][0] = v`), or any expression's value (`f()[0] = v`); what `set` returns isn't kept.
 - **Breaking:** `m[0]` and `obj[0]` are the key `0` and the field `0`, not the first entry: use `m.at(0)` and
@@ -181,6 +184,90 @@ first entry as a `(key, value)` tuple) and `m['a']` was an error. Indexing and l
 - Tested in `lang/assignment.stof` (`index_assignment`, `index_assignment_errors`, `index_by_key`,
   `objects_define_indexing_and_loops_separately`, `index_by_position`); `libs/obj.stof` takes a field's value by
   position with `.at(0)`. Limitr's tests (two lines) do the same.
+
+### Changed: a reference to an item is its place in the collection
+
+`&list[i]`, `&tuple[i]`, and `&map[k]` referred to the item's value, so assigning the item (`list[i] = v`) left the
+reference with the old value, and a copy of a list made before a `swap` of its items was changed by the swap. Now a
+reference to an item refers to its place, as a reference to a variable or field does:
+
+- **Both ways:** assigning through the reference puts a new item in its place (`let r = &l[1]; r = 5;` makes `l[1]`
+  5), and assigning the item changes what the reference sees (after `l[1] = 7` or `l.set(1, 7)`, `r` is 7). The
+  same for maps (`m[k] = v`, `m.insert(k, v)`) and tuples.
+- **A place, not a value:** a reference reads what's in its place now (after `l.pop_front()`, `&l[0]` reads the old
+  `l[1]`). A place that's gone reads null: a list index past the end can't be assigned (an error), and a key a map no
+  longer has is put back when the reference is assigned.
+- **What was taken before keeps its value:** `const one = l[0]` and a copy of the list (`l + []`) keep their items
+  when the item is assigned through a reference or swapped (`swap(&l[0], &l[1])` puts each value in the other's place).
+- **Collections in collections are still shared:** `outer[0].push_back(x)`, and through a reference (`r.push_back(x)`,
+  `r += [x]`), change the list in `outer`. A reference to an item of an item (`&outer[0][1]`) is to its place in that
+  inner list.
+- **`for (let v in &list)`, `v += 1`, and functions given `&l[i]`** assign the item in its place, as before.
+- **A set's items** (`&set.first()`, `&set[i]`) are values, not references: an item of a set can't change in place
+  (it would be out of order).
+- `&map.first()`, `&map.last()`, `&map.values()`, and `&map.at(i)` still give references to the map's values.
+- Tested in a new `lang/items.stof` (both ways for lists, maps, and tuples, places that are gone, values taken
+  before, copies and swaps, nested collections, op assignment, references as values and arguments, a map's values by
+  reference, and a list that would hold itself), which fails on the old runtime.
+
+### Performance: collection items
+
+A list, tuple, map, or set kept every item in a cell of its own (an allocation, about 80 bytes for a number). Now a
+plain value (a number, string, bool, version, or object or function reference) is kept in the collection itself, in
+40 bytes, and only a collection inside a collection gets a cell. A document holding a million-item list and a
+200,000-entry map peaks at 99 MB, down from 137 MB. Building and reading collections costs about the same (callgrind:
+lists +1.7%, maps -0.5%), and a loop assigning every item through a reference about 7% more.
+
+- **Rust:** `Val::List` and `Val::Tup` hold `Box<Vector<Item>>`, `Val::Map` an `OrdMap<Item, Item>`, and `Val::Set`
+  an `OrdSet<Item>`. `Item` is `Inline(Val)` or `Shared(ValRef<Val>)`: `Item::new(val)` (in place for a plain value),
+  `Item::from(cell)`, `read()`, `write()`, `get()`, `cell()`, and `share()`. A host that builds collections uses
+  `Item::new(val)` where it used `ValRef::new(val)`. `Variable::from_item`, `into_item`, and `to_item` go between a
+  variable and an item. A reference to an item is a `Cell::Slot` (`Slot { collection, key }`, with `SlotKey::Index`
+  or `SlotKey::Key`); `Variable::resolved` gives an operation the item itself, before it locks the collection it
+  changes.
+- **Compiled documents (BSTF)** are unchanged: an item is written as its cell was.
+
+### Performance: loops are made once
+
+A loop made its code every time it started: new tags (formatted strings), the depths of the stacks it ends at, and
+everything nested in it (each `if` in its body) laid out again, then freed when it ended. Now a loop's code is made
+once and kept with it, as a function's body is: a running loop's entry (`LoopEntry`) keeps how deep the symbol table
+was when it started, and `break` and `continue` find their tags on it. A loop in a function is laid out once, with
+the function's body.
+
+- Limitr's `allow` (2,000 calls): 19% fewer instructions with the changes below (8.89 billion to 7.17 billion).
+  Every other benchmark has fewer too (1 to 6%).
+- **Also:** a value's library (`list.len()` finds `List`) no longer makes the value's type (a tuple's was its items'
+  types); an object's prototype is found without a set and a list; an object's names are hashed with `FxHash`; and
+  a call whose value is used (Ex. `const x = f()`) runs in one frame, not one in another.
+- Tested in `control/while.stof` (`Repeated`: a loop in recursion, run many times, in two processes at once, ended
+  by a break after an error, and two loops with one label).
+- **Rust:** `ProcEnv.loop_stack` holds `LoopEntry`s. `Node.data` is an `IndexMap<String, DataRef, FxBuildHasher>`.
+  `WhileIns` has an `expanded` field (never stored). New instructions, at the end for rev-compatibility:
+  `EnterLoop`, `LoopNext`, `LoopExit`, and `CtrlLoopBack`. `Prototype::prototype_node` is the one prototype an
+  object has.
+
+### Performance: finding what a call calls
+
+A call's path (Ex. `self.customers.get(k)`) was looked up as many as six times before the call found what it calls:
+a function at the path, a field there holding one, the object's prototype, then a library function on a field's
+value, on a function, or on an object at the path, each walking the path again from its string. Now the path is
+walked once, and each of those steps, in the same order, asks of the objects it found: the same rules, finding the
+same thing, every call (nothing is kept between calls, so a function or field changed at run time is found as it
+is now).
+
+- A `return` goes straight to its call's end, a function's jumps (an if's, a loop's) find their places from an index
+  of its body's tags made once, and a value's type check answers the usual cases (a string for `str`) without making
+  the value's type.
+- Limitr's `allow` (2,000 calls): 6.67 billion instructions, from 7.17 billion after loops were made once (8.89
+  billion before either): 960 ms, from 1,300 ms, on the machine these were measured on.
+- Tested in a new `lang/lookup.stof` (functions on objects at a path, a field holding a function, prototypes and
+  theirs, library functions on fields, functions, and objects, an object's own and its parent's names, paths from
+  variables and from a call's value, fields holding other objects, private fields, missing names, and functions
+  changed at run time), which passes on the old runtime too.
+- **Rust:** `SPath::walk` (the object at a list of names), `SPath::step` (one name further), and
+  `SPath::reachable` (what confined code may reach) are what `SPath::node` uses. `Func` has a `tags` field and
+  `body_tags()`; `CallIns` has `body_tags` (neither is stored).
 
 ### Fixed
 

@@ -32,6 +32,8 @@ import './blobs/mod' as self.Blobs;
 import './destructure' as self.Destructure;
 import './order' as self.Order;
 import './assignment' as self.Assignment;
+import './items' as self.Items;
+import './lookup' as self.Lookup;
 
 
 #[test]

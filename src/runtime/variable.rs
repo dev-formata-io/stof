@@ -19,6 +19,7 @@ use crate::runtime::FnRef;
 use arcstr::ArcStr;
 use serde::{Deserialize, Serialize};
 use parking_lot::{ArcRwLockReadGuard, ArcRwLockWriteGuard, RawRwLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use crate::runtime::{Item, Slot};
 use crate::{model::{DataRef, Graph, NodeRef, SId}, runtime::{Error, Type, Val, ValRef, value::HOLDS_ITSELF}};
 
 
@@ -39,6 +40,9 @@ pub enum Cell {
     /// new value, and a value taken out before (Ex. a list another variable holds) is left alone, as in most
     /// languages. The flag: this handle is a reference.
     Boxed(Arc<RwLock<ValRef<Val>>>, bool),
+    /// A reference to a collection's item (`&list[i]`, `&map[k]`): its place in the collection, so assigning through
+    /// the reference puts a new item there, and assigning the item changes what the reference sees.
+    Slot(Arc<Slot>),
 }
 impl Serialize for Cell {
     /// Written as a shared cell is (the value, and whether it's by reference), so documents compiled before cells
@@ -53,6 +57,13 @@ impl Serialize for Cell {
                 let mut state = serializer.serialize_tuple_struct("ValRef", 2)?;
                 state.serialize_field(&*val)?;
                 state.serialize_field(by_ref)?;
+                state.end()
+            },
+            Self::Slot(slot) => {
+                let val = slot.item().map(|item| item.get()).unwrap_or_default();
+                let mut state = serializer.serialize_tuple_struct("ValRef", 2)?;
+                state.serialize_field(&val)?;
+                state.serialize_field(&true)?;
                 state.end()
             },
             Self::Inline(val) => {
@@ -75,6 +86,8 @@ pub enum ValRead<'a> {
     Inline(&'a Val),
     Shared(RwLockReadGuard<'a, Val>),
     Boxed(ArcRwLockReadGuard<RawRwLock, Val>),
+    /// A copy (Ex. a plain value in a collection, read through a reference to its place).
+    Owned(Val),
 }
 impl Deref for ValRead<'_> {
     type Target = Val;
@@ -84,6 +97,7 @@ impl Deref for ValRead<'_> {
             Self::Inline(val) => val,
             Self::Shared(guard) => guard,
             Self::Boxed(guard) => guard,
+            Self::Owned(val) => val,
         }
     }
 }
@@ -151,6 +165,62 @@ impl Variable {
         }
     }
 
+    /// A variable for a collection's item, as loading it does: a copy of a plain value, or the item's shared cell.
+    pub fn from_item(item: Item) -> Self {
+        match item {
+            Item::Inline(val) => Self::val(val),
+            Item::Shared(cell) => Self::refval(cell),
+        }
+    }
+
+    /// A reference to a collection's item: its place in the collection (see Slot).
+    pub fn slot(slot: Slot) -> Self {
+        Self {
+            mutable: true,
+            cell: Cell::Slot(Arc::new(slot)),
+            vtype: None,
+        }
+    }
+
+    /// This variable, with a reference to a collection's item (see Slot) replaced by the item itself: its value, or
+    /// its cell for a collection. An operation that changes a collection takes its arguments this way before it
+    /// locks the collection, since reading a reference into it then would wait on that lock.
+    #[inline(always)]
+    pub fn resolved(self) -> Self {
+        if let Cell::Slot(_) = &self.cell { self.resolve_slot() } else { self }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_slot(self) -> Self {
+        let Cell::Slot(slot) = &self.cell else { return self; };
+        let mut var = Self::from_item(slot.item().unwrap_or(Item::Inline(Val::Null)));
+        var.mutable = self.mutable;
+        var.vtype = self.vtype;
+        var
+    }
+
+    /// The item this value makes when it's assigned to one (`list[i] = v`, `map[k] = v`): a copy, as a variable takes
+    /// when it's assigned, so a list given this way isn't shared with the collection; a reference stays a reference.
+    pub fn assigned_item(self) -> Item {
+        if self.by_ref() { self.into_item() } else { Item::new(self.get()) }
+    }
+
+    #[inline]
+    /// Is this a reference to a collection's item (see Slot)?
+    pub fn is_slot(&self) -> bool {
+        matches!(self.cell, Cell::Slot(_))
+    }
+
+    /// Replace this variable's value in place, without its type or constness (Ex. `swap`): a reference to an item
+    /// puts a new item in its place, anything else writes its cell.
+    pub fn replace(&mut self, val: Val) -> Result<(), Error> {
+        match &self.cell {
+            Cell::Slot(slot) => slot.assign(val).map_err(|error| Error::Custom(error.into())),
+            _ => { *self.write() = val; Ok(()) },
+        }
+    }
+
     /// Create a new refval variable.
     pub fn refval(val: ValRef<Val>) -> Self {
         Self {
@@ -165,6 +235,7 @@ impl Variable {
         match &self.cell {
             Cell::Shared(cell) => cell.1,
             Cell::Boxed(_, by_ref) => *by_ref,
+            Cell::Slot(_) => true,
             Cell::Inline(_) => false,
         }
     }
@@ -187,12 +258,17 @@ impl Variable {
             Cell::Inline(_) => None,
             Cell::Shared(cell) => Some(cell.clone()),
             Cell::Boxed(held, _) => Some(held.read().clone()),
+            Cell::Slot(slot) => slot.item().and_then(|item| item.cell().cloned()),
         }
     }
 
     /// The shared cell holding this variable's value (Ex. a method's receiver, which a library function can change in
     /// place), moving its value into one first if it's held here.
     pub fn share(&mut self) -> ValRef<Val> {
+        if let Cell::Slot(slot) = &self.cell {
+            // the item's cell, so a change in place reaches the collection (a place that's gone has a null of its own)
+            return slot.share().unwrap_or_else(|| ValRef::new(Val::Null));
+        }
         if let Cell::Inline(val) = &mut self.cell {
             let val = std::mem::take(val);
             self.cell = Cell::Shared(ValRef::new(val));
@@ -205,7 +281,7 @@ impl Variable {
     /// (a shared cell by reference) stays as it is: assigning through it writes the field's value.
     pub fn box_up(&mut self) {
         let cell = match &mut self.cell {
-            Cell::Boxed(..) => return,
+            Cell::Boxed(..) | Cell::Slot(_) => return,
             Cell::Shared(cell) if cell.1 => return,
             Cell::Shared(cell) => cell.clone(),
             Cell::Inline(val) => ValRef::new(std::mem::take(val)),
@@ -306,6 +382,8 @@ impl Variable {
                 },
                 // shared with an arrow or a reference: every holder sees the new value
                 Cell::Boxed(held, _) => Self::assign_boxed(held, val),
+                // a reference to a collection's item: a new item in its place
+                Cell::Slot(slot) => slot.assign(val).map_err(|error| Error::Custom(error.into()))?,
             }
             self.note_obj_holder(graph);
             Ok(())
@@ -326,6 +404,7 @@ impl Variable {
         }
         match &self.cell {
             Cell::Boxed(held, _) => Self::assign_boxed(held, val),
+            Cell::Slot(slot) => slot.assign(val).map_err(|error| Error::Custom(error.into()))?,
             Cell::Shared(cell) => {
                 if val.holds(&cell.0) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
                 *cell.write() = val;
@@ -357,6 +436,8 @@ impl Variable {
             Cell::Inline(_) => false,
             Cell::Shared(cell) => !cell.read().val_type() && Arc::strong_count(&cell.0) > 1,
             Cell::Boxed(held, _) => { let cell = held.read(); !cell.read().val_type() && Arc::strong_count(&cell.0) > 1 },
+            // an item in a collection: an op never changes it in place
+            Cell::Slot(_) => true,
         };
         if held_elsewhere { self.with_val(self.get()) } else { self }
     }
@@ -393,6 +474,8 @@ impl Variable {
                     copy.cell = if val.val_type() { Cell::Inline(val.clone()) } else { Cell::Shared(ValRef(cell.0.clone(), false)) };
                 }
             },
+            // loading a reference gives the same reference
+            Cell::Slot(_) => {},
         }
         copy
     }
@@ -408,7 +491,7 @@ impl Variable {
             Cell::Shared(cell) => {
                 if by_ref && !cell.1 { self.box_up(); }
             },
-            Cell::Boxed(..) => {},
+            Cell::Boxed(..) | Cell::Slot(_) => {},
         }
         self.stack_var(by_ref)
     }
@@ -427,6 +510,7 @@ impl Variable {
             Cell::Inline(val) => ValRead::Inline(val),
             Cell::Shared(cell) => ValRead::Shared(cell.read()),
             Cell::Boxed(held, _) => ValRead::Boxed(held.read().0.read_arc()),
+            Cell::Slot(slot) => Self::read_slot(slot),
         }
     }
 
@@ -438,7 +522,28 @@ impl Variable {
             Cell::Inline(val) => ValWrite::Inline(val),
             Cell::Shared(cell) => ValWrite::Shared(cell.write()),
             Cell::Boxed(held, _) => ValWrite::Boxed(held.read().0.write_arc()),
+            Cell::Slot(slot) => Self::write_slot(slot),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    /// A reference to an item, read: a lock on a shared item's cell, or a copy of a plain value.
+    fn read_slot(slot: &Slot) -> ValRead<'static> {
+        match slot.item() {
+            Some(Item::Shared(cell)) => ValRead::Boxed(cell.0.read_arc()),
+            Some(Item::Inline(val)) => ValRead::Owned(val),
+            None => ValRead::Owned(Val::Null), // the place is gone (Ex. the list got shorter)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    /// A reference to an item, to change in place: the item's cell (a plain value moves into one), so the change is in
+    /// the collection; a place that's gone changes nothing.
+    fn write_slot(slot: &Slot) -> ValWrite<'static> {
+        let cell = slot.share().unwrap_or_else(|| ValRef::new(Val::Null));
+        ValWrite::Boxed(cell.0.write_arc())
     }
 
     /// This variable (its type, and whether it's mutable) holding `val`: held by itself if this variable's value is,
@@ -447,9 +552,30 @@ impl Variable {
         let mut var = self.clone();
         var.cell = match &self.cell {
             Cell::Inline(_) => Cell::Inline(val),
-            Cell::Shared(_) | Cell::Boxed(..) => Cell::Shared(ValRef::new(val)),
+            Cell::Shared(_) | Cell::Boxed(..) | Cell::Slot(_) => Cell::Shared(ValRef::new(val)),
         };
         var
+    }
+
+    /// This variable's value as an item of a collection (see Item), using up the variable: a plain value only this
+    /// variable holds goes in place, anything else keeps its cell (a collection, a value others hold).
+    pub fn into_item(self) -> Item {
+        match self.cell {
+            Cell::Inline(val) => Item::Inline(val),
+            Cell::Shared(cell) => Item::from_cell(cell),
+            Cell::Boxed(held, _) => Item::from_cell(held.read().clone()),
+            Cell::Slot(slot) => slot.item().unwrap_or(Item::Inline(Val::Null)),
+        }
+    }
+
+    /// This variable's value as an item, to look up or compare (Ex. a key in a map): a copy of a plain value, or the
+    /// variable's cell.
+    pub fn to_item(&self) -> Item {
+        match &self.cell {
+            Cell::Inline(val) => Item::Inline(val.clone()),
+            Cell::Slot(slot) => slot.item().unwrap_or(Item::Inline(Val::Null)),
+            _ => Item::from_cell(self.current_cell().expect("a cell")),
+        }
     }
 
     #[inline]
@@ -459,6 +585,7 @@ impl Variable {
             Cell::Inline(val) => ValRef::new(val),
             Cell::Shared(cell) => cell,
             Cell::Boxed(held, _) => held.read().clone(),
+            Cell::Slot(slot) => slot.share().unwrap_or_else(|| ValRef::new(Val::Null)),
         }
     }
 
@@ -468,6 +595,7 @@ impl Variable {
     pub fn cell(&self) -> ValRef<Val> {
         match &self.cell {
             Cell::Inline(val) => ValRef::new(val.clone()),
+            Cell::Slot(slot) => slot.share().unwrap_or_else(|| ValRef::new(Val::Null)),
             _ => self.current_cell().expect("a cell"),
         }
     }
@@ -483,6 +611,7 @@ impl Variable {
             },
             Cell::Shared(cell) => cell.duplicate(by_ref),
             Cell::Boxed(held, is_ref) => held.read().duplicate(by_ref || *is_ref),
+            Cell::Slot(slot) => slot.share().unwrap_or_else(|| ValRef::new(Val::Null)).duplicate(true),
         }
     }
 
@@ -492,6 +621,11 @@ impl Variable {
         match (&self.cell, &other.cell) {
             (Cell::Inline(_), _) | (_, Cell::Inline(_)) => false,
             (Cell::Shared(a), Cell::Shared(b)) => Arc::ptr_eq(&a.0, &b.0),
+            // two references to one place in one collection (Ex. `swap(&l[i], &l[j])` with i == j)
+            (Cell::Slot(a), Cell::Slot(b)) => a.same_place(b) || match (self.current_cell(), other.current_cell()) {
+                (Some(a), Some(b)) => Arc::ptr_eq(&a.0, &b.0),
+                _ => false,
+            },
             _ => match (self.current_cell(), other.current_cell()) {
                 (Some(a), Some(b)) => Arc::ptr_eq(&a.0, &b.0),
                 _ => false,
@@ -502,9 +636,9 @@ impl Variable {
     #[inline]
     /// Would putting `item` in this variable's value make the value hold itself? A value held by the variable
     /// itself can't be in anything else.
-    pub fn would_hold(&self, item: &ValRef<Val>) -> bool {
+    pub fn would_hold(&self, item: &Item) -> bool {
         match self.current_cell() {
-            Some(cell) => cell.would_hold_itself(item),
+            Some(cell) => item.would_hold(&cell),
             None => false,
         }
     }

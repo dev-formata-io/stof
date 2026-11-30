@@ -14,13 +14,14 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use std::{any::Any, sync::Arc, time::Duration};
 use arcstr::{ArcStr, literal};
 use bytes::Bytes;
 use colored::Colorize;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use crate::{model::{INVALID_NODE_ATTRS, BstfFormat, BytesFormat, HtmlFormat, XmlFormat, Data, DataRef, Field, FieldHolders, Format, INVALID_NODE_NEW, JsonFormat, LibCall, LibFunc, MdDocsFormat, MdFormat, Node, NodeRef, Profile, Prototype, SId, SPath, StofData, StofFormat, TextFormat, TomlFormat, UrlEncodedFormat, YamlFormat, blob::insert_blob_lib, libraries::{data::insert_data_lib, function::insert_fn_lib}, libs::insert_lib_documentation, list::insert_list_lib, map::insert_map_lib, md::insert_md_lib, num::insert_number_lib, obj::insert_obj_lib, prompt::insert_prompt_lib, set::insert_set_lib, stof_std::stof_std_lib, string::insert_string_lib, time::insert_time_lib, tup::insert_tup_lib, ver::insert_semver_lib}, parser::context::ParseContext, runtime::{Error, FnRef, Runtime, Type, Val, ValRef, Variable, proc::DEFAULT_MAX_EXECUTION_TIME, table::SymbolTable}};
+use crate::{model::{INVALID_NODE_ATTRS, BstfFormat, BytesFormat, HtmlFormat, XmlFormat, Data, DataRef, Field, FieldHolders, Format, INVALID_NODE_NEW, JsonFormat, LibCall, LibFunc, MdDocsFormat, MdFormat, Node, NodeRef, Profile, Prototype, SId, SPath, StofData, StofFormat, TextFormat, TomlFormat, UrlEncodedFormat, YamlFormat, blob::insert_blob_lib, libraries::{data::insert_data_lib, function::insert_fn_lib}, libs::insert_lib_documentation, list::insert_list_lib, map::insert_map_lib, md::insert_md_lib, num::insert_number_lib, obj::insert_obj_lib, prompt::insert_prompt_lib, set::insert_set_lib, stof_std::stof_std_lib, string::insert_string_lib, time::insert_time_lib, tup::insert_tup_lib, ver::insert_semver_lib}, parser::context::ParseContext, runtime::{Error, FnRef, Runtime, Type, Val, Variable, proc::DEFAULT_MAX_EXECUTION_TIME, table::SymbolTable}};
 
 #[cfg(feature = "system")]
 use crate::model::{filesys::fs_library};
@@ -882,22 +883,22 @@ impl Graph {
 
     /// Update the object, function, and data references in a value (and inside its collections).
     fn reassign_val_ids(val: &mut Val, node_id: &impl Fn(&NodeRef) -> NodeRef, data_id: &impl Fn(&DataRef) -> DataRef) {
-        let inner = |val: &ValRef<Val>| Self::reassign_val_ids(&mut val.write(), node_id, data_id);
+        let inner = |item: &mut Item| Self::reassign_val_ids(&mut item.write(), node_id, data_id);
         match val {
             Val::Obj(nref) => *nref = node_id(nref),
             Val::Fn(FnRef { dref, .. }) | Val::Data(dref) => *dref = data_id(dref),
-            Val::List(vals) | Val::Tup(vals) => vals.iter().for_each(inner),
+            Val::List(vals) | Val::Tup(vals) => vals.iter_mut().for_each(inner),
             Val::Set(vals) => {
-                // ordered by value: rebuild after updating
-                vals.iter().for_each(inner);
-                *vals = vals.iter().cloned().collect();
+                // ordered by value: rebuild with the updated items
+                *vals = vals.iter().cloned().map(|mut item| { inner(&mut item); item }).collect();
             },
             Val::Map(map) => {
-                for (key, value) in map.iter() {
-                    inner(key);
-                    inner(value);
-                }
-                *map = map.iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+                *map = map.iter().map(|(key, value)| {
+                    let (mut key, mut value) = (key.clone(), value.clone());
+                    inner(&mut key);
+                    inner(&mut value);
+                    (key, value)
+                }).collect();
             },
             _ => {},
         }

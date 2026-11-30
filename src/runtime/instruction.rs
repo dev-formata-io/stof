@@ -19,7 +19,7 @@ use arcstr::ArcStr;
 use colored::Colorize;
 use imbl::Vector;
 use serde::{Deserialize, Serialize};
-use crate::{model::Graph, runtime::{instructions::{call::CallIns, list::{NEW_LIST, PUSH_LIST}, Base, ConsumeStack, AWAIT}, proc::{ProcEnv, ProcRes}, memory, Error, FnRef, Val, Variable}};
+use crate::{model::Graph, runtime::{instructions::{call::CallIns, list::{NEW_LIST, PUSH_LIST}, Base, ConsumeStack, AWAIT, CALL_RETURN_TAG}, proc::{ProcEnv, ProcRes}, memory, Error, FnRef, Val, Variable}};
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +36,11 @@ pub struct Frame {
     /// change, so these stay right.
     #[serde(skip)]
     jumps: Vec<(usize, ArcStr, usize)>,
+
+    /// Where each tag is in these instructions, when the list has one made (a function's body, which every call
+    /// runs): a jump finds its place there, not by looking through the list.
+    #[serde(skip)]
+    tags: Option<Arc<TagIndex>>,
 }
 impl Frame {
     #[inline(always)]
@@ -45,13 +50,41 @@ impl Frame {
 
     #[inline(always)]
     fn shared(ins: Arc<Vec<Arc<dyn Instruction>>>) -> Self {
-        Self { ins, pc: 0, jumps: Vec::new() }
+        Self { ins, pc: 0, jumps: Vec::new(), tags: None }
+    }
+
+    #[inline(always)]
+    fn indexed(ins: Arc<Vec<Arc<dyn Instruction>>>, tags: Option<Arc<TagIndex>>) -> Self {
+        Self { ins, pc: 0, jumps: Vec::new(), tags }
     }
 
     /// Jump from the current position to a tag in this frame (after it when forward, else before), remembering where
     /// it was. Returns whether the frame has it there.
     fn jump(&mut self, tag: &ArcStr, forward: bool) -> bool {
+        if forward && tag == &CALL_RETURN_TAG {
+            // a return: its tag is only ever first in a call's epilogue (see Func::epilogue), so the frames over that
+            // one (the body, and what it was running) have no need of a search
+            if self.pc == 0 && self.ins.first().is_some_and(|ins| is_tag(ins, tag)) {
+                self.pc = 1;
+                return true;
+            }
+            return false;
+        }
         let from = self.pc;
+        if let Some(tags) = &self.tags {
+            // the same places a look through the list finds: the first at or after `from`, or the last before it
+            let Some(at) = tags.get(tag) else { return false; };
+            let found = if forward {
+                at.get(at.partition_point(|index| *index < from)).copied()
+            } else {
+                let before = at.partition_point(|index| *index < from.min(self.ins.len()));
+                if before > 0 { Some(at[before - 1]) } else { None }
+            };
+            return match found {
+                Some(index) => { self.pc = index + 1; true },
+                None => false,
+            };
+        }
         for (at, to_tag, to) in &self.jumps {
             if *at == from && to_tag == tag {
                 self.pc = *to;
@@ -84,6 +117,20 @@ impl Frame {
     fn tag_before(&self, tag: &ArcStr, to: usize) -> Option<usize> {
         self.ins[..to.min(self.ins.len())].iter().rposition(|ins| is_tag(ins, tag))
     }
+}
+
+/// Where each tag is in a list of instructions (each position, in order): see Frame.
+pub type TagIndex = rustc_hash::FxHashMap<ArcStr, Vec<usize>>;
+
+/// The tags in a list of instructions, and where they are.
+pub fn tag_index(ins: &[Arc<dyn Instruction>]) -> TagIndex {
+    let mut tags = TagIndex::default();
+    for (index, ins) in ins.iter().enumerate() {
+        if let Some(Base::Tag(tag)) = ins.as_dyn_any().downcast_ref::<Base>() {
+            tags.entry(tag.clone()).or_default().push(index);
+        }
+    }
+    tags
 }
 
 #[inline(always)]
@@ -488,20 +535,20 @@ impl Instructions {
                             }
                         },
                         Base::CtrlBreak => {
-                            if let Some(loop_tag) = env.loop_stack.last() {
-                                let break_tag: ArcStr = format!("{}_brk", &loop_tag).into();
+                            if let Some(entry) = env.loop_stack.last() {
+                                let break_tag = entry.break_tag.clone();
                                 self.forward_to(&break_tag);
                                 continue 'exec_loop;
                             }
                         },
                         Base::CtrlContinue => {
-                            if let Some(loop_tag) = env.loop_stack.last() {
-                                let continue_tag: ArcStr = format!("{}_con", &loop_tag).into();
+                            if let Some(entry) = env.loop_stack.last() {
+                                let continue_tag = entry.continue_tag.clone();
                                 self.forward_to(&continue_tag);
                                 continue 'exec_loop;
                             }
                         },
-                        Base::CtrlLoopBackTo { top_tag, .. } => {
+                        Base::CtrlLoopBackTo { top_tag, .. } | Base::CtrlLoopBack(top_tag, _) => {
                             // the loop's frame has its test and body after its top tag: go back there, and let other
                             // processes run between iterations (if this process yields)
                             if self.back_to(top_tag) {
@@ -602,7 +649,7 @@ impl Instructions {
                     Ok(_) if call.is_some() => {
                         let call = call.unwrap();
                         if let Some(epilogue) = &call.epilogue { self.frames.push(Frame::shared(epilogue.clone())); }
-                        if let Some(body) = &call.body { self.frames.push(Frame::shared(body.clone())); }
+                        if let Some(body) = &call.body { self.frames.push(Frame::indexed(body.clone(), call.body_tags.clone())); }
                         // other processes can run before the body starts (if this one yields), as at a call's start
                         if env.yield_enabled { return Ok(ProcRes::More); }
                     },

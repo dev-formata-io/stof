@@ -363,6 +363,23 @@ pub enum Base {
     // The last step of a call started by CallIns: pop `self` if the call pushed it, and the call record. At the end
     // for rev-compatibility.
     FinishSelf,
+
+    // Start a loop (see LoopEntry): its tag, break tag, and continue tag, and a scope for it. The loop's entry keeps
+    // how deep the symbol table was, so the loop's code is the same every time it runs (WhileIns makes it once).
+    // At the end for rev-compatibility.
+    EnterLoop(ArcStr, ArcStr, ArcStr),
+
+    // The end of a pass through the loop with this tag: loops it started that are still open, and its body's scopes,
+    // are ended (PopLoopUntilDepth and PopSymbolScopeUntilDepth to the loop's own). At the end for rev-compatibility.
+    LoopNext(ArcStr),
+
+    // The end of the loop with this tag: it and the loops it started are ended, and the symbol table is back where
+    // it was when the loop started. At the end for rev-compatibility.
+    LoopExit(ArcStr),
+
+    // Back to the top of a loop for its next pass (see CtrlLoopBackTo): its top tag, and what a pass runs, for a
+    // process that isn't running the loop's frame. At the end for rev-compatibility.
+    CtrlLoopBack(ArcStr, Arc<Vec<Arc<dyn Instruction>>>),
 }
 impl Base {
     /// Instructions that drop the values of `using` variables whose scope just ended, exactly like
@@ -558,8 +575,50 @@ impl Instruction for Base {
             Self::PopNew => { env.new_stack.pop(); },
 
             Self::PushLoop(tag) => {
-                env.loop_stack.push(tag.clone());
+                let entry = crate::runtime::proc::LoopEntry {
+                    tag: tag.clone(),
+                    break_tag: format!("{}_brk", tag).into(),
+                    continue_tag: format!("{}_con", tag).into(),
+                    scope_depth: env.table.scopes.len(),
+                };
+                env.loop_stack.push(entry);
                 env.table.push();
+            },
+            Self::EnterLoop(tag, break_tag, continue_tag) => {
+                let entry = crate::runtime::proc::LoopEntry {
+                    tag: tag.clone(),
+                    break_tag: break_tag.clone(),
+                    continue_tag: continue_tag.clone(),
+                    scope_depth: env.table.scopes.len(),
+                };
+                env.loop_stack.push(entry);
+                env.table.push();
+            },
+            Self::LoopNext(tag) | Self::LoopExit(tag) => {
+                // the innermost loop with this tag is this one (a loop's tag is its own; the same loop in a recursive
+                // call is further in, and has ended before this code runs again)
+                let exit = matches!(self, Self::LoopExit(_));
+                if let Some(index) = env.loop_stack.iter().rposition(|entry| &entry.tag == tag) {
+                    let scope_depth = env.loop_stack[index].scope_depth;
+                    let (loop_depth, scope_depth) = if exit { (index, scope_depth) } else { (index + 1, scope_depth + 1) };
+                    let mut owned = Vec::new();
+                    while env.loop_stack.len() > loop_depth {
+                        env.loop_stack.pop();
+                        owned.append(&mut env.table.pop());
+                    }
+                    while env.table.scopes.len() > scope_depth {
+                        owned.append(&mut env.table.pop());
+                    }
+                    if !owned.is_empty() { return Ok(Self::using_drops(owned, env)); }
+                }
+            },
+            Self::CtrlLoopBack(_, again) => {
+                // not in a frame this process is running (see exec_step): the next pass, then back here
+                let mut instructions = Instructions::with_capacity(again.len() + 2);
+                instructions.push(YIELD.clone());
+                for ins in again.iter() { instructions.push(ins.clone()); }
+                instructions.push(Arc::new(self.clone()));
+                return Ok(Some(instructions));
             },
             Self::PopLoopUntilDepth(depth) => {
                 let mut owned = Vec::new();
@@ -1362,6 +1421,9 @@ impl Instruction for Base {
                 let lhs = env.stack.pop();
                 let (Some(lhs), Some(rhs)) = (lhs, rhs) else { return Err(op.stack_error()); };
                 let rhs = rhs.get();
+                // a reference to an item: the op is on the item (a collection in place), and assigning the result
+                // puts a new plain value in the item's place
+                let lhs = lhs.resolved();
                 env.stack.push(binary_in_place(op, lhs, rhs, graph)?);
             },
             Self::BinaryLit(op, rhs) => {

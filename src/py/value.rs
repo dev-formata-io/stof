@@ -14,10 +14,11 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use bytes::Bytes;
 use imbl::{OrdMap, OrdSet, Vector};
 use pyo3::{Bound, PyAny, Python, types::{PyAnyMethods, PyBool, PyBoolMethods, PyByteArray, PyByteArrayMethods, PyBytes, PyBytesMethods, PyComplex, PyComplexMethods, PyDict, PyDictMethods, PyFloat, PyFloatMethods, PyFrozenSet, PyInt, PyList, PyNone, PyRange, PySet, PyString, PyStringMethods, PyTuple}};
-use crate::{model::{Func, Graph, SId}, runtime::{Num, Val, ValRef}};
+use crate::{model::{Func, Graph, SId}, runtime::{Num, Val}};
 
 
 pub fn py_any_to_val(py: &Bound<'_, PyAny>, graph: &Graph) -> Val {
@@ -81,14 +82,14 @@ pub fn py_any_to_val(py: &Bound<'_, PyAny>, graph: &Graph) -> Val {
     if let Ok(res) = py.cast::<PyList>() {
         let mut list = Vector::default();
         for val in res {
-            list.push_back(ValRef::new(py_any_to_val(&val, graph)));
+            list.push_back(Item::new(py_any_to_val(&val, graph)));
         }
         return Val::List(Box::new(list));
     }
     if let Ok(res) = py.cast::<PyTuple>() {
         let mut tup = Vector::default();
         for val in res {
-            tup.push_back(ValRef::new(py_any_to_val(&val, graph)));
+            tup.push_back(Item::new(py_any_to_val(&val, graph)));
         }
         return Val::Tup(Box::new(tup));
     }
@@ -98,7 +99,7 @@ pub fn py_any_to_val(py: &Bound<'_, PyAny>, graph: &Graph) -> Val {
             for val in iter {
                 match val {
                     Ok(val) => {
-                        list.push_back(ValRef::new(py_any_to_val(&val, graph)));
+                        list.push_back(Item::new(py_any_to_val(&val, graph)));
                     },
                     Err(_) => {},
                 }
@@ -112,8 +113,8 @@ pub fn py_any_to_val(py: &Bound<'_, PyAny>, graph: &Graph) -> Val {
         let mut stof_map = OrdMap::default();
         for (key, val) in res {
             stof_map.insert(
-                ValRef::new(py_any_to_val(&key, graph)),
-                ValRef::new(py_any_to_val(&val, graph))
+                Item::new(py_any_to_val(&key, graph)),
+                Item::new(py_any_to_val(&val, graph))
             );
         }
         return Val::Map(stof_map);
@@ -121,14 +122,14 @@ pub fn py_any_to_val(py: &Bound<'_, PyAny>, graph: &Graph) -> Val {
     if let Ok(res) = py.cast::<PySet>() {
         let mut stof_set = OrdSet::default();
         for val in res {
-            stof_set.insert(ValRef::new(py_any_to_val(&val, graph)));
+            stof_set.insert(Item::new(py_any_to_val(&val, graph)));
         }
         return Val::Set(stof_set);
     }
     if let Ok(res) = py.cast::<PyFrozenSet>() {
         let mut stof_set = OrdSet::default();
         for val in res {
-            stof_set.insert(ValRef::new(py_any_to_val(&val, graph)));
+            stof_set.insert(Item::new(py_any_to_val(&val, graph)));
         }
         return Val::Set(stof_set);
     }
@@ -203,14 +204,14 @@ pub fn py_any_to_raw_val(py: &Bound<'_, PyAny>) -> Val {
     if let Ok(res) = py.cast::<PyList>() {
         let mut list = Vector::default();
         for val in res {
-            list.push_back(ValRef::new(py_any_to_raw_val(&val)));
+            list.push_back(Item::new(py_any_to_raw_val(&val)));
         }
         return Val::List(Box::new(list));
     }
     if let Ok(res) = py.cast::<PyTuple>() {
         let mut tup = Vector::default();
         for val in res {
-            tup.push_back(ValRef::new(py_any_to_raw_val(&val)));
+            tup.push_back(Item::new(py_any_to_raw_val(&val)));
         }
         return Val::Tup(Box::new(tup));
     }
@@ -220,7 +221,7 @@ pub fn py_any_to_raw_val(py: &Bound<'_, PyAny>) -> Val {
             for val in iter {
                 match val {
                     Ok(val) => {
-                        list.push_back(ValRef::new(py_any_to_raw_val(&val)));
+                        list.push_back(Item::new(py_any_to_raw_val(&val)));
                     },
                     Err(_) => {},
                 }
@@ -234,8 +235,8 @@ pub fn py_any_to_raw_val(py: &Bound<'_, PyAny>) -> Val {
         let mut stof_map = OrdMap::default();
         for (key, val) in res {
             stof_map.insert(
-                ValRef::new(py_any_to_raw_val(&key)),
-                ValRef::new(py_any_to_raw_val(&val))
+                Item::new(py_any_to_raw_val(&key)),
+                Item::new(py_any_to_raw_val(&val))
             );
         }
         return Val::Map(stof_map);
@@ -243,14 +244,14 @@ pub fn py_any_to_raw_val(py: &Bound<'_, PyAny>) -> Val {
     if let Ok(res) = py.cast::<PySet>() {
         let mut stof_set = OrdSet::default();
         for val in res {
-            stof_set.insert(ValRef::new(py_any_to_raw_val(&val)));
+            stof_set.insert(Item::new(py_any_to_raw_val(&val)));
         }
         return Val::Set(stof_set);
     }
     if let Ok(res) = py.cast::<PyFrozenSet>() {
         let mut stof_set = OrdSet::default();
         for val in res {
-            stof_set.insert(ValRef::new(py_any_to_raw_val(&val)));
+            stof_set.insert(Item::new(py_any_to_raw_val(&val)));
         }
         return Val::Set(stof_set);
     }

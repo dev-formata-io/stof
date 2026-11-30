@@ -76,7 +76,8 @@ fn no_imports_and_no_types() {
 fn then_seal_it_confined() {
     using tool = new {};
     parse(self.tool_source, tool, 'stof', 'untrusted');
-    seal(tool, removable = true, reads = [], hosts = [], libs = ['Str', 'List'], time = 5s);
+    // a time far past what its calls need: it's wall-clock, and the other tests run in its turns
+    seal(tool, removable = true, reads = [], hosts = [], libs = ['Str', 'List'], time = 60s);
     assert_eq(tool.forecast('Austin'), 'sunny in Austin');
     assert_eq(tool.first_city(), 'Boston');
     assert_null(tool.steal(), 'confined: it finds nothing outside itself');

@@ -92,6 +92,10 @@ pub struct Func {
     /// stored in documents.
     #[serde(skip)]
     pub call_end: OnceLock<Arc<Vec<Arc<dyn Instruction>>>>,
+
+    /// Where each tag is in the body (see `body_tags`), made on the first call. Never stored in documents.
+    #[serde(skip)]
+    pub tags: OnceLock<Arc<crate::runtime::instruction::TagIndex>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +170,11 @@ impl Func {
         }).clone()
     }
 
+    /// Where each tag is in the function's body, so a call's jumps (an if's, a loop's) find their places at once.
+    pub fn body_tags(&self) -> Arc<crate::runtime::instruction::TagIndex> {
+        self.tags.get_or_init(|| Arc::new(crate::runtime::instruction::tag_index(&self.body_code()))).clone()
+    }
+
     /// The function's body as the list a frame runs (see `body`).
     pub fn body_code(&self) -> Arc<Vec<Arc<dyn Instruction>>> {
         match self.body().as_dyn_any().downcast_ref::<Base>() {
@@ -191,6 +200,7 @@ impl Func {
             flat: OnceLock::new(),
             param_binds: OnceLock::new(),
             call_end: OnceLock::new(),
+            tags: OnceLock::new(),
         }
     }
 

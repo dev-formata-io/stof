@@ -14,11 +14,12 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use std::{ops::{Deref, DerefMut}, sync::Arc};
 use imbl::vector;
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
-use crate::{model::Graph, parser::types::parse_type_complete, runtime::{instruction::{Instruction, Instructions}, proc::ProcEnv, Error, HOLDS_ITSELF, Num, Type, Val, ValRef, Variable}};
+use crate::{model::Graph, parser::types::parse_type_complete, runtime::{instruction::{Instruction, Instructions}, proc::ProcEnv, Error, HOLDS_ITSELF, Num, Type, Val, Variable}};
 
 
 lazy_static! {
@@ -101,14 +102,14 @@ impl Instruction for SetIns {
                 Ok(None)
             },
             Self::PushSet => {
-                if let Some(push_var) = env.stack.pop() {
-                    if let Some(mut set_var) = env.stack.pop() {
+                if let Some(push_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(mut set_var) = env.stack.pop().map(Variable::resolved) {
                         {
                             let mut val = set_var.write();
                             let val = val.deref_mut();
                             match &mut *val {
                                 Val::Set(values) => {
-                                    values.insert(push_var.into_cell());
+                                    values.insert(push_var.into_item());
                                 },
                                 _ => {}
                             }
@@ -133,8 +134,8 @@ impl Instruction for SetIns {
              * Library.
              *****************************************************************************/
             Self::AppendOther => {
-                if let Some(other_var) = env.stack.pop() {
-                    if let Some(mut var) = env.stack.pop() {
+                if let Some(other_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(mut var) = env.stack.pop().map(Variable::resolved) {
                         if other_var.same_cell(&var) { return Ok(None); } // s.append(s): nothing new
                         // a copy of the other set first, and none of its values may hold this one
                         let other = match other_var.read().deref() {
@@ -149,7 +150,7 @@ impl Instruction for SetIns {
                                 match var.write().deref_mut() {
                                     Val::Set(set) => {
                                         for val in other {
-                                            set.insert(val.duplicate(false));
+                                            set.insert(Item::from(val.duplicate(false)));
                                         }
                                         return Ok(None);
                                     },
@@ -163,7 +164,7 @@ impl Instruction for SetIns {
                 Err(Error::SetAppendOther)
             },
             Self::Clear => {
-                if let Some(mut var) = env.stack.pop() {
+                if let Some(mut var) = env.stack.pop().map(Variable::resolved) {
                     match var.write().deref_mut() {
                         Val::Set(set) => {
                             set.clear();
@@ -175,11 +176,11 @@ impl Instruction for SetIns {
                 Err(Error::SetClear)
             },
             Self::Contains => {
-                if let Some(test_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(test_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(var) = env.stack.pop().map(Variable::resolved) {
                         match var.read().deref() {
                             Val::Set(set) => {
-                                let contains = set.contains(&test_var.cell());
+                                let contains = set.contains(&test_var.to_item());
                                 env.stack.push(Variable::val(Val::Bool(contains)));
                                 return Ok(None);
                             },
@@ -190,7 +191,7 @@ impl Instruction for SetIns {
                 Err(Error::SetContains)
             },
             Self::First => {
-                if let Some(var) = env.stack.pop() {
+                if let Some(var) = env.stack.pop().map(Variable::resolved) {
                     match var.read().deref() {
                         Val::Set(set) => {
                             if let Some(first) = set.get_min() {
@@ -206,7 +207,7 @@ impl Instruction for SetIns {
                 Err(Error::SetFirst)
             },
             Self::FirstRef => {
-                if let Some(var) = env.stack.pop() {
+                if let Some(var) = env.stack.pop().map(Variable::resolved) {
                     match var.read().deref() {
                         Val::Set(set) => {
                             if let Some(first) = set.get_min() {
@@ -222,7 +223,7 @@ impl Instruction for SetIns {
                 Err(Error::SetFirst)
             },
             Self::Last => {
-                if let Some(var) = env.stack.pop() {
+                if let Some(var) = env.stack.pop().map(Variable::resolved) {
                     match var.read().deref() {
                         Val::Set(set) => {
                             if let Some(last) = set.get_max() {
@@ -238,7 +239,7 @@ impl Instruction for SetIns {
                 Err(Error::SetLast)
             },
             Self::LastRef => {
-                if let Some(var) = env.stack.pop() {
+                if let Some(var) = env.stack.pop().map(Variable::resolved) {
                     match var.read().deref() {
                         Val::Set(set) => {
                             if let Some(last) = set.get_max() {
@@ -254,12 +255,12 @@ impl Instruction for SetIns {
                 Err(Error::SetLast)
             },
             Self::Insert => {
-                if let Some(insert_var) = env.stack.pop() {
-                    if let Some(mut var) = env.stack.pop() {
+                if let Some(insert_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(mut var) = env.stack.pop().map(Variable::resolved) {
                         if var.would_hold_var(&insert_var) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
                         match var.write().deref_mut() {
                             Val::Set(set) => {
-                                let newly_inserted = set.insert(insert_var.into_cell()).is_none();
+                                let newly_inserted = set.insert(insert_var.into_item()).is_none();
                                 env.stack.push(Variable::val(Val::Bool(newly_inserted)));
                                 return Ok(None);
                             },
@@ -270,12 +271,12 @@ impl Instruction for SetIns {
                 Err(Error::SetInsert)
             },
             Self::Split => {
-                if let Some(split_var) = env.stack.pop() {
-                    if let Some(mut var) = env.stack.pop() {
+                if let Some(split_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(mut var) = env.stack.pop().map(Variable::resolved) {
                         match var.write().deref_mut() {
                             Val::Set(set) => {
-                                let (smaller, larger) = set.clone().split(&split_var.cell());
-                                env.stack.push(Variable::val(Val::Tup(Box::new(vector![ValRef::new(Val::Set(smaller)), ValRef::new(Val::Set(larger))]))));
+                                let (smaller, larger) = set.clone().split(&split_var.to_item());
+                                env.stack.push(Variable::val(Val::Tup(Box::new(vector![Item::new(Val::Set(smaller)), Item::new(Val::Set(larger))]))));
                                 return Ok(None);
                             },
                             _ => {}
@@ -285,7 +286,7 @@ impl Instruction for SetIns {
                 Err(Error::SetSplit)
             },
             Self::Empty => {
-                if let Some(var) = env.stack.pop() {
+                if let Some(var) = env.stack.pop().map(Variable::resolved) {
                     match var.read().deref() {
                         Val::Set(set) => {
                             env.stack.push(Variable::val(Val::Bool(set.is_empty())));
@@ -297,7 +298,7 @@ impl Instruction for SetIns {
                 Err(Error::SetEmpty)
             },
             Self::Any => {
-                if let Some(var) = env.stack.pop() {
+                if let Some(var) = env.stack.pop().map(Variable::resolved) {
                     match var.read().deref() {
                         Val::Set(set) => {
                             env.stack.push(Variable::val(Val::Bool(!set.is_empty())));
@@ -309,7 +310,7 @@ impl Instruction for SetIns {
                 Err(Error::SetAny)
             },
             Self::Len => {
-                if let Some(var) = env.stack.pop() {
+                if let Some(var) = env.stack.pop().map(Variable::resolved) {
                     match var.read().deref() {
                         Val::Set(set) => {
                             env.stack.push(Variable::val(Val::Num(Num::Int(set.len() as i64))));
@@ -321,8 +322,8 @@ impl Instruction for SetIns {
                 Err(Error::SetLen)
             },
             Self::At => {
-                if let Some(index_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(index_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(var) = env.stack.pop().map(Variable::resolved) {
                         match var.read().deref() {
                             Val::Set(set) => {
                                 match index_var.read().deref() {
@@ -345,8 +346,8 @@ impl Instruction for SetIns {
                 Err(Error::SetAt)
             },
             Self::AtRef => {
-                if let Some(index_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(index_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(var) = env.stack.pop().map(Variable::resolved) {
                         match var.read().deref() {
                             Val::Set(set) => {
                                 match index_var.read().deref() {
@@ -369,11 +370,11 @@ impl Instruction for SetIns {
                 Err(Error::SetAt)
             },
             Self::PopFirst => {
-                if let Some(mut var) = env.stack.pop() {
+                if let Some(mut var) = env.stack.pop().map(Variable::resolved) {
                     match var.write().deref_mut() {
                         Val::Set(set) => {
                             if let Some(min) = set.remove_min() {
-                                env.stack.push(Variable::refval(min));
+                                env.stack.push(Variable::from_item(min));
                             } else {
                                 env.stack.push(Variable::val(Val::Null));
                             }
@@ -385,11 +386,11 @@ impl Instruction for SetIns {
                 Err(Error::SetPopFirst)
             },
             Self::PopLast => {
-                if let Some(mut var) = env.stack.pop() {
+                if let Some(mut var) = env.stack.pop().map(Variable::resolved) {
                     match var.write().deref_mut() {
                         Val::Set(set) => {
                             if let Some(max) = set.remove_max() {
-                                env.stack.push(Variable::refval(max));
+                                env.stack.push(Variable::from_item(max));
                             } else {
                                 env.stack.push(Variable::val(Val::Null));
                             }
@@ -401,8 +402,8 @@ impl Instruction for SetIns {
                 Err(Error::SetPopLast)
             },
             Self::Remove => {
-                if let Some(remove_var) = env.stack.pop() {
-                    if let Some(mut var) = env.stack.pop() {
+                if let Some(remove_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(mut var) = env.stack.pop().map(Variable::resolved) {
                         if var.would_hold_var(&remove_var) {
                             // not a value (nothing holds itself), and comparing it would read the set while it's locked
                             env.stack.push(Variable::val(Val::Null));
@@ -410,8 +411,8 @@ impl Instruction for SetIns {
                         }
                         match var.write().deref_mut() {
                             Val::Set(set) => {
-                                if let Some(val) = set.remove(&remove_var.cell()) {
-                                    env.stack.push(Variable::refval(val));
+                                if let Some(val) = set.remove(&remove_var.to_item()) {
+                                    env.stack.push(Variable::from_item(val));
                                 } else {
                                     env.stack.push(Variable::val(Val::Null));
                                 }
@@ -424,8 +425,8 @@ impl Instruction for SetIns {
                 Err(Error::SetRemove)
             },
             Self::Union => {
-                if let Some(other_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(other_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(var) = env.stack.pop().map(Variable::resolved) {
                         match other_var.read().deref() {
                             Val::Set(other) => {
                                 match var.read().deref() {
@@ -444,8 +445,8 @@ impl Instruction for SetIns {
                 Err(Error::SetUnion)
             },
             Self::Difference => {
-                if let Some(other_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(other_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(var) = env.stack.pop().map(Variable::resolved) {
                         match other_var.read().deref() {
                             Val::Set(other) => {
                                 match var.read().deref() {
@@ -464,8 +465,8 @@ impl Instruction for SetIns {
                 Err(Error::SetDifference)
             },
             Self::Intersection => {
-                if let Some(other_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(other_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(var) = env.stack.pop().map(Variable::resolved) {
                         match other_var.read().deref() {
                             Val::Set(other) => {
                                 match var.read().deref() {
@@ -484,8 +485,8 @@ impl Instruction for SetIns {
                 Err(Error::SetIntersection)
             },
             Self::SymmetricDifference => {
-                if let Some(other_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(other_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(var) = env.stack.pop().map(Variable::resolved) {
                         match other_var.read().deref() {
                             Val::Set(other) => {
                                 match var.read().deref() {
@@ -504,8 +505,8 @@ impl Instruction for SetIns {
                 Err(Error::SetSymmetricDifference)
             },
             Self::Disjoint => {
-                if let Some(other_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(other_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(var) = env.stack.pop().map(Variable::resolved) {
                         match other_var.read().deref() {
                             Val::Set(other) => {
                                 match var.read().deref() {
@@ -524,8 +525,8 @@ impl Instruction for SetIns {
                 Err(Error::SetDisjoint)
             },
             Self::Subset => {
-                if let Some(other_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(other_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(var) = env.stack.pop().map(Variable::resolved) {
                         match other_var.read().deref() {
                             Val::Set(other) => {
                                 match var.read().deref() {
@@ -544,8 +545,8 @@ impl Instruction for SetIns {
                 Err(Error::SetSubset)
             },
             Self::Superset => {
-                if let Some(other_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(other_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(var) = env.stack.pop().map(Variable::resolved) {
                         match other_var.read().deref() {
                             Val::Set(other) => {
                                 match var.read().deref() {
@@ -564,7 +565,7 @@ impl Instruction for SetIns {
                 Err(Error::SetSuperset)
             },
             Self::IsUniform => {
-                if let Some(var) = env.stack.pop() {
+                if let Some(var) = env.stack.pop().map(Variable::resolved) {
                     match var.read().deref() {
                         Val::Set(set) => {
                             let mut uniform_type;
@@ -593,18 +594,23 @@ impl Instruction for SetIns {
                 Err(Error::SetIsUniform)
             },
             Self::ToUniform => {
-                if let Some(type_var) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                if let Some(type_var) = env.stack.pop().map(Variable::resolved) {
+                    if let Some(mut var) = env.stack.pop().map(Variable::resolved) {
                         match type_var.read().deref() {
                             Val::Str(type_str) => {
                                 match parse_type_complete(type_str.as_str()) {
                                     Ok(ctype) => {
-                                        match var.read().deref() {
+                                        match var.write().deref_mut() {
                                             Val::Set(set) => {
+                                                // casting changes values (and so their order), so the set is rebuilt
                                                 let context = env.self_ptr();
-                                                for val in set.iter() {
-                                                    val.write().cast(&ctype, graph, Some(context.clone()))?;
+                                                let mut uniform = imbl::OrdSet::default();
+                                                for item in set.iter() {
+                                                    let mut item = item.clone();
+                                                    item.write().cast(&ctype, graph, Some(context.clone()))?;
+                                                    uniform.insert(item);
                                                 }
+                                                *set = uniform;
                                                 return Ok(None);
                                             },
                                             _ => {}

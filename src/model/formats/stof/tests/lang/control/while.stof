@@ -209,3 +209,97 @@ fn shared_code_jumps() {
         assert_eq(self.walk(7), 1133 + self.walk(5)); // the same again: nothing remembered goes stale
     }
 }
+
+/*
+ * A loop's code is made once (its tags are its own; the depths it ends at are kept when it starts), and runs again in
+ * recursive calls, in other processes at the same time, and after breaks, continues, returns, and errors.
+ */
+Repeated: {
+    fn walk(depth: int) -> int {
+        let seen = 0;
+        for (let i = 0; i < 3; i += 1) {
+            if (i == 2) break;
+            seen += 1;
+            if (depth > 0) seen += self.walk(depth - 1);
+        }
+        return seen;
+    }
+
+    #[test]
+    fn loop_in_recursion() {
+        // each call's loop is its own: an inner call's break and return don't end the caller's loop
+        assert_eq(self.walk(0), 2);
+        assert_eq(self.walk(1), 6);
+        assert_eq(self.walk(2), 14);
+    }
+
+    fn scoped() -> int {
+        let x = 1;
+        for (let i = 0; i < 3; i += 1) {
+            let y = i;
+            if (i == 1) continue;
+            x += y;
+        }
+        return x;
+    }
+
+    #[test]
+    fn loop_run_many_times() {
+        let total = 0;
+        for (let n = 0; n < 50; n += 1) {
+            total += self.scoped();
+            let after = n; // the caller's scopes are as they were after each call's loop
+            assert_eq(after, n);
+        }
+        assert_eq(total, 150);
+    }
+
+    async fn counter(n: int) -> int {
+        let total = 0;
+        for (let i = 0; i < n; i += 1) {
+            total += i;
+        }
+        return total;
+    }
+
+    #[test]
+    fn loop_in_processes_at_once() {
+        // the same loop runs in two processes, each between the other's passes
+        const a = self.counter(100);
+        const b = self.counter(50);
+        assert_eq(await a, 4950);
+        assert_eq(await b, 1225);
+    }
+
+    #[test]
+    fn break_after_an_error() {
+        let passes = 0;
+        for (let i = 0; i < 5; i += 1) {
+            try {
+                for (let j = 0; j < 5; j += 1) {
+                    if (j == 2) throw('inner');
+                }
+            } catch {
+                passes += 1;
+                if (i == 2) break;
+                continue;
+            }
+            passes += 100; // never: the inner loop always throws
+        }
+        assert_eq(passes, 3);
+    }
+
+    #[test]
+    fn labeled_loops_with_one_label() {
+        // two loops with the same label, one in the other: a break with the label ends the innermost
+        let total = 0;
+        ^outer for (let i = 0; i < 3; i += 1) {
+            ^outer for (let j = 0; j < 3; j += 1) {
+                if (j == 1) break ^outer;
+                total += 1;
+            }
+            total += 10;
+        }
+        assert_eq(total, 33);
+    }
+}

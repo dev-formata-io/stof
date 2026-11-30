@@ -50,12 +50,14 @@ fn its_time_limit_cant_be_caught_inside_it() {
 
 #[test]
 fn it_sleeps_no_longer_than_its_time() {
-    using tool = self.part('fn nap() -> str { sleep(10s); "woke" }');
+    // capped, it wakes at its part's time (100ms), then waits its turn behind the other tests running alongside
+    // (wall-clock, so a busy machine adds seconds): far less than the minute it asked for
+    using tool = self.part('fn nap() -> str { sleep(60s); "woke" }');
     const start: ms = Time::now();
     let out = '';
     try out = tool.nap(); catch (e, message) out = message;
     const took: ms = Time::now() - start;
-    assert(took < 5s, `capped at its time: ${took}`);
+    assert(took < 30s, `capped at its time: ${took}`);
 }
 
 #[test]

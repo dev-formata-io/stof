@@ -14,10 +14,11 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use imbl::{OrdMap, OrdSet, Vector};
 use js_sys::{Array, BigInt, Map, Set, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
-use crate::{model::{Func, Graph, SId}, runtime::{Num, Val, ValRef}};
+use crate::{model::{Func, Graph, SId}, runtime::{Num, Val}};
 
 
 pub fn to_graph_value(js: JsValue, doc: &Graph) -> Val {
@@ -54,7 +55,7 @@ pub fn to_graph_value(js: JsValue, doc: &Graph) -> Val {
         let mut res = Vector::default();
         let array = Array::from(&js);
         for val in array {
-            res.push_back(ValRef::new(to_graph_value(val, doc)));
+            res.push_back(Item::new(to_graph_value(val, doc)));
         }
         return Val::List(Box::new(res));
     }
@@ -77,8 +78,8 @@ pub fn to_graph_value(js: JsValue, doc: &Graph) -> Val {
                     let val = arr.get(1);
 
                     stof_map.insert(
-                        ValRef::new(to_graph_value(key, doc)),
-                        ValRef::new(to_graph_value(val, doc))
+                        Item::new(to_graph_value(key, doc)),
+                        Item::new(to_graph_value(val, doc))
                     );
                 }
             }
@@ -92,7 +93,7 @@ pub fn to_graph_value(js: JsValue, doc: &Graph) -> Val {
             let mut stof_set = OrdSet::default();
             for js_val in set.values() {
                 if let Ok(js_val) = js_val {
-                    stof_set.insert(ValRef::new(to_graph_value(js_val, doc)));
+                    stof_set.insert(Item::new(to_graph_value(js_val, doc)));
                 }
             }
             Val::Set(stof_set)
@@ -111,8 +112,8 @@ pub fn to_graph_value(js: JsValue, doc: &Graph) -> Val {
         for entry in js_sys::Object::entries(&js_sys::Object::from(js)).iter() {
             let pair = Array::from(&entry);
             stof_map.insert(
-                ValRef::new(to_graph_value(pair.get(0), doc)),
-                ValRef::new(to_graph_value(pair.get(1), doc))
+                Item::new(to_graph_value(pair.get(0), doc)),
+                Item::new(to_graph_value(pair.get(1), doc))
             );
         }
         Val::Map(stof_map)
@@ -139,7 +140,7 @@ pub fn to_raw_value(js: JsValue) -> Val {
         let mut res = Vector::default();
         let array = Array::from(&js);
         for val in array {
-            res.push_back(ValRef::new(to_raw_value(val)));
+            res.push_back(Item::new(to_raw_value(val)));
         }
         return Val::List(Box::new(res));
     }
@@ -162,8 +163,8 @@ pub fn to_raw_value(js: JsValue) -> Val {
                     let val = arr.get(1);
 
                     stof_map.insert(
-                        ValRef::new(to_raw_value(key)),
-                        ValRef::new(to_raw_value(val))
+                        Item::new(to_raw_value(key)),
+                        Item::new(to_raw_value(val))
                     );
                 }
             }
@@ -177,7 +178,7 @@ pub fn to_raw_value(js: JsValue) -> Val {
             let mut stof_set = OrdSet::default();
             for js_val in set.values() {
                 if let Ok(js_val) = js_val {
-                    stof_set.insert(ValRef::new(to_raw_value(js_val)));
+                    stof_set.insert(Item::new(to_raw_value(js_val)));
                 }
             }
             Val::Set(stof_set)
@@ -196,8 +197,8 @@ pub fn to_raw_value(js: JsValue) -> Val {
         for entry in js_sys::Object::entries(&js_sys::Object::from(js)).iter() {
             let pair = Array::from(&entry);
             stof_map.insert(
-                ValRef::new(to_raw_value(pair.get(0))),
-                ValRef::new(to_raw_value(pair.get(1)))
+                Item::new(to_raw_value(pair.get(0))),
+                Item::new(to_raw_value(pair.get(1)))
             );
         }
         Val::Map(stof_map)

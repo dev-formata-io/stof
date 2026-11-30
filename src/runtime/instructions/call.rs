@@ -19,7 +19,7 @@ use arcstr::{literal, ArcStr};
 use imbl::Vector;
 use serde::{Deserialize, Serialize};
 use crate::model::seal::ConfineIns;
-use crate::{model::{DataRef, Param, ARROW_FUNC_ATTR, ASYNC_FUNC_ATTR, Field, Func, Graph, LibCall, NodeRef, PROTOTYPE_TYPE_ATTR, Prototype, SELF_STR_KEYWORD, SId, SUPER_STR_KEYWORD, UNSELF_FUNC_ATTR}, runtime::{Captured, Error, FnRef, Type, Val, ValRef, Variable, instruction::{flatten, Instruction, Instructions}, instructions::{func::ArrowScope, Base, CALL_RETURN_TAG, EXIT_CALL, POP_SELF, PUSH_FUNCTION_SCOPE, PUSH_SELF, PUSH_SYMBOL_SCOPE, PUSH_VAL_RET, PUSH_VOID_RET, SUSPEND, VALIDATE_FN_RET, YIELD}, proc::{CallRecord, ProcEnv}}};
+use crate::{model::{DataRef, SPath, Param, ARROW_FUNC_ATTR, ASYNC_FUNC_ATTR, Field, Func, Graph, LibCall, NodeRef, PROTOTYPE_TYPE_ATTR, Prototype, SELF_STR_KEYWORD, SId, SUPER_STR_KEYWORD, UNSELF_FUNC_ATTR}, runtime::{Captured, Error, FnRef, Type, Val, ValRef, Variable, instruction::{flatten, Instruction, Instructions}, instructions::{func::ArrowScope, Base, CALL_RETURN_TAG, EXIT_CALL, POP_SELF, PUSH_FUNCTION_SCOPE, PUSH_SELF, PUSH_SYMBOL_SCOPE, PUSH_VAL_RET, PUSH_VOID_RET, SUSPEND, VALIDATE_FN_RET, YIELD}, proc::{CallRecord, ProcEnv}}};
 
 
 
@@ -181,7 +181,7 @@ impl FuncCall {
                     // {val}.additional...function_call() case, where val is a stack variable and not in path
                     // In this case, val must be an object to continue the lookup
                     if let Some(obj) = var.try_obj() {
-                        return self.object_search(path, Some(obj), env, graph, false);
+                        return self.object_search_split(&split_path, obj, env, graph);
                     }
                 } else {
                     // {val}.function_call() case, where val is a stack variable and not in path
@@ -269,11 +269,10 @@ impl FuncCall {
             return Err(Error::FuncDne(path.into()));
         }
 
-        let context_path = split_path.join(".");
         if let Some(obj) = context.read().try_obj() {
             // self.path.function();
             // super.path.function();
-            if let Ok(res) = self.object_search(&context_path, Some(obj), env, graph, false) {
+            if let Ok(res) = self.object_search_split(&split_path, obj, env, graph) {
                 return Ok(res);
             }
         }
@@ -284,6 +283,165 @@ impl FuncCall {
         }
 
         Err(Error::FuncDne(path.into()))
+    }
+
+    /// `object_search` for one name on an object (Ex. `self.f()`): the same steps, in the same order, without making
+    /// paths from strings. Its library steps look for a field named "" (the path before the name), as object_search's do.
+    fn object_search_name(&self, func_name: &str, start: NodeRef, env: &mut ProcEnv, graph: &mut Graph) -> Result<CallContext, Error> {
+        let node = SPath::reachable(graph, Some(start.clone()));
+
+        // A function on the object first (always highest priority)
+        if let Some(node) = &node {
+            if let Some(func) = Func::func(graph, node, &SId::from(func_name)) {
+                return Ok(CallContext { lib: None, stack_arg: None, prototype_self: None, func, captured: None });
+            }
+        }
+
+        // A field on the object next that is a function
+        if let Some(field) = Field::field_on(graph, node.clone(), func_name) {
+            if let Some(field) = graph.get_stof_data::<Field>(&field) {
+                if let Some(func) = field.value.try_func() {
+                    return Ok(CallContext { lib: None, stack_arg: None, prototype_self: None, func: func.dref, captured: func.captured });
+                }
+            }
+        }
+
+        // A function on the object's prototype (the object as it is, as object_search has it with no path)
+        for prototype in Prototype::prototype_nodes(graph, &start, false) {
+            if let Ok(mut res) = self.object_search(func_name, Some(prototype), env, graph, true) {
+                res.prototype_self = Some(Arc::new(Base::Literal(Val::Obj(start.clone()))));
+                return Ok(res);
+            }
+        }
+
+        // The library steps, with the empty path before the name (a field, then an object, named "")
+        if let Some(field_ref) = Field::field_on(graph, node, "") {
+            if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
+                let value = if field.is_private() && !field_ref.data_nodes(graph).contains(&env.self_ptr()) {
+                    ValRef::new(Val::Null)
+                } else {
+                    graph.field_val(&field_ref, &field.value, false)
+                };
+                let libname = value.read().lib_name(&graph);
+                return Ok(CallContext {
+                    lib: Some(libname),
+                    stack_arg: Some(StackArg::Var(Variable::refval(value))),
+                    prototype_self: None,
+                    func: SId::from(func_name),
+                    captured: None,
+                });
+            }
+        }
+        if let Some(obj) = SPath::reachable(graph, SPath::walk(graph, Some(start), &[SId::from("")])) {
+            return Ok(CallContext {
+                lib: Some(literal!("Obj")),
+                stack_arg: Some(StackArg::Ins(Arc::new(Base::Literal(Val::Obj(obj))))),
+                prototype_self: None,
+                func: SId::from(func_name),
+                captured: None,
+            });
+        }
+        Err(Error::FuncDne(func_name.into()))
+    }
+
+    /// `object_search` for a path split at its dots, from an object: a path of names (Ex. `customers.get`) is walked
+    /// once (see `object_search_names`); one name, or a path with a type in it, is searched as it is.
+    fn object_search_split(&self, split_path: &[&str], start: NodeRef, env: &mut ProcEnv, graph: &mut Graph) -> Result<CallContext, Error> {
+        if !split_path.is_empty() && !split_path.iter().any(|name| name.contains('<')) {
+            let (func_name, names) = split_path.split_last().expect("a path");
+            let names: Vec<SId> = names.iter().map(|name| SId::from(*name)).collect();
+            return self.object_search_names(&names, func_name, start, env, graph);
+        }
+        self.object_search(&split_path.join("."), Some(start), env, graph, false)
+    }
+
+    /// `object_search` for a path of names on an object, ending in a function's name (Ex. `customers.get` on `self`):
+    /// the same steps, in the same order, finding the same thing, with the path walked once. Every step of
+    /// object_search finds the object at the path's names (or the one before the last), so this walks to the one
+    /// before the last, then one more name, and asks each step of that. Not for a path with a type in it (`<T>`).
+    fn object_search_names(&self, names: &[SId], func_name: &str, start: NodeRef, env: &mut ProcEnv, graph: &mut Graph) -> Result<CallContext, Error> {
+        if names.is_empty() { return self.object_search_name(func_name, start, env, graph); }
+        let (last, before) = names.split_last().expect("a name before the function's");
+        let prefix = SPath::walk(graph, Some(start.clone()), before); // what `before` finds, without confinement
+        let at = if before.is_empty() {
+            SPath::walk(graph, Some(start.clone()), names) // the same as a step from start (a root's, when start is gone)
+        } else {
+            match &prefix { Some(prefix) => prefix.node(graph).and_then(|node| SPath::step(graph, node, last)).map(|node| node.id.clone()), None => None }
+        };
+        let node = SPath::reachable(graph, at); // the object at every name (SPath::node of the whole path)
+
+        // A function on the object at the path first (always highest priority)
+        if let Some(node) = &node {
+            if let Some(func) = Func::func(graph, node, &SId::from(func_name)) {
+                return Ok(CallContext { lib: None, stack_arg: None, prototype_self: None, func, captured: None });
+            }
+        }
+
+        // A field on the object at the path next that is a function
+        if let Some(field) = Field::field_on(graph, node.clone(), func_name) {
+            if let Some(field) = graph.get_stof_data::<Field>(&field) {
+                if let Some(func) = field.value.try_func() {
+                    return Ok(CallContext { lib: None, stack_arg: None, prototype_self: None, func: func.dref, captured: func.captured });
+                }
+            }
+        }
+
+        // A function on the object's prototype
+        if let Some(node) = &node {
+            for prototype in Prototype::prototype_nodes(graph, node, false) {
+                if let Ok(mut res) = self.object_search(func_name, Some(prototype), env, graph, true) {
+                    res.prototype_self = Some(Arc::new(Base::Literal(Val::Obj(node.clone()))));
+                    return Ok(res);
+                }
+            }
+        }
+
+        // A field at the path (the last name on the object before it), for a library call on its value
+        let reachable_prefix = SPath::reachable(graph, prefix.clone());
+        if let Some(field_ref) = Field::field_on(graph, reachable_prefix.clone(), last.as_ref()) {
+            if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
+                // private fields read as null outside their own object (like `obj.field`)
+                let value = if field.is_private() && !field_ref.data_nodes(graph).contains(&env.self_ptr()) {
+                    ValRef::new(Val::Null)
+                } else {
+                    // a copy when the field is guarded (sealed, or outside what confined code may change)
+                    graph.field_val(&field_ref, &field.value, false)
+                };
+                let libname = value.read().lib_name(&graph);
+                return Ok(CallContext {
+                    lib: Some(libname),
+                    stack_arg: Some(StackArg::Var(Variable::refval(value))),
+                    prototype_self: None,
+                    func: SId::from(func_name),
+                    captured: None,
+                });
+            }
+        }
+
+        // A function at the path, for a Fn library call on it (Ex. self.price.params())
+        if let Some(prefix) = &reachable_prefix {
+            if let Some(func) = Func::func(graph, prefix, last) {
+                return Ok(CallContext {
+                    lib: Some(literal!("Fn")),
+                    stack_arg: Some(StackArg::Ins(Arc::new(Base::Literal(Val::Fn(func.into()))))),
+                    prototype_self: None,
+                    func: SId::from(func_name),
+                    captured: None,
+                });
+            }
+        }
+
+        // An object at the path, for an Obj library call on it (Ex. self.a.b.c.parent(), where c is a node but not a field)
+        if let Some(obj) = node {
+            return Ok(CallContext {
+                lib: Some(literal!("Obj")),
+                stack_arg: Some(StackArg::Ins(Arc::new(Base::Literal(Val::Obj(obj))))),
+                prototype_self: None,
+                func: SId::from(func_name),
+                captured: None,
+            });
+        }
+        Err(Error::FuncDne(format!("{}.{}", names.iter().map(|name| name.as_ref()).collect::<Vec<_>>().join("."), func_name).into()))
     }
 
     /// Use the remaining path to find a function at the path starting at an object.
@@ -693,7 +851,7 @@ impl Instruction for FuncCall {
         let uses_defaults = args.iter().any(|arg| arg.is_none());
         let native = !is_async && !uses_defaults;
         let defaults = args.iter().enumerate().map(|(index, arg)| if arg.is_none() { params[index].default.clone() } else { None }).collect::<Vec<_>>();
-        let (body, epilogue) = if native { (Some(func_data.body_code()), Some(func_data.epilogue())) } else { (None, None) };
+        let (body, body_tags, epilogue) = if native { (Some(func_data.body_code()), Some(func_data.body_tags()), Some(func_data.epilogue())) } else { (None, None, None) };
         let func_instructions = func_data.body();
 
         // A self override (prototype self or oself) is evaluated first, in the caller's scope; it stays on the
@@ -722,6 +880,7 @@ impl Instruction for FuncCall {
                 func,
                 binds: Some(binds),
                 body,
+                body_tags,
                 epilogue,
                 arrow,
                 captured,
@@ -841,6 +1000,9 @@ pub struct CallIns {
     pub binds: Option<Arc<Vec<(Arc<dyn Instruction>, Arc<dyn Instruction>)>>>,
     #[serde(skip)]
     pub body: Option<Arc<Vec<Arc<dyn Instruction>>>>,
+    /// Where each tag is in the body (see Func::body_tags).
+    #[serde(skip)]
+    pub body_tags: Option<Arc<crate::runtime::instruction::TagIndex>>,
     #[serde(skip)]
     pub epilogue: Option<Arc<Vec<Arc<dyn Instruction>>>>,
     /// An arrow function: its scope holds what it captured (named functions start a boundary).

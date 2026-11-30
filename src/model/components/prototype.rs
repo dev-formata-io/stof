@@ -68,8 +68,19 @@ impl Prototype {
         protos
     }
 
+    #[inline]
+    /// The prototype an object has (its type's object), if it has one.
+    pub fn prototype_node(graph: &Graph, node: &NodeRef) -> Option<NodeRef> {
+        let dref = node.node(graph)?.data.get(PROTOTYPE_DATA_NAME)?;
+        graph.get_stof_data::<Self>(dref).map(|proto| proto.node.clone())
+    }
+
     /// Prototype nodes referenced by a node.
     pub fn prototype_nodes(graph: &Graph, node: &NodeRef, recursive: bool) -> Vec<NodeRef> {
+        if !recursive {
+            // an object has one prototype at most: no set of those seen to keep
+            return Self::prototype_node(graph, node).into_iter().collect();
+        }
         let mut seen = FxHashSet::default();
         Self::internal_prototype_nodes(graph, node, recursive, &mut seen)
     }

@@ -238,7 +238,7 @@ fn array_value<'a>(input: &'a str, _name: &str, context: &mut ParseContext) -> I
         match res {
             Ok((rest, var)) => {
                 input = rest;
-                values.push_back(var.into_cell());
+                values.push_back(var.into_item());
             },
             Err(error) => {
                 return Err(error); // not a valid value

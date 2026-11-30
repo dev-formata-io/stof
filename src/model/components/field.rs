@@ -132,7 +132,7 @@ impl Field {
     }
 
     /// The field named `field_name` on the object a path found, if it found one.
-    fn field_on(graph: &mut Graph, node: Option<NodeRef>, field_name: &str) -> Option<DataRef> {
+    pub(crate) fn field_on(graph: &mut Graph, node: Option<NodeRef>, field_name: &str) -> Option<DataRef> {
         if let Some(node) = node {
             if graph.confined.is_empty() { return Self::field(graph, &node, field_name); }
             // a field found through a parent (Ex. super) lives on that object: confined code reaches only its own,

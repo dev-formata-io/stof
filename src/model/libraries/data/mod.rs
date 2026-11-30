@@ -14,12 +14,13 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use std::{ops::Deref, sync::Arc};
 use arcstr::{literal, ArcStr};
 use imbl::Vector;
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
-use crate::{model::{libraries::data::ops::{data_attach, data_drop, data_drop_from, data_exists, data_from_blob, data_from_field, data_from_id, data_id, data_invalidate, data_libname, data_move, data_objs, data_to_blob, data_validate}, Data, Field, Graph, SId, INVALID_DATA_VALUE, SELF_STR_KEYWORD, SUPER_STR_KEYWORD}, runtime::{instruction::{Instruction, Instructions}, instructions::Base, proc::ProcEnv, Error, Val, ValRef, Variable}};
+use crate::{model::{libraries::data::ops::{data_attach, data_drop, data_drop_from, data_exists, data_from_blob, data_from_field, data_from_id, data_id, data_invalidate, data_libname, data_move, data_objs, data_to_blob, data_validate}, Data, Field, Graph, SId, INVALID_DATA_VALUE, SELF_STR_KEYWORD, SUPER_STR_KEYWORD}, runtime::{instruction::{Instruction, Instructions}, instructions::Base, proc::ProcEnv, Error, Val, Variable}};
 mod ops;
 
 
@@ -140,7 +141,7 @@ impl Instruction for DataIns {
                     if let Some(dref) = var.try_data_or_func() {
                         let nodes = dref.data_nodes(&graph)
                             .into_iter()
-                            .map(|nref| ValRef::new(Val::Obj(nref)))
+                            .map(|nref| Item::new(Val::Obj(nref)))
                             .collect::<Vector<_>>();
                         env.stack.push(Variable::val(Val::List(Box::new(nodes))));
                         return Ok(None);

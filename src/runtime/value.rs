@@ -23,7 +23,7 @@ use arcstr::{literal, ArcStr};
 use bytes::Bytes;
 use imbl::{vector, OrdMap, OrdSet, Vector};
 use serde::{Deserialize, Serialize};
-use crate::{model::{export::json_value_from_node, Data, DataRef, Field, Func, Graph, FieldHolders, Node, NodeRef, PROTOTYPE_DATA_NAME, Prototype, SId}, parser::number::number, runtime::{semver, Error, Num, NumT, Prompt, Type, Units, Variable, DATA, OBJ}};
+use crate::{model::{export::json_value_from_node, Data, DataRef, Field, Func, Graph, FieldHolders, Node, NodeRef, PROTOTYPE_DATA_NAME, Prototype, SId}, parser::number::number, runtime::{semver, Error, Item, Num, NumT, Prompt, Type, Units, Variable, DATA, OBJ}};
 
 
 /// The variables an arrow function captured where it was evaluated.
@@ -172,7 +172,7 @@ impl Val {
     pub fn holds(&self, target: &Arc<RwLock<Val>>) -> bool {
         fn walk(val: &Val, target: &Arc<RwLock<Val>>, depth: usize) -> bool {
             if depth > 4096 { return true; }
-            let item = |item: &ValRef<Val>| Arc::ptr_eq(&item.0, target) || walk(&item.0.read(), target, depth + 1);
+            let item = |item: &Item| item.is_cell(target) || walk(&item.read(), target, depth + 1);
             match val {
                 Val::List(items) | Val::Tup(items) => items.iter().any(item),
                 Val::Map(map) => map.iter().any(|(key, value)| item(key) || item(value)),
@@ -215,10 +215,10 @@ pub enum Val {
     Data(DataRef),
 
     // Compound types
-    List(Box<Vector<ValRef<Self>>>), // boxed: a vector is the largest payload, and every value would be its size
-    Tup(Box<Vector<ValRef<Self>>>),
-    Map(OrdMap<ValRef<Self>, ValRef<Self>>),
-    Set(OrdSet<ValRef<Self>>),
+    List(Box<Vector<Item>>), // boxed: a vector is the largest payload, and every value would be its size
+    Tup(Box<Vector<Item>>),
+    Map(OrdMap<Item, Item>),
+    Set(OrdSet<Item>),
 }
 
 impl From<&char> for Val {
@@ -991,10 +991,10 @@ impl Val {
     /// (nothing is added to the graph, unlike `deep_copy`).
     pub fn detached(&self) -> Self {
         match self {
-            Self::List(vals) => Self::List(Box::new(vals.iter().map(|val| ValRef::new(val.read().detached())).collect())),
-            Self::Tup(vals) => Self::Tup(Box::new(vals.iter().map(|val| ValRef::new(val.read().detached())).collect())),
-            Self::Set(set) => Self::Set(set.iter().map(|val| ValRef::new(val.read().detached())).collect()),
-            Self::Map(map) => Self::Map(map.iter().map(|(k, v)| (ValRef::new(k.read().detached()), ValRef::new(v.read().detached()))).collect()),
+            Self::List(vals) => Self::List(Box::new(vals.iter().map(|val| Item::new(val.read().detached())).collect())),
+            Self::Tup(vals) => Self::Tup(Box::new(vals.iter().map(|val| Item::new(val.read().detached())).collect())),
+            Self::Set(set) => Self::Set(set.iter().map(|val| Item::new(val.read().detached())).collect()),
+            Self::Map(map) => Self::Map(map.iter().map(|(k, v)| (Item::new(k.read().detached()), Item::new(v.read().detached()))).collect()),
             other => other.clone(),
         }
     }
@@ -1005,28 +1005,28 @@ impl Val {
             Self::List(vals) => {
                 let mut new_list = Vector::default();
                 for val in vals.iter() {
-                    new_list.push_back(ValRef::new(val.read().deep_copy(graph, context.clone())));
+                    new_list.push_back(Item::new(val.read().deep_copy(graph, context.clone())));
                 }
                 Self::List(Box::new(new_list))
             },
             Self::Map(map) => {
                 let mut new_map = OrdMap::default();
                 for (k, v) in map {
-                    new_map.insert(ValRef::new(k.read().deep_copy(graph, context.clone())), ValRef::new(v.read().deep_copy(graph, context.clone())));
+                    new_map.insert(Item::new(k.read().deep_copy(graph, context.clone())), Item::new(v.read().deep_copy(graph, context.clone())));
                 }
                 Self::Map(new_map)
             },
             Self::Tup(tup) => {
                 let mut new_tup = Vector::default();
                 for val in tup.iter() {
-                    new_tup.push_back(ValRef::new(val.read().deep_copy(graph, context.clone())));
+                    new_tup.push_back(Item::new(val.read().deep_copy(graph, context.clone())));
                 }
                 Self::Tup(Box::new(new_tup))
             },
             Self::Set(set) => {
                 let mut new_set = OrdSet::default();
                 for val in set {
-                    new_set.insert(ValRef::new(val.read().deep_copy(graph, context.clone())));
+                    new_set.insert(Item::new(val.read().deep_copy(graph, context.clone())));
                 }
                 Self::Set(new_set)
             },
@@ -1279,6 +1279,20 @@ impl Val {
     #[inline]
     /// Is this value of a type?
     pub fn is_type(&self, target: &Type, graph: &Graph) -> bool {
+        // the usual answers, without making the value's types (a tuple's is its items')
+        match (self, target) {
+            (_, Type::Unknown) |
+            (Self::Str(_), Type::Str) |
+            (Self::Bool(_), Type::Bool) |
+            (Self::List(_), Type::List) |
+            (Self::Map(_), Type::Map) |
+            (Self::Set(_), Type::Set) |
+            (Self::Blob(_), Type::Blob) |
+            (Self::Fn(_), Type::Fn) |
+            (Self::Ver(_), Type::Ver) |
+            (Self::Prompt(_), Type::Prompt) => return true,
+            _ => {}
+        }
         &self.gen_type() == target || &self.spec_type(graph) == target
     }
 
@@ -1372,7 +1386,7 @@ impl Val {
                 match target {
                     Type::List => {
                         crate::runtime::memory::check_elements(graph.max_memory, blob.len(), crate::runtime::memory::ELEMENT_COST)?;
-                        *self = Self::List(Box::new(blob.iter().map(|byte| ValRef::new(Self::Num(Num::Int((*byte) as i64)))).collect()));
+                        *self = Self::List(Box::new(blob.iter().map(|byte| Item::new(Self::Num(Num::Int((*byte) as i64)))).collect()));
                         Ok(())
                     },
                     Type::Str => {
@@ -1520,7 +1534,7 @@ impl Val {
                         crate::runtime::memory::check_elements(graph.max_memory, val.len(), crate::runtime::memory::ELEMENT_COST)?;
                         let mut list = Vector::new();
                         for char in val.as_str().chars() {
-                            list.push_back(ValRef::new(Self::Str(char.to_string().into())));
+                            list.push_back(Item::new(Self::Str(char.to_string().into())));
                         }
                         *self = Self::List(Box::new(list));
                         Ok(())
@@ -1529,7 +1543,7 @@ impl Val {
                         crate::runtime::memory::check_elements(graph.max_memory, val.len(), crate::runtime::memory::ELEMENT_COST)?;
                         let mut set = OrdSet::new();
                         for char in val.as_str().chars() {
-                            set.insert(ValRef::new(Self::Str(char.to_string().into())));
+                            set.insert(Item::new(Self::Str(char.to_string().into())));
                         }
                         *self = Self::Set(set);
                         Ok(())
@@ -1583,7 +1597,7 @@ impl Val {
                         crate::runtime::memory::check_elements(graph.max_memory, text.len(), crate::runtime::memory::ELEMENT_COST)?;
                         let mut list = Vector::new();
                         for char in text.as_str().chars() {
-                            list.push_back(ValRef::new(Self::Str(char.to_string().into())));
+                            list.push_back(Item::new(Self::Str(char.to_string().into())));
                         }
                         *self = Self::List(Box::new(list));
                         Ok(())
@@ -1591,7 +1605,7 @@ impl Val {
                     Type::Set => {
                         let mut set = OrdSet::new();
                         for char in prompt.to_string().as_str().chars() {
-                            set.insert(ValRef::new(Self::Str(char.to_string().into())));
+                            set.insert(Item::new(Self::Str(char.to_string().into())));
                         }
                         *self = Self::Set(set);
                         Ok(())
@@ -1830,14 +1844,29 @@ impl Val {
 
     /// Library name for this value.
     pub fn lib_name(&self, graph: &Graph) -> ArcStr {
-        if let Some(dref) = self.try_data() {
-            if let Some(data) = dref.data(graph) {
-                if !data.core_data() {
-                    return data.tagname().into();
+        // the library for the value's kind, without making its type (a tuple's type is its items' types)
+        match self {
+            Self::Void | Self::Null => literal!("Empty"),
+            Self::Bool(_) => literal!("Bool"),
+            Self::Num(_) => literal!("Num"),
+            Self::Str(_) => literal!("Str"),
+            Self::Ver(..) => literal!("Ver"),
+            Self::Obj(_) => literal!("Obj"),
+            Self::Fn(_) => literal!("Fn"),
+            Self::List(_) => literal!("List"),
+            Self::Tup(_) => literal!("Tup"),
+            Self::Map(_) => literal!("Map"),
+            Self::Set(_) => literal!("Set"),
+            Self::Blob(_) => literal!("Blob"),
+            Self::Prompt(_) => literal!("Prompt"),
+            Self::Promise(..) => literal!("Promise"),
+            Self::Data(dref) => {
+                if let Some(data) = dref.data(graph) {
+                    if !data.core_data() { return data.tagname().into(); }
                 }
-            }
+                literal!("Data")
+            },
         }
-        self.spec_type(graph).gen_lib_name()
     }
 
 
@@ -1878,16 +1907,16 @@ impl Val {
                     match other {
                         Self::List(vals) => {
                             let mut v = vals.clone();
-                            v.push_front(ValRef::new(self.clone()));
+                            v.push_front(Item::new(self.clone()));
                             *self = Val::List(v);
                         },
                         Self::Set(set) => {
                             let mut v = set.clone();
-                            v.insert(ValRef::new(self.clone()));
+                            v.insert(Item::new(self.clone()));
                             *self = Val::Set(v);
                         },
                         _ => {
-                            *self = Val::List(Box::new(vector![ValRef::new(self.clone()), ValRef::new(other.clone())]));
+                            *self = Val::List(Box::new(vector![Item::new(self.clone()), Item::new(other.clone())]));
                         }
                     }
                 }
@@ -1898,7 +1927,7 @@ impl Val {
                         vals.append(*ovals.clone());
                     },
                     _ => {
-                        vals.push_back(ValRef::new(other.clone()));
+                        vals.push_back(Item::new(other.clone()));
                     }
                 }
             },
@@ -1908,7 +1937,7 @@ impl Val {
                         *set = set.clone().union(oset.clone());
                     },
                     _ => {
-                        set.insert(ValRef::new(other.clone()));
+                        set.insert(Item::new(other.clone()));
                     }
                 }
             },
@@ -1924,7 +1953,7 @@ impl Val {
                         }
                     },
                     _ => {
-                        *self = Val::List(Box::new(vector![ValRef::new(self.clone()), ValRef::new(other.clone())]));
+                        *self = Val::List(Box::new(vector![Item::new(self.clone()), Item::new(other.clone())]));
                     }
                 }
             },
@@ -2242,7 +2271,7 @@ impl Val {
                         Ok(())
                     },
                     _ => {
-                        vals.push_back(ValRef::new(other));
+                        vals.push_back(Item::new(other));
                         Ok(())
                     }
                 }
@@ -2269,7 +2298,7 @@ impl Val {
                         Ok(())
                     },
                     _ => {
-                        set.insert(ValRef::new(other));
+                        set.insert(Item::new(other));
                         Ok(())
                     }
                 }
@@ -2368,7 +2397,7 @@ impl Val {
                         Ok(())
                     },
                     _ => {
-                        set.remove(&ValRef::new(other));
+                        set.remove(&Item::new(other));
                         Ok(())
                     }
                 }
@@ -2519,7 +2548,7 @@ impl Val {
                         let vec = val.split(other.as_str()).collect::<Vec<&str>>();
                         let mut new = Vector::new();
                         for v in vec {
-                            new.push_back(ValRef::new(v.into()));
+                            new.push_back(Item::new(v.into()));
                         }
                         *self = Self::List(Box::new(new));
                         Ok(())
@@ -2624,7 +2653,7 @@ impl Val {
                         let vec = val.split(other.as_str()).collect::<Vec<&str>>();
                         let mut new = Vector::new();
                         for v in vec {
-                            new.push_back(ValRef::new(v.into()));
+                            new.push_back(Item::new(v.into()));
                         }
                         *self = Self::List(Box::new(new));
                         Ok(())

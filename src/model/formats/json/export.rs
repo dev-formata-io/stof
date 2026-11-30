@@ -14,9 +14,10 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use imbl::Vector;
 use serde_json::{Map, Number, Value};
-use crate::{model::{Field, Graph, NodeRef, NOEXPORT_FIELD_ATTR}, runtime::{Num, Val, ValRef}};
+use crate::{model::{Field, Graph, NodeRef, NOEXPORT_FIELD_ATTR}, runtime::{Num, Val}};
 
 
 /// Export a serde_json Value from a node in the graph.
@@ -78,7 +79,7 @@ fn json_value(graph: &Graph, val: Val) -> Value {
 }
 
 /// Export value from an array of values.
-fn value_from_array(graph: &Graph, vals: Vector<ValRef<Val>>) -> Value {
+fn value_from_array(graph: &Graph, vals: Vector<Item>) -> Value {
     let mut results: Vec<Value> = Vec::new();
     for val in vals {
         results.push(json_value(graph, val.read().clone()));

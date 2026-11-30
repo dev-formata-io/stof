@@ -461,7 +461,7 @@ fn index_assignment_errors() {
     let failed = 0;
     try { l[2] = 3; } catch { failed += 1; }
     try { l[-1] = 3; } catch { failed += 1; }
-    try { l[0] = l; } catch { failed += 1; } // a list can't hold itself
+    try { l[0] = [l]; } catch { failed += 1; } // a list can't hold itself (`l[0] = l` is a copy: see Items)
     try { const s = 'abc'; s[0] = 'x'; } catch { failed += 1; } // a string has no `set`
     assert_eq(failed, 4);
     assert_eq(l, [1, 2]);

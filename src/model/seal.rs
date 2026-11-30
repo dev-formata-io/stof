@@ -55,6 +55,7 @@
 //! context that names what they're for (Ex. "orders/v1"), so one made for one purpose is never valid for another. A
 //! seal signature is one over the part's digest under "stof/seal" (`SEAL_CONTEXT`).
 
+use crate::runtime::Item;
 use std::{cell::Cell, collections::BTreeMap, sync::Arc};
 use arcstr::ArcStr;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -158,9 +159,9 @@ impl SealInfo {
     /// maps, `time` in ms, `calls` as function paths).
     pub fn to_val(&self, graph: &Graph) -> Val {
         use imbl::{OrdMap, Vector};
-        use crate::runtime::ValRef;
+        
         let list = |items: &Option<Vec<String>>| match items {
-            Some(items) => Val::List(Box::new(items.iter().map(|item| ValRef::new(Val::Str(item.as_str().into()))).collect::<Vector<_>>())),
+            Some(items) => Val::List(Box::new(items.iter().map(|item| Item::new(Val::Str(item.as_str().into()))).collect::<Vector<_>>())),
             None => Val::Null,
         };
         let mut confined = Vector::new();
@@ -174,21 +175,21 @@ impl SealInfo {
                 None => Val::Null,
             };
             let mut map = OrdMap::new();
-            map.insert(ValRef::new(Val::Str("reads".into())), ValRef::new(list(&confine.reads)));
-            map.insert(ValRef::new(Val::Str("hosts".into())), ValRef::new(list(&hosts)));
-            map.insert(ValRef::new(Val::Str("libs".into())), ValRef::new(list(&libs)));
-            map.insert(ValRef::new(Val::Str("time".into())), ValRef::new(time));
+            map.insert(Item::new(Val::Str("reads".into())), Item::new(list(&confine.reads)));
+            map.insert(Item::new(Val::Str("hosts".into())), Item::new(list(&hosts)));
+            map.insert(Item::new(Val::Str("libs".into())), Item::new(list(&libs)));
+            map.insert(Item::new(Val::Str("time".into())), Item::new(time));
             let mut calls: Option<Vec<String>> = confine.calls.as_ref().map(|calls| calls.iter().map(|func| graph.func_path(func)).collect());
             if let Some(calls) = &mut calls { calls.sort(); }
-            map.insert(ValRef::new(Val::Str("calls".into())), ValRef::new(list(&calls)));
-            confined.push_back(ValRef::new(Val::Map(map)));
+            map.insert(Item::new(Val::Str("calls".into())), Item::new(list(&calls)));
+            confined.push_back(Item::new(Val::Map(map)));
         }
         let part = self.part.node_path(graph, true).map(|path| path.join(".")).unwrap_or_default();
         let mut map = OrdMap::new();
-        map.insert(ValRef::new(Val::Str("part".into())), ValRef::new(Val::Str(part.into())));
-        map.insert(ValRef::new(Val::Str("fields".into())), ValRef::new(Val::Bool(self.fields)));
-        map.insert(ValRef::new(Val::Str("removable".into())), ValRef::new(Val::Bool(self.removable)));
-        map.insert(ValRef::new(Val::Str("confined".into())), ValRef::new(Val::List(Box::new(confined))));
+        map.insert(Item::new(Val::Str("part".into())), Item::new(Val::Str(part.into())));
+        map.insert(Item::new(Val::Str("fields".into())), Item::new(Val::Bool(self.fields)));
+        map.insert(Item::new(Val::Str("removable".into())), Item::new(Val::Bool(self.removable)));
+        map.insert(Item::new(Val::Str("confined".into())), Item::new(Val::List(Box::new(confined))));
         Val::Map(map)
     }
 }

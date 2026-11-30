@@ -14,6 +14,7 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use core::str;
 use std::{ops::Deref, sync::Arc};
 
@@ -40,7 +41,7 @@ use arcstr::{literal, ArcStr};
 #[cfg(feature = "http")]
 use imbl::vector;
 use serde::{Deserialize, Serialize};
-use crate::{model::{Graph, LibFunc, Param, Profile}, runtime::{Error, Num, Type, Units, Val, ValRef, Variable, instruction::{Instruction, Instructions}, instructions::Base, proc::ProcEnv}};
+use crate::{model::{Graph, LibFunc, Param, Profile}, runtime::{Error, Num, Type, Units, Val, Variable, instruction::{Instruction, Instructions}, instructions::Base, proc::ProcEnv}};
 
 #[cfg(all(feature = "http", feature = "tokio"))]
 use reqwest::Client;
@@ -401,7 +402,7 @@ pub(self) struct HTTPRequest {
     pub max: Option<usize>,
 
     /// Put results from the request into this value.
-    pub results: ValRef<Val>,
+    pub results: crate::runtime::ValRef<Val>,
 
     /// Call wake at the end so that the process resumes with the results.
     pub waker: WakeRef,
@@ -457,27 +458,27 @@ impl HTTPRequest {
                                 let mut results = self.results.write();
                                 match results.deref_mut() {
                                     Val::Map(results) => {
-                                        results.insert(ValRef::new(Val::Str("status".into())), ValRef::new(Val::Num(Num::Int(status.as_u16() as i64))));
-                                        results.insert(ValRef::new(Val::Str("ok".into())), ValRef::new(Val::Bool(status.is_success())));
+                                        results.insert(Item::new(Val::Str("status".into())), Item::new(Val::Num(Num::Int(status.as_u16() as i64))));
+                                        results.insert(Item::new(Val::Str("ok".into())), Item::new(Val::Bool(status.is_success())));
 
                                         let mut result_headers = OrdMap::default();
                                         for (k, v) in &headers {
                                             if let Ok(val) = v.to_str() {
-                                                result_headers.insert(ValRef::new(Val::Str(k.as_str().into())), ValRef::new(Val::Str(val.into())));
+                                                result_headers.insert(Item::new(Val::Str(k.as_str().into())), Item::new(Val::Str(val.into())));
                                             }
                                         }
-                                        results.insert(ValRef::new(Val::Str("headers".into())), ValRef::new(Val::Map(result_headers)));
+                                        results.insert(Item::new(Val::Str("headers".into())), Item::new(Val::Map(result_headers)));
                                     
                                         if let Some(ctype) = headers.get(CONTENT_TYPE) {
                                             if let Ok(val) = ctype.to_str() {
-                                                results.insert(ValRef::new(Val::Str("content_type".into())), ValRef::new(Val::Str(val.into())));
+                                                results.insert(Item::new(Val::Str("content_type".into())), Item::new(Val::Str(val.into())));
                                             }
                                         }
 
                                         match response_body {
-                                            Ok(bytes) => { results.insert(ValRef::new(Val::Str("bytes".into())), ValRef::new(Val::Blob(bytes))); },
+                                            Ok(bytes) => { results.insert(Item::new(Val::Str("bytes".into())), Item::new(Val::Blob(bytes))); },
                                             // too large (or cut off): the response is an error, without its status
-                                            Err(error) => { results.clear(); results.insert(ValRef::new(Val::Str("error".into())), ValRef::new(Val::Str(error.into()))); },
+                                            Err(error) => { results.clear(); results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(error.into()))); },
                                         }
                                     },
                                     _ => {},
@@ -487,7 +488,7 @@ impl HTTPRequest {
                                 let mut results = self.results.write();
                                 match results.deref_mut() {
                                     Val::Map(results) => {
-                                        results.insert(ValRef::new(Val::Str("error".into())), ValRef::new(Val::Str(error.to_string().into())));
+                                        results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(error.to_string().into())));
                                     },
                                     _ => {},
                                 }
@@ -529,27 +530,27 @@ impl HTTPRequest {
                             let mut results = self.results.write();
                             match results.deref_mut() {
                                 Val::Map(results) => {
-                                    results.insert(ValRef::new(Val::Str("status".into())), ValRef::new(Val::Num(Num::Int(status.as_u16() as i64))));
-                                    results.insert(ValRef::new(Val::Str("ok".into())), ValRef::new(Val::Bool(status.is_success())));
+                                    results.insert(Item::new(Val::Str("status".into())), Item::new(Val::Num(Num::Int(status.as_u16() as i64))));
+                                    results.insert(Item::new(Val::Str("ok".into())), Item::new(Val::Bool(status.is_success())));
 
                                     let mut result_headers = OrdMap::default();
                                     for (k, v) in &headers {
                                         if let Ok(val) = v.to_str() {
-                                            result_headers.insert(ValRef::new(Val::Str(k.as_str().into())), ValRef::new(Val::Str(val.into())));
+                                            result_headers.insert(Item::new(Val::Str(k.as_str().into())), Item::new(Val::Str(val.into())));
                                         }
                                     }
-                                    results.insert(ValRef::new(Val::Str("headers".into())), ValRef::new(Val::Map(result_headers)));
+                                    results.insert(Item::new(Val::Str("headers".into())), Item::new(Val::Map(result_headers)));
                                 
                                     if let Some(ctype) = headers.get(CONTENT_TYPE) {
                                         if let Ok(val) = ctype.to_str() {
-                                            results.insert(ValRef::new(Val::Str("content_type".into())), ValRef::new(Val::Str(val.into())));
+                                            results.insert(Item::new(Val::Str("content_type".into())), Item::new(Val::Str(val.into())));
                                         }
                                     }
 
                                     match response_body {
-                                        Ok(bytes) => { results.insert(ValRef::new(Val::Str("bytes".into())), ValRef::new(Val::Blob(bytes))); },
+                                        Ok(bytes) => { results.insert(Item::new(Val::Str("bytes".into())), Item::new(Val::Blob(bytes))); },
                                         // too large (or cut off): the response is an error, without its status
-                                        Err(error) => { results.clear(); results.insert(ValRef::new(Val::Str("error".into())), ValRef::new(Val::Str(error.into()))); },
+                                        Err(error) => { results.clear(); results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(error.into()))); },
                                     }
                                 },
                                 _ => {},
@@ -559,7 +560,7 @@ impl HTTPRequest {
                             let mut results = self.results.write();
                             match results.deref_mut() {
                                 Val::Map(results) => {
-                                    results.insert(ValRef::new(Val::Str("error".into())), ValRef::new(Val::Str(error.to_string().into())));
+                                    results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(error.to_string().into())));
                                 },
                                 _ => {},
                             }
@@ -603,27 +604,27 @@ impl HTTPRequest {
                         let mut results = self.results.write();
                         match results.deref_mut() {
                             Val::Map(results) => {
-                                results.insert(ValRef::new(Val::Str("status".into())), ValRef::new(Val::Num(Num::Int(status.as_u16() as i64))));
-                                results.insert(ValRef::new(Val::Str("ok".into())), ValRef::new(Val::Bool(status.is_success())));
+                                results.insert(Item::new(Val::Str("status".into())), Item::new(Val::Num(Num::Int(status.as_u16() as i64))));
+                                results.insert(Item::new(Val::Str("ok".into())), Item::new(Val::Bool(status.is_success())));
 
                                 let mut result_headers = OrdMap::default();
                                 for (k, v) in &headers {
                                     if let Ok(val) = v.to_str() {
-                                        result_headers.insert(ValRef::new(Val::Str(k.as_str().into())), ValRef::new(Val::Str(val.into())));
+                                        result_headers.insert(Item::new(Val::Str(k.as_str().into())), Item::new(Val::Str(val.into())));
                                     }
                                 }
-                                results.insert(ValRef::new(Val::Str("headers".into())), ValRef::new(Val::Map(result_headers)));
+                                results.insert(Item::new(Val::Str("headers".into())), Item::new(Val::Map(result_headers)));
                             
                                 if let Some(ctype) = headers.get(CONTENT_TYPE) {
                                     if let Ok(val) = ctype.to_str() {
-                                        results.insert(ValRef::new(Val::Str("content_type".into())), ValRef::new(Val::Str(val.into())));
+                                        results.insert(Item::new(Val::Str("content_type".into())), Item::new(Val::Str(val.into())));
                                     }
                                 }
 
                                 match response_body {
-                                    Ok(bytes) => { results.insert(ValRef::new(Val::Str("bytes".into())), ValRef::new(Val::Blob(bytes))); },
+                                    Ok(bytes) => { results.insert(Item::new(Val::Str("bytes".into())), Item::new(Val::Blob(bytes))); },
                                     // too large (or cut off): the response is an error, without its status
-                                    Err(error) => { results.clear(); results.insert(ValRef::new(Val::Str("error".into())), ValRef::new(Val::Str(error.into()))); },
+                                    Err(error) => { results.clear(); results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(error.into()))); },
                                 }
                             },
                             _ => {},
@@ -633,7 +634,7 @@ impl HTTPRequest {
                         let mut results = self.results.write();
                         match results.deref_mut() {
                             Val::Map(results) => {
-                                results.insert(ValRef::new(Val::Str("error".into())), ValRef::new(Val::Str(error.to_string().into())));
+                                results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(error.to_string().into())));
                             },
                             _ => {},
                         }
@@ -709,9 +710,9 @@ fn too_large(max: usize) -> String {
 
 #[cfg(feature = "http")]
 /// Put an error into a request's results map.
-fn error_result(results: &ValRef<Val>, error: String) {
+fn error_result(results: &crate::runtime::ValRef<Val>, error: String) {
     if let Val::Map(results) = results.write().deref_mut() {
-        results.insert(ValRef::new(Val::Str("error".into())), ValRef::new(Val::Str(error.into())));
+        results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(error.into())));
     }
 }
 
@@ -912,7 +913,7 @@ impl Instruction for HttpIns {
                     }
                 }
 
-                let map = ValRef::new(Val::Map(OrdMap::default()));
+                let map = crate::runtime::ValRef::new(Val::Map(OrdMap::default())); // the request's results, filled in as it completes
                 let request = HTTPRequest {
                     url,
                     method,
@@ -944,10 +945,10 @@ impl Instruction for HttpIns {
                     match response.read().deref() {
                         Val::Map(response) => {
                             let mut content_type = "stof".to_string();
-                            if let Some(ctype) = response.get(&ValRef::new(Val::Str("content_type".into()))) {
+                            if let Some(ctype) = response.get(&Item::new(Val::Str("content_type".into()))) {
                                 content_type = ctype.read().to_string();
                             }
-                            if let Some(body) = response.get(&ValRef::new(Val::Str("bytes".into()))) {
+                            if let Some(body) = response.get(&Item::new(Val::Str("bytes".into()))) {
                                 match body.read().deref() {
                                     Val::Blob(bytes) => {
                                         graph.binary_import(&content_type, bytes.clone(), Some(context.clone()), &Profile::default())?;
@@ -973,7 +974,7 @@ impl Instruction for HttpIns {
                 if let Some(response) = env.stack.pop() {
                     match response.read().deref() {
                         Val::Map(response) => {
-                            if let Some(body) = response.get(&ValRef::new(Val::Str("bytes".into()))) {
+                            if let Some(body) = response.get(&Item::new(Val::Str("bytes".into()))) {
                                 match body.read().deref() {
                                     Val::Blob(bytes) => {
                                         if let Ok(res) = str::from_utf8(&bytes) {
@@ -1002,7 +1003,7 @@ impl Instruction for HttpIns {
                 if let Some(response) = env.stack.pop() {
                     match response.read().deref() {
                         Val::Map(response) => {
-                            if let Some(body) = response.get(&ValRef::new(Val::Str("bytes".into()))) {
+                            if let Some(body) = response.get(&Item::new(Val::Str("bytes".into()))) {
                                 match body.read().deref() {
                                     Val::Blob(bytes) => {
                                         env.stack.push(Variable::val(Val::Num(Num::Units(bytes.len() as f64, Units::Bytes))));
@@ -1027,7 +1028,7 @@ impl Instruction for HttpIns {
                 if let Some(response) = env.stack.pop() {
                     match response.read().deref() {
                         Val::Map(response) => {
-                            if let Some(body) = response.get(&ValRef::new(Val::Str("bytes".into()))) {
+                            if let Some(body) = response.get(&Item::new(Val::Str("bytes".into()))) {
                                 match body.read().deref() {
                                     Val::Blob(bytes) => {
                                         env.stack.push(Variable::val(Val::Blob(bytes.clone())));
@@ -1052,7 +1053,7 @@ impl Instruction for HttpIns {
                 if let Some(response_var) = env.stack.pop() {
                     match response_var.read().deref() {
                         Val::Map(response) => {
-                            if let Some(status) = response.get(&ValRef::new(Val::Str("status".into()))) {
+                            if let Some(status) = response.get(&Item::new(Val::Str("status".into()))) {
                                 match status.read().deref() {
                                     Val::Num(num) => {
                                         let v = num.int();
@@ -1076,7 +1077,7 @@ impl Instruction for HttpIns {
                 if let Some(response_var) = env.stack.pop() {
                     match response_var.read().deref() {
                         Val::Map(response) => {
-                            if let Some(status) = response.get(&ValRef::new(Val::Str("status".into()))) {
+                            if let Some(status) = response.get(&Item::new(Val::Str("status".into()))) {
                                 match status.read().deref() {
                                     Val::Num(num) => {
                                         let v = num.int();
@@ -1100,7 +1101,7 @@ impl Instruction for HttpIns {
                 if let Some(response_var) = env.stack.pop() {
                     match response_var.read().deref() {
                         Val::Map(response) => {
-                            if let Some(status) = response.get(&ValRef::new(Val::Str("status".into()))) {
+                            if let Some(status) = response.get(&Item::new(Val::Str("status".into()))) {
                                 match status.read().deref() {
                                     Val::Num(num) => {
                                         let v = num.int();

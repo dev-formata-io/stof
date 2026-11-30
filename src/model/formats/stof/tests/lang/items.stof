@@ -1,0 +1,269 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * Items of lists, tuples, and maps. A reference to an item (`&list[i]`, `&tuple[i]`, `&map[k]`) refers to its place
+ * in the collection: assigning through the reference puts a new item there, and assigning the item (`list[i] = v`)
+ * changes what the reference sees, as a reference to a variable or field does. What was taken before keeps its value.
+ * Scope: root.Lang.Items
+ */
+
+
+#[test]
+fn list_references_both_ways() {
+    const l = [1, 2, 3];
+    let r = &l[1];
+    r = 5;
+    assert_eq(l, [1, 5, 3]);
+
+    l[1] = 7;
+    assert_eq(r, 7);
+
+    l.set(1, 8);
+    assert_eq(r, 8);
+}
+
+#[test]
+fn map_references_both_ways() {
+    const m = {'a': 1, 'b': 2};
+    let r = &m['a'];
+    r = 10;
+    assert_eq(m, {'a': 10, 'b': 2});
+
+    m['a'] = 11;
+    assert_eq(r, 11);
+
+    m.insert('a', 12);
+    assert_eq(r, 12);
+}
+
+#[test]
+fn tuple_references() {
+    const t = ('a', 1);
+    let r = &t[1];
+    r = 2;
+    assert_eq(t, ('a', 2));
+    assert_eq(r, 2);
+}
+
+#[test]
+fn a_reference_is_to_a_place() {
+    // the place, not the value that was there: a reference reads what's there now
+    const l = [1, 2, 3];
+    let r = &l[0];
+    l.pop_front();
+    assert_eq(r, 2);
+
+    // a place that's gone reads null, and can't be assigned
+    let last = &l[1];
+    l.pop_back();
+    assert_eq(last, null);
+    let failed = false;
+    try { last = 4; } catch { failed = true; }
+    assert(failed);
+    assert_eq(l, [2]);
+
+    // a key a map no longer has reads null, and assigning through the reference gives it the key again
+    const m = {'a': 1};
+    let a = &m['a'];
+    m.remove('a');
+    assert_eq(a, null);
+    a = 3;
+    assert_eq(m, {'a': 3});
+}
+
+#[test]
+fn taken_before_keeps_its_value() {
+    const l = [1, [2]];
+    const one = l[0];
+    const inner = l[1];
+    let r0 = &l[0];
+    let r1 = &l[1];
+    r0 = 9;
+    r1 = [8];
+    assert_eq(one, 1);
+    assert_eq(inner, [2]);
+    assert_eq(l, [9, [8]]);
+
+    // a copy of the collection made before keeps its items
+    const m = [1, 2];
+    const copy = m + [];
+    let x = &m[0];
+    x = 5;
+    swap(&m[0], &m[1]);
+    assert_eq(m, [2, 5]);
+    assert_eq(copy, [1, 2]);
+}
+
+#[test]
+fn swap_after_a_copy() {
+    // swapping items puts each value in the other's place: a copy made after an earlier swap keeps its items
+    const l = [1, 2];
+    let x = 9;
+    swap(&l[0], &x);
+    const copy = l + [];
+    let y = 7;
+    swap(&l[0], &y);
+    assert_eq(l, [7, 2]);
+    assert_eq(copy, [9, 2]);
+    assert_eq(x, 1);
+    assert_eq(y, 9);
+
+    swap(&l[1], &l[1]);
+    assert_eq(l, [7, 2]);
+}
+
+#[test]
+fn collections_in_collections() {
+    const outer = [[1], {'a': 1}];
+    outer[0].push_back(2);
+    assert_eq(outer[0], [1, 2]);
+
+    // a collection taken out is shared: a change in place shows in the collection
+    const inner = outer[1];
+    inner.insert('b', 2);
+    assert_eq(outer[1], {'a': 1, 'b': 2});
+
+    // through a reference too
+    let r = &outer[0];
+    r.push_back(3);
+    r += [4];
+    assert_eq(outer[0], [1, 2, 3, 4]);
+
+    // a reference to an item of an item is to its place in that inner collection
+    let deep = &outer[0][1];
+    deep = 20;
+    assert_eq(outer, [[1, 20, 3, 4], {'a': 1, 'b': 2}]);
+    let mdeep = &outer[1]['b'];
+    mdeep = 30;
+    assert_eq(outer[1], {'a': 1, 'b': 30});
+}
+
+#[test]
+fn op_assignment_through_references() {
+    const l = [1, 2, 3];
+    for (let v in &l) {
+        v *= 10;
+    }
+    assert_eq(l, [10, 20, 30]);
+
+    const m = {'a': 1};
+    let r = &m['a'];
+    r += 4;
+    assert_eq(m, {'a': 5});
+}
+
+#[test]
+fn references_as_values() {
+    // a collection's own item, put in the collection by reference (an operation reads it before changing the list)
+    const l = [1, 2];
+    let r = &l[0];
+    l.push_back(r);
+    l[1] = r;
+    l.insert(0, r);
+    assert(l.contains(r));
+    assert_eq(l, [1, 1, 1, 1]);
+    l.push_back(&l[1]);
+    assert_eq(l.len(), 5);
+
+    const m = {'a': 1};
+    m.insert('b', &m['a']);
+    assert_eq(m, {'a': 1, 'b': 1});
+
+    // a plain value taken by value is a copy: the list isn't changed through it
+    let v = l[0];
+    v = 3;
+    assert_eq(l[0], 1);
+}
+
+fn set_first(target: unknown, val: unknown) {
+    target = val;
+}
+
+#[test]
+fn references_as_arguments() {
+    const l = [1, 2];
+    self.set_first(&l[0], 5);
+    assert_eq(l, [5, 2]);
+
+    const m = {'k': 'v'};
+    self.set_first(&m['k'], 'w');
+    assert_eq(m, {'k': 'w'});
+}
+
+#[test]
+fn index_assignment_assigns() {
+    // `list[i] = v` and `map[k] = v` give the item a new value, as assigning a variable does: a list is copied
+    const x = [5];
+    const l = [0, 0];
+    l[0] = x;
+    x.push_back(6);
+    assert_eq(l, [[5], 0]);
+
+    const m = {'a': 0};
+    m['a'] = x;
+    x.push_back(7);
+    assert_eq(m, {'a': [5, 6]});
+
+    // a list can take a copy of itself, as `l = [l]` can
+    const s = [1];
+    s[0] = s;
+    assert_eq(s, [[1]]);
+
+    // the methods share, as before
+    const shared = [];
+    shared.push_back(x);
+    m.insert('b', x);
+    x.push_back(8);
+    assert_eq(shared, [[5, 6, 7, 8]]);
+    assert_eq(m['b'], [5, 6, 7, 8]);
+}
+
+#[test]
+fn map_values_by_reference() {
+    // a map's values by reference (Ex. `&map.values()`) are references to the map's values
+    const m = {'a': 1, 'b': 2};
+    const values = &m.values();
+    let v = &values[0];
+    v = 9;
+    assert_eq(m, {'a': 9, 'b': 2});
+
+    const first = &m.first();
+    let f = &first[1];
+    f = 10;
+    assert_eq(m['a'], 10);
+
+    const at = &m.at(1);
+    let b = &at[1];
+    b = 20;
+    assert_eq(m, {'a': 10, 'b': 20});
+}
+
+#[test]
+fn holding_itself_is_an_error() {
+    // assigning through a reference gives the item a new value, as assigning a variable does: a list's own value
+    // (a copy, as `a = l` would take) is fine
+    const l = [1];
+    let r = &l[0];
+    r = l;
+    assert_eq(l, [[1]]);
+
+    // a list that holds the list itself isn't
+    let failed = false;
+    try { r = [l]; } catch { failed = true; }
+    assert(failed);
+    assert_eq(l, [[1]]);
+}

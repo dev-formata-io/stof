@@ -14,10 +14,11 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use imbl::Vector;
 use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
-use crate::{model::{Field, Graph, NodeRef, SId, NOEXPORT_FIELD_ATTR}, runtime::{Val, ValRef, Variable}};
+use crate::{model::{Field, Graph, NodeRef, SId, NOEXPORT_FIELD_ATTR}, runtime::{Val, Variable}};
 
 
 /// Parse a serde_json Object value into a graph.
@@ -85,11 +86,11 @@ pub(crate) fn parse_json_field_value(graph: &mut Graph, node: &NodeRef, value: V
 }
 
 /// Parse array values.
-pub(crate) fn parse_json_array_values(graph: &mut Graph, node: &NodeRef, vals: Vec<Value>, res: &mut Vector<ValRef<Val>>) {
+pub(crate) fn parse_json_array_values(graph: &mut Graph, node: &NodeRef, vals: Vec<Value>, res: &mut Vector<Item>) {
     for val in vals {
         match val {
             Value::Null => {
-                res.push_back(ValRef::new(Val::Null));
+                res.push_back(Item::new(Val::Null));
             },
             Value::Number(v)  => {
                 let val: Val;
@@ -102,24 +103,24 @@ pub(crate) fn parse_json_array_values(graph: &mut Graph, node: &NodeRef, vals: V
                 } else {
                     val = Val::Null
                 }
-                res.push_back(ValRef::new(val));
+                res.push_back(Item::new(val));
             },
             Value::String(v)  => {
-                res.push_back(ValRef::new(string_value(&v)));
+                res.push_back(Item::new(string_value(&v)));
             },
             Value::Bool(v) => {
-                res.push_back(ValRef::new(Val::from(v)));
+                res.push_back(Item::new(Val::from(v)));
             },
             Value::Array(vals) => {
                 let mut jf_arr = Vector::default();
                 parse_json_array_values(graph, node, vals, &mut jf_arr);
-                res.push_back(ValRef::new(Val::List(Box::new(jf_arr))));
+                res.push_back(Item::new(Val::List(Box::new(jf_arr))));
             }
             Value::Object(_) => {
                 let id = SId::default();
                 let child_node = graph.insert_node_id(&id, &id, Some(node.clone()), false);
                 parse_json_object_value(graph, &child_node, val);
-                res.push_back(ValRef::new(Val::Obj(child_node)));
+                res.push_back(Item::new(Val::Obj(child_node)));
             },
         }
     }

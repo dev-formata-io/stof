@@ -14,10 +14,11 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use imbl::Vector;
 use rustc_hash::FxHashMap;
 use toml::{Table, Value};
-use crate::{model::{Field, Graph, NodeRef, SId, NOEXPORT_FIELD_ATTR}, runtime::{Val, ValRef, Variable}};
+use crate::{model::{Field, Graph, NodeRef, SId, NOEXPORT_FIELD_ATTR}, runtime::{Val, Variable}};
 
 
 pub(super) fn parse_toml_object_value(graph: &mut Graph, node: &NodeRef, table: Table) {
@@ -66,34 +67,34 @@ pub(super) fn parse_toml_field_value(graph: &mut Graph, node: &NodeRef, value: V
     }
 }
 
-pub(super) fn parse_toml_array_values(graph: &mut Graph, node: &NodeRef, vals: Vec<Value>, res: &mut Vector<ValRef<Val>>) {
+pub(super) fn parse_toml_array_values(graph: &mut Graph, node: &NodeRef, vals: Vec<Value>, res: &mut Vector<Item>) {
     for val in vals {
         match val {
             Value::Integer(val) => {
-                res.push_back(ValRef::new(Val::from(val)));
+                res.push_back(Item::new(Val::from(val)));
             },
             Value::Float(val) => {
-                res.push_back(ValRef::new(Val::from(val)));
+                res.push_back(Item::new(Val::from(val)));
             },
             Value::String(val) => {
-                res.push_back(ValRef::new(Val::Str(val.into())));
+                res.push_back(Item::new(Val::Str(val.into())));
             },
             Value::Boolean(val) => {
-                res.push_back(ValRef::new(Val::Bool(val)));
+                res.push_back(Item::new(Val::Bool(val)));
             },
             Value::Datetime(val) => {
-                res.push_back(ValRef::new(Val::Str(val.to_string().into())));  
+                res.push_back(Item::new(Val::Str(val.to_string().into())));  
             },
             Value::Array(vals) => {
                 let mut tf_arr = Vector::default();
                 parse_toml_array_values(graph, node, vals, &mut tf_arr);
-                res.push_back(ValRef::new(Val::List(Box::new(tf_arr))));
+                res.push_back(Item::new(Val::List(Box::new(tf_arr))));
             },
             Value::Table(table) => {
                 let id = SId::default();
                 let child_node = graph.insert_node_id(&id, &id, Some(node.clone()), false);
                 parse_toml_object_value(graph, &child_node, table);
-                res.push_back(ValRef::new(Val::Obj(child_node)));
+                res.push_back(Item::new(Val::Obj(child_node)));
             },
         }
     }

@@ -44,6 +44,7 @@ pub fn while_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>
         ins,
         declare: None,
         inc: None,
+        expanded: Default::default(),
     };
     Ok((input, vector![Arc::new(while_ins) as Arc<dyn Instruction>]))
 }
@@ -71,6 +72,7 @@ pub fn loop_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>
         ins,
         declare: None,
         inc: None,
+        expanded: Default::default(),
     };
     Ok((input, vector![Arc::new(while_ins) as Arc<dyn Instruction>]))
 }
