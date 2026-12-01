@@ -36,6 +36,13 @@ const bytes: blob = "hello";
 assert_eq(bytes, Blob::from_utf8("hello"));
 ```
 
+# Blob::get(blob: blob, index: int) -> int
+The byte at an index (`blob[i]` calls this): the same as `at`, which a `for` loop calls.
+```rust
+const bytes = 'hi' as blob;
+assert_eq(bytes[0], 104); // Blob::get(bytes, 0)
+```
+
 # Blob::len(bytes: blob) -> int
 Size of this binary blob (integer number of bytes).
 ```rust

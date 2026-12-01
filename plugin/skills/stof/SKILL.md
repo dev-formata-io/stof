@@ -53,8 +53,12 @@ Read these before writing Stof. Each one is a real mistake that produces wrong r
 6. **Number methods return a new value.** `x.round(2)` doesn't change `x`; write `x = x.round(2)`.
 7. **Constructors run only with `new`.** An object declared in the document with a type (`Rect unit: {...}`)
    gets the type's fields and functions, but its `#[constructor]` doesn't run.
-8. **Lists, maps, sets, and objects are shared on assignment.** `let a = l;` aliases `l`; use `copy(l)` for
-   an independent copy.
+8. **Declaring and passing share a collection; assigning copies it.** `let a = l;`, `const a = l;`, and passing `l`
+   as an argument share `l`, so `a.push_back(1)` changes `l` (and `p += 'text'` in a function adds to the caller's
+   prompt). Assigning gives a new value: `a = l;`, `self.f = l;` (a field that's there or a new one), `l2[0] = l;`,
+   and `m['k'] = l;` take a copy, and whatever held the old value keeps it. Methods (`push_back`, `insert`,
+   `replace`) store the collection itself. `copy(l)` is always an independent copy. Objects are never copied by any
+   of these (an object value is a reference to the object).
 9. **`async { expr }` with a single expression is an async set literal.** Use a statement:
    `async { return 1 + 1; }`.
 10. **Template strings are always `str`.** `` `${a}${b}` `` concatenates text even for numbers; null prints
@@ -97,6 +101,12 @@ Read these before writing Stof. Each one is a real mistake that produces wrong r
 - `new { ... }` inside a function creates a child of `self` that lives until dropped: declare temporaries with
   `using` (see 15), or `drop(o)` them.
 - `obj.fields()` is a list of `(name, value)` tuples (no functions).
+- Indexing is by key: `x[k]` is `x.get(k)` and `x[k] = v` is `x.set(k, v)`. A map by key (`m['a']`), an object by
+  name (`obj['name']`), and a list, tuple, string, blob, prompt, or set by position (`l[1]`). For an entry by
+  position, use `at`: `m.at(0)` is the first `(key, value)`, `obj.at(0)` the first `(name, value)`. A `for` loop
+  uses `len` and `at`, so an object can define its own indexing (`fn get(k)`, `fn set(k, v)`) and looping
+  (`fn len()`, `fn at(i)`) separately. You can't index a literal directly (`'abc'[1]` is a parse error; use a
+  variable).
 - A function value keeps its own `self`: `handler(x)` runs with `self` = the object the handler is defined on.
 - `pln(a, b)` prints its arguments concatenated with no separator.
 
@@ -212,7 +222,11 @@ try nanoid(0); catch (e, message) { err(message); } // e: 'FuncArgs', message: '
 try { throw(new { code: 42 }); } catch (e: obj) { pln(e.code); }
 ```
 
-**References:** `let first = &l[0]; first = 0;` writes into the list; `swap(&a, &b)` swaps variables.
+**References:** `&` gives the variable, field, or item itself, both ways: after `let r = &n;`, `let f = &self.count;`,
+or `let first = &l[0];`, assigning `r` assigns `n` (and assigning `n` changes what `r` reads). A reference to an
+item is its place (`&m['a']`, `&t[1]` too): assigning `l[0] = 5` shows in `first`, and once the place is gone
+(the list got shorter) it reads null. `swap(&a, &b)` and `swap(&l[0], &l[1])` swap values. A reference to a sealed
+field is a copy.
 
 ## Objects, types, and prototypes
 
@@ -226,9 +240,7 @@ Shape: {
     fn created() { self.made = true; }       // runs on `new`
 }
 
-#[type]
-#[extends('Shape')]
-Rect: {
+#[type] Shape Rect: {                // a type that builds on Shape (or `#[extends('Shape')]` on its own line)
     str name: 'rect'
     float w: 1
     float h: 1

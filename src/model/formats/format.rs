@@ -85,6 +85,7 @@ pub trait Format: std::fmt::Debug + Send + Sync {
                     cnull: false,
                     args: vector![Arc::new(Base::Literal(Val::Str(path.into()))) as Arc<dyn Instruction>],
                     oself: None,
+                    site: Default::default(),
                 });
                 match context.eval(ins) {
                     Ok(res) => {

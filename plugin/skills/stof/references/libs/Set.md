@@ -86,6 +86,13 @@ assert_eq(set.first(), 1);
 ```
 
 
+# Set::get(set: set, index: int) -> unknown
+The value at an index, in the set's order (`set[i]` calls this), optionally by reference: the same as `at`, which a `for` loop calls.
+```rust
+const s = {3, 1, 2};
+assert_eq(s[0], 1); // Set::get(s, 0)
+```
+
 # Set::insert(set: set, val: unknown) -> bool
 Insert the value into the set, returning true if the value was not previously in the set (newly inserted).
 ```rust

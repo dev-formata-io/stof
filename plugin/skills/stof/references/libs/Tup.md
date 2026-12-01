@@ -20,6 +20,13 @@ assert_eq(&tup[1], 42);
 ```
 
 
+# Tup::get(tup: (unknown, unknown), index: int) -> unknown
+The value at an index (`tup[i]` calls this), optionally by reference: the same as `at`, which a `for` loop calls.
+```rust
+const tup = (1, 'two');
+assert_eq(tup[1], 'two'); // Tup::get(tup, 1)
+```
+
 # Tup::len(tup: (..)) -> int
 Return the length of this tuple.
 ```rust

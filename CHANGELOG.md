@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
 
 ### Performance: instructions run in frames
 
@@ -139,9 +139,11 @@ the caller's list. Now assignment works as in most languages:
 
 - **`a = x` gives `a` a new value**; anything that held the old one keeps it (`b` stays `[1]`). This is the same for
   lists, maps, sets, tuples, and prompts as it always was for numbers and strings, and for fields too.
-- **Collections are still shared, not copied,** when a variable takes one, so a change in place (`push_back`,
-  `insert`, and `+=`, `-=`, ...) shows wherever it's held, as in Python: `p += 'text'` in a function adds to the
-  caller's prompt.
+- **Declaring and passing share a collection, assigning copies it.** `const b = a`, `let b = a`, and an argument
+  share `a`, so a change in place (`push_back`, `insert`, and `+=`, `-=`, ...) shows wherever it's held, as in
+  Python: `p += 'text'` in a function adds to the caller's prompt. Assigning takes a copy: `b = a`, `self.f = a`
+  (a field that's there, or one the assignment makes, which shared `a` before), and `l[0] = a` (see indexing).
+  `copy(a)` is a copy anywhere. Methods (`push_back`, `insert`, `replace`) store the collection itself.
 - **A reference (`&a`, `&self.x`, `obj.get('x')` by reference) is the same variable or field:** assigning through
   it changes `a`, as before, and now assigning `a` changes what the reference sees too (after `let r = &n; n = 3;` or
   `let r = &self.x; self.x = 3;`, `r` was still the old value). A reference to a sealed field is still a copy.

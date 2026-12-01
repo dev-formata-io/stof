@@ -443,7 +443,7 @@ export interface SealInfo {
  * Stof document.
  */
 export class StofDoc {
-    static readonly VERSION = '0.12.0';
+    static readonly VERSION = '0.13.0';
     private static initialized?: Promise<unknown>;
     private static wasmMutex = new WasmMutex();
     stof: Stof;

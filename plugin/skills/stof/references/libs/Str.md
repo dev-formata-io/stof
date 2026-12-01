@@ -91,6 +91,12 @@ assert_eq(val.first(), "h");
 ```
 
 
+# Str::get(val: str, index: int) -> str
+The character at a byte index (`text[i]` calls this): the same as `at`, which a `for` loop calls.
+```rust
+assert_eq('hello'[1], 'e'); // Str::get('hello', 1)
+```
+
 # Str::index_of(val: str, seq: str) -> int
 Find the first occurrence of the given sequence in this string, returning its byte index (like `len`). If not found, returns -1. For a character index, use `Str::char_index_of`.
 ```rust

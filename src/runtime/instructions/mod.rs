@@ -1505,6 +1505,9 @@ pub(crate) fn assign_path(graph: &mut Graph, mut path: SPath, context: Option<cr
     }
 
     let Some(field_name) = path.path.pop() else { return Err(Error::AssignSelf) };
+    // a new field takes its value as an existing one does: assigning gives a new value (a copy of a list), where a
+    // reference stays a reference
+    if !var.by_ref() { var = var.with_val(var.get()); }
     if path.path.len() > 0 {
         if let Some(node) = graph.ensure_named_nodes(path, context, true, None) {
             var.mutable = true;
