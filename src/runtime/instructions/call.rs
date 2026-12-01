@@ -14,12 +14,12 @@
 // limitations under the License.
 //
 
-use std::{ops::Deref, sync::Arc};
+use std::{ops::Deref, sync::{Arc, OnceLock}};
 use arcstr::{literal, ArcStr};
 use imbl::Vector;
 use serde::{Deserialize, Serialize};
 use crate::model::seal::ConfineIns;
-use crate::{model::{Param, ARROW_FUNC_ATTR, ASYNC_FUNC_ATTR, Field, Func, Graph, LibFunc, NodeRef, PROTOTYPE_TYPE_ATTR, Prototype, SELF_STR_KEYWORD, SId, SUPER_STR_KEYWORD, UNSELF_FUNC_ATTR}, runtime::{Captured, Error, FnRef, Type, Val, ValRef, Variable, instruction::{Instruction, Instructions}, instructions::{func::ArrowScope, Base, DUPLICATE, POP_CALL, POP_RETURN, POP_SELF, PUSH_CALL, PUSH_RETURN, PUSH_FUNCTION_SCOPE, PUSH_SELF, PUSH_SYMBOL_SCOPE, PUSH_VAL_RET, PUSH_VOID_RET, SUSPEND, VALIDATE_FN_RET, YIELD}, proc::ProcEnv}};
+use crate::{model::{DataRef, SPath, Param, ARROW_FUNC_ATTR, ASYNC_FUNC_ATTR, Field, Func, Graph, LibCall, NodeRef, PROTOTYPE_TYPE_ATTR, Prototype, SELF_STR_KEYWORD, SId, SUPER_STR_KEYWORD, UNSELF_FUNC_ATTR}, runtime::{Captured, Error, FnRef, Type, Val, ValRef, Variable, instruction::{flatten, Instruction, Instructions}, instructions::{func::ArrowScope, Base, CALL_RETURN_TAG, EXIT_CALL, POP_SELF, PUSH_FUNCTION_SCOPE, PUSH_SELF, PUSH_SYMBOL_SCOPE, PUSH_VAL_RET, PUSH_VOID_RET, SUSPEND, VALIDATE_FN_RET, YIELD}, proc::{CallRecord, ProcEnv}}};
 
 
 
@@ -46,7 +46,7 @@ fn count_problem(given: usize, params: &[Param]) -> String {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 /// Call a function instruction (expr).
 /// An expression will add this as the next instruction after a lookup to an internal function.
 pub struct FuncCall {
@@ -73,8 +73,63 @@ pub struct FuncCall {
 
     /// Override self for this function call?
     pub oself: Option<Arc<dyn Instruction>>,
+
+    /// What every call from here shares, made on the first call (see CallSite). Never stored in documents.
+    #[serde(skip)]
+    pub site: OnceLock<Arc<CallSite>>,
+}
+
+#[derive(Debug, Default)]
+/// What every call from one call site shares, worked out on its first call: nothing here depends on what a call finds
+/// (its function, `self`, or values), only on the call as written, which never changes.
+pub struct CallSite {
+    /// Each argument's instructions flattened (see `instruction::flatten`), in the order written.
+    pub args: Vec<Vec<Arc<dyn Instruction>>>,
+    /// A method on a variable (Ex. `items.push_back`): the variable's name and the method's.
+    pub var_method: Option<(ArcStr, SId)>,
+}
+impl std::fmt::Debug for StackArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { Self::Ins(ins) => ins.fmt(f), Self::Var(var) => var.fmt(f) }
+    }
+}
+impl std::fmt::Debug for FuncCall {
+    /// What the call is (traces print it), without its cache of flattened arguments.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FuncCall")
+            .field("func", &self.func)
+            .field("search", &self.search)
+            .field("stack", &self.stack)
+            .field("as_ref", &self.as_ref)
+            .field("cnull", &self.cnull)
+            .field("args", &self.args)
+            .field("oself", &self.oself)
+            .finish()
+    }
 }
 impl FuncCall {
+    /// Each argument as it runs: its instructions flattened (a named argument's value), in the order written.
+    fn flat_args(&self) -> Arc<CallSite> {
+        self.site().clone()
+    }
+
+    /// What every call from here shares (see CallSite).
+    fn site(&self) -> &Arc<CallSite> {
+        self.site.get_or_init(|| {
+            let args = self.args.iter().map(|arg| match arg.as_dyn_any().downcast_ref::<NamedArg>() {
+                Some(named) => flatten([named.ins.clone()]),
+                None => flatten([arg.clone()]),
+            }).collect();
+            let var_method = self.search.as_ref().filter(|_| !self.stack).and_then(|path| {
+                let (first, method) = path.split_once('.')?;
+                let plain = !method.contains('.') && !first.is_empty() && !first.contains(':') && !first.starts_with('<')
+                    && first != SELF_STR_KEYWORD.as_str() && first != SUPER_STR_KEYWORD.as_str() && first != "this";
+                plain.then(|| (ArcStr::from(first), SId::from(method)))
+            });
+            Arc::new(CallSite { args, var_method })
+        })
+    }
+
     /// Find function (Or library name & function).
     /// Uses search or the stack to find the function we are going to call if needed.
     pub(self) fn get_func_context(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<CallContext, Error> {
@@ -96,13 +151,24 @@ impl FuncCall {
     /// If "stack" is set, pop the stack and use the result as a context or library name.
     fn search_func(&self, path: &str, env: &mut ProcEnv, graph: &mut Graph) -> Result<CallContext, Error> {
         // Explicit library call (Lib::func): always the library, never an object or variable of that name
-        if !self.stack {
+        if !self.stack && path.contains(':') {
             if let Some((lib, func)) = path.split_once("::") {
                 let libname = ArcStr::from(lib);
                 if graph.has_libfunc(&libname, func) {
                     return Ok(CallContext { lib: Some(libname), stack_arg: None, prototype_self: None, func: SId::from(func), captured: None });
                 }
                 return Err(Error::FuncDne(path.into()));
+            }
+        }
+
+        // The most common shape, a method on a local variable that isn't an object (Ex. items.push_back(x)): the
+        // variable's library, on its own value (as the path case below finds it, without splitting and joining it)
+        if let Some((first, method)) = &self.site().var_method {
+            if let Some(cell) = env.table.share(first) {
+                let (is_obj, libname) = { let val = cell.read(); (val.try_obj().is_some(), val.lib_name(graph)) };
+                if !is_obj {
+                    return Ok(CallContext { lib: Some(libname), stack_arg: Some(StackArg::Var(Variable::refval(cell))), prototype_self: None, func: method.clone(), captured: None });
+                }
             }
         }
 
@@ -115,7 +181,7 @@ impl FuncCall {
                     // {val}.additional...function_call() case, where val is a stack variable and not in path
                     // In this case, val must be an object to continue the lookup
                     if let Some(obj) = var.try_obj() {
-                        return self.object_search(path, Some(obj), env, graph, false);
+                        return self.object_search_split(&split_path, obj, env, graph);
                     }
                 } else {
                     // {val}.function_call() case, where val is a stack variable and not in path
@@ -129,12 +195,12 @@ impl FuncCall {
                     // val is a func case {val}()
                     if split_path[0].len() < 1 {
                         if let Some(dref) = var.try_func() {
-                            return Ok(CallContext { lib: None, prototype_self: None, func: dref.dref, captured: dref.captured, stack_arg: Some(Arc::new(Base::Variable(var))) });
+                            return Ok(CallContext { lib: None, prototype_self: None, func: dref.dref, captured: dref.captured, stack_arg: Some(StackArg::Var(var)) });
                         }
                     }
 
                     let libname = var.lib_name(&graph);
-                    return Ok(CallContext { lib: Some(libname), stack_arg: Some(Arc::new(Base::Variable(var))), prototype_self: None, func: SId::from(split_path[0]), captured: None });
+                    return Ok(CallContext { lib: Some(libname), stack_arg: Some(StackArg::Var(var)), prototype_self: None, func: SId::from(split_path[0]), captured: None });
                 }
             }
             return Err(Error::FuncDne("Stack Search Failed".into()));
@@ -167,8 +233,8 @@ impl FuncCall {
             } else {
                 context = ValRef::new(Val::Obj(env.self_ptr()));
             }
-        } else if let Some(var) = env.table.get(split_path[0]) {
-            context = var.val.clone();
+        } else if let Some(cell) = env.table.share(split_path[0]) {
+            context = cell; // the variable's own value, so a library function can change it in place (Ex. s.push(x))
             split_path.remove(0);
         } else if split_path[0] == "this" && env.call_stack.len() > 0 {
             context = ValRef::new(Val::Fn(env.call_stack.last().unwrap().clone().into()));
@@ -198,26 +264,184 @@ impl FuncCall {
                 let var = env.stack.pop().ok_or(Error::StackError)?;
 
                 let libname = var.lib_name(&graph);
-                return Ok(CallContext { lib: Some(libname), stack_arg: Some(Arc::new(Base::Variable(var))), prototype_self: None, func: SId::from(func_name), captured: None });
+                return Ok(CallContext { lib: Some(libname), stack_arg: Some(StackArg::Var(var)), prototype_self: None, func: SId::from(func_name), captured: None });
             }
             return Err(Error::FuncDne(path.into()));
         }
 
-        let context_path = split_path.join(".");
         if let Some(obj) = context.read().try_obj() {
             // self.path.function();
             // super.path.function();
-            if let Ok(res) = self.object_search(&context_path, Some(obj), env, graph, false) {
+            if let Ok(res) = self.object_search_split(&split_path, obj, env, graph) {
                 return Ok(res);
             }
         }
         if split_path.len() < 2 {
             // var.split('.'); // string variable for example
             let libname = context.read().lib_name(&graph);
-            return Ok(CallContext { lib: Some(libname), stack_arg: Some(Arc::new(Base::Variable(Variable::refval(context)))), prototype_self: None, func: SId::from(split_path[0]), captured: None });
+            return Ok(CallContext { lib: Some(libname), stack_arg: Some(StackArg::Var(Variable::refval(context))), prototype_self: None, func: SId::from(split_path[0]), captured: None });
         }
 
         Err(Error::FuncDne(path.into()))
+    }
+
+    /// `object_search` for one name on an object (Ex. `self.f()`): the same steps, in the same order, without making
+    /// paths from strings. Its library steps look for a field named "" (the path before the name), as object_search's do.
+    fn object_search_name(&self, func_name: &str, start: NodeRef, env: &mut ProcEnv, graph: &mut Graph) -> Result<CallContext, Error> {
+        let node = SPath::reachable(graph, Some(start.clone()));
+
+        // A function on the object first (always highest priority)
+        if let Some(node) = &node {
+            if let Some(func) = Func::func(graph, node, &SId::from(func_name)) {
+                return Ok(CallContext { lib: None, stack_arg: None, prototype_self: None, func, captured: None });
+            }
+        }
+
+        // A field on the object next that is a function
+        if let Some(field) = Field::field_on(graph, node.clone(), func_name) {
+            if let Some(field) = graph.get_stof_data::<Field>(&field) {
+                if let Some(func) = field.value.try_func() {
+                    return Ok(CallContext { lib: None, stack_arg: None, prototype_self: None, func: func.dref, captured: func.captured });
+                }
+            }
+        }
+
+        // A function on the object's prototype (the object as it is, as object_search has it with no path)
+        for prototype in Prototype::prototype_nodes(graph, &start, false) {
+            if let Ok(mut res) = self.object_search(func_name, Some(prototype), env, graph, true) {
+                res.prototype_self = Some(Arc::new(Base::Literal(Val::Obj(start.clone()))));
+                return Ok(res);
+            }
+        }
+
+        // The library steps, with the empty path before the name (a field, then an object, named "")
+        if let Some(field_ref) = Field::field_on(graph, node, "") {
+            if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
+                let value = if field.is_private() && !field_ref.data_nodes(graph).contains(&env.self_ptr()) {
+                    ValRef::new(Val::Null)
+                } else {
+                    graph.field_val(&field_ref, &field.value, false)
+                };
+                let libname = value.read().lib_name(&graph);
+                return Ok(CallContext {
+                    lib: Some(libname),
+                    stack_arg: Some(StackArg::Var(Variable::refval(value))),
+                    prototype_self: None,
+                    func: SId::from(func_name),
+                    captured: None,
+                });
+            }
+        }
+        if let Some(obj) = SPath::reachable(graph, SPath::walk(graph, Some(start), &[SId::from("")])) {
+            return Ok(CallContext {
+                lib: Some(literal!("Obj")),
+                stack_arg: Some(StackArg::Ins(Arc::new(Base::Literal(Val::Obj(obj))))),
+                prototype_self: None,
+                func: SId::from(func_name),
+                captured: None,
+            });
+        }
+        Err(Error::FuncDne(func_name.into()))
+    }
+
+    /// `object_search` for a path split at its dots, from an object: a path of names (Ex. `customers.get`) is walked
+    /// once (see `object_search_names`); one name, or a path with a type in it, is searched as it is.
+    fn object_search_split(&self, split_path: &[&str], start: NodeRef, env: &mut ProcEnv, graph: &mut Graph) -> Result<CallContext, Error> {
+        if !split_path.is_empty() && !split_path.iter().any(|name| name.contains('<')) {
+            let (func_name, names) = split_path.split_last().expect("a path");
+            let names: Vec<SId> = names.iter().map(|name| SId::from(*name)).collect();
+            return self.object_search_names(&names, func_name, start, env, graph);
+        }
+        self.object_search(&split_path.join("."), Some(start), env, graph, false)
+    }
+
+    /// `object_search` for a path of names on an object, ending in a function's name (Ex. `customers.get` on `self`):
+    /// the same steps, in the same order, finding the same thing, with the path walked once. Every step of
+    /// object_search finds the object at the path's names (or the one before the last), so this walks to the one
+    /// before the last, then one more name, and asks each step of that. Not for a path with a type in it (`<T>`).
+    fn object_search_names(&self, names: &[SId], func_name: &str, start: NodeRef, env: &mut ProcEnv, graph: &mut Graph) -> Result<CallContext, Error> {
+        if names.is_empty() { return self.object_search_name(func_name, start, env, graph); }
+        let (last, before) = names.split_last().expect("a name before the function's");
+        let prefix = SPath::walk(graph, Some(start.clone()), before); // what `before` finds, without confinement
+        let at = if before.is_empty() {
+            SPath::walk(graph, Some(start.clone()), names) // the same as a step from start (a root's, when start is gone)
+        } else {
+            match &prefix { Some(prefix) => prefix.node(graph).and_then(|node| SPath::step(graph, node, last)).map(|node| node.id.clone()), None => None }
+        };
+        let node = SPath::reachable(graph, at); // the object at every name (SPath::node of the whole path)
+
+        // A function on the object at the path first (always highest priority)
+        if let Some(node) = &node {
+            if let Some(func) = Func::func(graph, node, &SId::from(func_name)) {
+                return Ok(CallContext { lib: None, stack_arg: None, prototype_self: None, func, captured: None });
+            }
+        }
+
+        // A field on the object at the path next that is a function
+        if let Some(field) = Field::field_on(graph, node.clone(), func_name) {
+            if let Some(field) = graph.get_stof_data::<Field>(&field) {
+                if let Some(func) = field.value.try_func() {
+                    return Ok(CallContext { lib: None, stack_arg: None, prototype_self: None, func: func.dref, captured: func.captured });
+                }
+            }
+        }
+
+        // A function on the object's prototype
+        if let Some(node) = &node {
+            for prototype in Prototype::prototype_nodes(graph, node, false) {
+                if let Ok(mut res) = self.object_search(func_name, Some(prototype), env, graph, true) {
+                    res.prototype_self = Some(Arc::new(Base::Literal(Val::Obj(node.clone()))));
+                    return Ok(res);
+                }
+            }
+        }
+
+        // A field at the path (the last name on the object before it), for a library call on its value
+        let reachable_prefix = SPath::reachable(graph, prefix.clone());
+        if let Some(field_ref) = Field::field_on(graph, reachable_prefix.clone(), last.as_ref()) {
+            if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
+                // private fields read as null outside their own object (like `obj.field`)
+                let value = if field.is_private() && !field_ref.data_nodes(graph).contains(&env.self_ptr()) {
+                    ValRef::new(Val::Null)
+                } else {
+                    // a copy when the field is guarded (sealed, or outside what confined code may change)
+                    graph.field_val(&field_ref, &field.value, false)
+                };
+                let libname = value.read().lib_name(&graph);
+                return Ok(CallContext {
+                    lib: Some(libname),
+                    stack_arg: Some(StackArg::Var(Variable::refval(value))),
+                    prototype_self: None,
+                    func: SId::from(func_name),
+                    captured: None,
+                });
+            }
+        }
+
+        // A function at the path, for a Fn library call on it (Ex. self.price.params())
+        if let Some(prefix) = &reachable_prefix {
+            if let Some(func) = Func::func(graph, prefix, last) {
+                return Ok(CallContext {
+                    lib: Some(literal!("Fn")),
+                    stack_arg: Some(StackArg::Ins(Arc::new(Base::Literal(Val::Fn(func.into()))))),
+                    prototype_self: None,
+                    func: SId::from(func_name),
+                    captured: None,
+                });
+            }
+        }
+
+        // An object at the path, for an Obj library call on it (Ex. self.a.b.c.parent(), where c is a node but not a field)
+        if let Some(obj) = node {
+            return Ok(CallContext {
+                lib: Some(literal!("Obj")),
+                stack_arg: Some(StackArg::Ins(Arc::new(Base::Literal(Val::Obj(obj))))),
+                prototype_self: None,
+                func: SId::from(func_name),
+                captured: None,
+            });
+        }
+        Err(Error::FuncDne(format!("{}.{}", names.iter().map(|name| name.as_ref()).collect::<Vec<_>>().join("."), func_name).into()))
     }
 
     /// Use the remaining path to find a function at the path starting at an object.
@@ -336,7 +560,7 @@ impl FuncCall {
                         let libname = value.read().lib_name(&graph);
                         return Ok(CallContext {
                             lib: Some(libname),
-                            stack_arg: Some(Arc::new(Base::Variable(Variable::refval(value)))),
+                            stack_arg: Some(StackArg::Var(Variable::refval(value))),
                             prototype_self: None,
                             func: SId::from(func_name),
                             captured: None,
@@ -349,7 +573,7 @@ impl FuncCall {
                     if let Some(func) = Func::func_from_path(graph, pth, start.clone()) {
                         return Ok(CallContext {
                             lib: Some(literal!("Fn")),
-                            stack_arg: Some(Arc::new(Base::Literal(Val::Fn(func.into())))),
+                            stack_arg: Some(StackArg::Ins(Arc::new(Base::Literal(Val::Fn(func.into()))))),
                             prototype_self: None,
                             func: SId::from(func_name),
                             captured: None,
@@ -362,7 +586,7 @@ impl FuncCall {
                 if let Some(obj) = graph.find_node_named(pth, start.clone()) {
                     return Ok(CallContext {
                         lib: Some(literal!("Obj")),
-                        stack_arg: Some(Arc::new(Base::Literal(Val::Obj(obj)))),
+                        stack_arg: Some(StackArg::Ins(Arc::new(Base::Literal(Val::Obj(obj))))),
                         prototype_self: None,
                         func: SId::from(func_name),
                         captured: None,
@@ -376,7 +600,7 @@ impl FuncCall {
                 if let Some(obj) = graph.find_node_named(pth, None).filter(|_| obj_func || !graph.libfuncs.contains_key(pth)) {
                     return Ok(CallContext {
                         lib: Some(literal!("Obj")),
-                        stack_arg: Some(Arc::new(Base::Literal(Val::Obj(obj)))),
+                        stack_arg: Some(StackArg::Ins(Arc::new(Base::Literal(Val::Obj(obj))))),
                         prototype_self: None,
                         func: SId::from(func_name),
                         captured: None,
@@ -390,93 +614,84 @@ impl FuncCall {
 
     /// Call library function.
     /// This is from exec after we've concluded this is a lib func.
-    pub(self) fn call_libfunc(&self, func: LibFunc, stack_arg: Option<Arc<dyn Instruction>>, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+    pub(self) fn call_libfunc(&self, func: Arc<LibCall>, stack_arg: Option<StackArg>, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
         // Record symbol scope depth for poping later
         let scope_depth = env.table.scopes.len();
         let while_depth = env.loop_stack.len();
         let try_depth = env.try_stack.len();
-        
-        let mut instructions = Instructions::with_capacity(self.args.len() * 2 + 12);
 
-        let params = func.params;
-        let rtype = func.return_type;
+        let params = &func.params;
         let is_async = func.is_async;
         let unbounded = func.unbounded_args;
-        
-        // Arguments
+        let func_name = || format!("{}.{}", func.library, func.name);
+
+        // Arguments, in parameter order: an instruction (the value the call is on, a default, or an extra named
+        // argument), one of this call's arguments (its flattened instructions are shared), or the value the call is on
+        // as it is (pushed onto the stack below, before the other arguments run)
+        enum Arg { Ins(Arc<dyn Instruction>), Given(usize), Receiver }
         let mut named_args = Vec::new();
-        let mut args = Vec::new();
-        if let Some(sarg) = stack_arg {
-            args.push(sarg);
+        let mut args = Vec::with_capacity(self.args.len() + 1);
+        let mut receiver = None;
+        match stack_arg {
+            Some(StackArg::Ins(ins)) => args.push(Arg::Ins(ins)),
+            // an async call runs in a process of its own (with a stack of its own): it loads the value there
+            Some(StackArg::Var(var)) if is_async => args.push(Arg::Ins(Arc::new(Base::Variable(var)))),
+            Some(StackArg::Var(var)) => { receiver = Some(var); args.push(Arg::Receiver); },
+            None => {},
         }
-        for arg in &self.args {
+        for (position, arg) in self.args.iter().enumerate() {
             if let Some(named) = arg.as_dyn_any().downcast_ref::<NamedArg>() {
-                let mut index = 0;
-                let mut found = false;
-                for pn in params.iter() {
-                    if pn.name == named.name {
-                        named_args.push((index, named.ins.clone()));
-                        found = true; break;
-                    }
-                    index += 1;
-                }
-                if !found {
-                    if !unbounded {
-                        return Err(args_error(&format!("{}.{}", func.library, func.name), &params, format!("unknown argument '{}'", named.name)));
-                    } else {
-                        args.push(arg.clone());
-                    }
+                match params.iter().position(|param| param.name == named.name) {
+                    Some(index) => named_args.push((index, position)),
+                    None if unbounded => args.push(Arg::Ins(arg.clone())),
+                    None => return Err(args_error(&func_name(), params, format!("unknown argument '{}'", named.name))),
                 }
             } else {
-                args.push(arg.clone());
+                args.push(Arg::Given(position));
             }
         }
         if !named_args.is_empty() {
             named_args.sort_by(|a, b| a.0.cmp(&b.0));
-            for (index, ins) in named_args {
+            for (index, position) in named_args {
                 while index > args.len() {
                     if let Some(param) = params.get(args.len()) {
                         if let Some(default) = &param.default {
-                            args.push(default.clone());
+                            args.push(Arg::Ins(default.clone()));
                         } else {
-                            return Err(args_error(&format!("{}.{}", func.library, func.name), &params, format!("missing argument '{}'", param.name.as_ref())));
+                            return Err(args_error(&func_name(), params, format!("missing argument '{}'", param.name.as_ref())));
                         }
                     } else {
-                        return Err(args_error(&format!("{}.{}", func.library, func.name), &params, count_problem(args.len(), &params)));
+                        return Err(args_error(&func_name(), params, count_problem(args.len(), params)));
                     }
                 }
-                args.insert(index, ins);
+                args.insert(index, Arg::Given(position));
             }
         }
-        if args.len() < params.len() {
-            let mut index = args.len();
-            while index < params.len() {
-                let param = &params[index];
-                if let Some(default) = &param.default {
-                    args.push(default.clone());
-                } else {
-                    break;
-                }
-                index += 1;
+        while args.len() < params.len() {
+            match &params[args.len()].default {
+                Some(default) => args.push(Arg::Ins(default.clone())),
+                None => break,
             }
         }
         if !unbounded && (args.len() != params.len()) {
-            return Err(args_error(&format!("{}.{}", func.library, func.name), &params, count_problem(args.len(), &params)));
+            return Err(args_error(&func_name(), params, count_problem(args.len(), params)));
         }
         // Code in a confined sealed part: what it gives the library and what comes back must be within its reach
         let confined = !graph.confined.is_empty();
         let base = env.stack.len();
 
-        // Evaluate every argument in the caller's scope first, then start the library function's scope
-        for index in 0..args.len() {
-            let arg = &args[index];
-            instructions.push(arg.clone());
-
-            if params.len() > 0 && index < params.len() {
-                let param = &params[index];
-                if !param.param_type.empty() {
-                    instructions.push(Arc::new(Base::Cast(param.param_type.clone())));
-                }
+        // Evaluate every argument in the caller's scope first (each cast to its parameter's type), then start the
+        // library function's scope
+        let flat_args = self.flat_args();
+        let mut instructions = Instructions::with_capacity(args.len() * 3 + 8);
+        for (index, arg) in args.iter().enumerate() {
+            match arg {
+                Arg::Ins(ins) => instructions.push(ins.clone()),
+                Arg::Given(position) => instructions.instructions.extend(flat_args.args[*position].iter().cloned()),
+                Arg::Receiver => continue, // cast as it's pushed, below
+            }
+            if let Some(Some(cast)) = func.arg_casts.get(index) {
+                instructions.push(cast.clone());
             }
         }
         if confined {
@@ -486,35 +701,38 @@ impl FuncCall {
         if func.args_to_symbol_table {
             // bind from the stack: the last argument is on top
             for index in (0..args.len().min(params.len())).rev() {
-                let param = &params[index];
-                instructions.push(Arc::new(Base::DeclareVar(ArcStr::from(param.name.as_ref()), param.param_type.clone()))); // these must keep their type
+                instructions.push(func.declares[index].clone()); // these keep their type
             }
         }
 
         // Push the function instructions
         let func_instructions = func.func.deref()(self.as_ref, args.len(), env, graph)?;
-        instructions.append(&func_instructions.instructions);
-        
+        instructions.instructions.extend(func_instructions.instructions);
+
         if !is_async {
-            if let Some(rtype) = &rtype {
-                instructions.push(Arc::new(Base::Cast(rtype.clone())));
+            if let Some(cast) = &func.return_cast {
+                instructions.push(cast.clone());
             }
             if confined {
                 instructions.push(Arc::new(ConfineIns::Result { base, lib: func.library.clone(), func: func.name.as_str().into() }));
             }
         }
 
-        // Cleanup stacks
-        instructions.push(Arc::new(Base::PopTryUntilDepth(try_depth)));
-        instructions.push(Arc::new(Base::PopLoopUntilDepth(while_depth)));
-        instructions.push(Arc::new(Base::PopSymbolScopeUntilDepth(scope_depth)));
+        // Cleanup stacks: back to the try, loop, and scope depths the call started at
+        instructions.push(Arc::new(Base::PopUntil(try_depth, while_depth, scope_depth)));
+
+        // The value the call is on, first on the stack (cast to the first parameter's type, as an argument is), now
+        // that the library function's instructions are made: they run after it and the other arguments
+        if let Some(mut receiver) = receiver {
+            if let Some(param) = params.first() {
+                if !param.param_type.empty() { receiver.cast(&param.param_type, graph, Some(env.self_ptr()))?; }
+            }
+            env.stack.push(receiver);
+        }
 
         // Handle async function call
         if is_async {
-            let mut inner_rtype = Type::Void;
-            if let Some(rtype) = rtype {
-                inner_rtype = rtype;
-            }
+            let inner_rtype = func.return_type.clone().unwrap_or(Type::Void);
             let mut async_instructions = Instructions::default();
             async_instructions.push(Arc::new(Base::Spawn(Arc::new((instructions, inner_rtype))))); // adds a Promise<rtype> to the stack when executed!
             async_instructions.push(SUSPEND.clone()); // make sure to spawn the process right after with the runtime... this is not an await
@@ -533,7 +751,13 @@ pub(self) struct CallContext {
     pub func: SId,
     /// What an arrow captured where it was evaluated, when the call came from its value.
     pub captured: Option<Captured>,
-    pub stack_arg: Option<Arc<dyn Instruction>>,
+    pub stack_arg: Option<StackArg>,
+}
+
+/// The value a library call is on (its first argument): an instruction that loads it, or the value itself.
+pub(self) enum StackArg {
+    Ins(Arc<dyn Instruction>),
+    Var(Variable),
 }
 
 
@@ -569,35 +793,106 @@ impl Instruction for FuncCall {
 
         let func = func_context.func;
         let context_captured = func_context.captured; // an arrow's, from the value the call came from
-        let params;
-        let func_instructions;
-        let rtype;
-        let is_async;
-        let unself;
-        let arrow;
-        let mut captured = None;
-        if let Some(func) = graph.get_stof_data::<Func>(&func) {
-            params = func.params.clone();
-            func_instructions = func.instructions.clone();
-            rtype = func.return_type.clone();
 
-            // Only async if we have the attribute and we are not a top level function
-            is_async = func.attributes.contains_key(ASYNC_FUNC_ATTR.as_str()) && env.call_stack.len() > 0;
-
-            // Should this function add itself to the self stack?
-            unself = func.attributes.contains_key(UNSELF_FUNC_ATTR.as_str());
-
-            // Arrow functions see the caller's variables (closure-like); named functions start a boundary
-            arrow = func.attributes.contains_key(ARROW_FUNC_ATTR.as_str());
-            if arrow { captured = context_captured; }
-        } else {
+        // What the call needs from the function, read while it's borrowed from the graph (nothing is copied)
+        let Some(func_data) = graph.get_stof_data::<Func>(&func) else {
             if self.cnull {
                 let mut instructions = Instructions::default();
                 instructions.push(Arc::new(Base::Literal(Val::Null)));
                 return Ok(Some(instructions));
             }
             return Err(Error::FuncDne(format!("Data Ptr not Func")));
+        };
+        let params = &func_data.params;
+        let binds = func_data.binds();
+        let rtype = func_data.return_type.clone();
+        // Only async if we have the attribute and we are not a top level function
+        let is_async = func_data.attributes.contains_key(ASYNC_FUNC_ATTR.as_str()) && env.call_stack.len() > 0;
+        // Should this function add itself to the self stack?
+        let unself = func_data.attributes.contains_key(UNSELF_FUNC_ATTR.as_str());
+        // Arrow functions see the caller's variables (closure-like); named functions start a boundary
+        let arrow = func_data.attributes.contains_key(ARROW_FUNC_ATTR.as_str());
+        let captured = if arrow { context_captured } else { None };
+
+        // only computed when the arguments are invalid
+        let func_name = || func.data_name(graph).map(|name| name.to_string()).unwrap_or_else(|| "fn".to_string());
+        // Arguments, in parameter order: Some(which of this call's arguments) or None (use the param's default)
+        let mut named_args = Vec::new();
+        let mut args: Vec<Option<usize>> = Vec::new();
+        for (position, arg) in self.args.iter().enumerate() {
+            if let Some(named) = arg.as_dyn_any().downcast_ref::<NamedArg>() {
+                match params.iter().position(|param| param.name == named.name) {
+                    Some(index) => named_args.push((index, position)),
+                    None => return Err(args_error(&func_name(), params, format!("unknown argument '{}'", named.name))),
+                }
+            } else {
+                args.push(Some(position));
+            }
         }
+        if !named_args.is_empty() {
+            named_args.sort_by(|a, b| a.0.cmp(&b.0));
+            for (index, position) in named_args {
+                while index > args.len() {
+                    if params.get(args.len()).map(|param| param.default.is_some()).unwrap_or(false) {
+                        args.push(None);
+                    } else {
+                        return Err(args_error(&func_name(), params, count_problem(args.len(), params)));
+                    }
+                }
+                args.insert(index, Some(position));
+            }
+        }
+        while args.len() < params.len() && params[args.len()].default.is_some() {
+            args.push(None);
+        }
+        if args.len() != params.len() {
+            return Err(args_error(&func_name(), params, count_problem(args.len(), params)));
+        }
+        let uses_defaults = args.iter().any(|arg| arg.is_none());
+        let native = !is_async && !uses_defaults;
+        let defaults = args.iter().enumerate().map(|(index, arg)| if arg.is_none() { params[index].default.clone() } else { None }).collect::<Vec<_>>();
+        let (body, body_tags, epilogue) = if native { (Some(func_data.body_code()), Some(func_data.body_tags()), Some(func_data.epilogue())) } else { (None, None, None) };
+        let func_instructions = func_data.body();
+
+        // A self override (prototype self or oself) is evaluated first, in the caller's scope; it stays on the
+        // stack under the arguments until the call pushes it as self, after the parameters are bound.
+        let self_override = func_context.prototype_self.as_ref().or(self.oself.as_ref()).cloned();
+        let self_on_stack = self_override.is_some();
+        // Else self is the function's object (the first one that still exists), or the main root
+        let self_node = if self_on_stack || unself { None } else {
+            let found = func.data(graph).and_then(|data| data.nodes.iter().find(|nref| nref.node_exists(graph)).cloned());
+            Some(match found { Some(nref) => nref, None => graph.ensure_main_root() })
+        };
+        let flat_args = self.flat_args();
+
+        if native {
+            // A native call: the arguments (in the caller's scope, each cast to its parameter's type), then CallIns,
+            // which does the rest in one step and runs the function's shared body and epilogue as frames
+            let mut instructions = Instructions::with_capacity(args.len() * 3 + 2);
+            if let Some(self_override) = self_override { instructions.push(self_override); }
+            for (index, arg) in args.iter().enumerate() {
+                if let Some(position) = arg {
+                    instructions.instructions.extend(flat_args.args[*position].iter().cloned());
+                    instructions.push(binds[index].0.clone());
+                }
+            }
+            instructions.push(Arc::new(CallIns {
+                func,
+                binds: Some(binds),
+                body,
+                body_tags,
+                epilogue,
+                arrow,
+                captured,
+                self_on_stack,
+                self_node,
+                returns_value: !rtype.empty(),
+            }));
+            return Ok(Some(instructions));
+        }
+
+        // An async call (spawned with its whole expansion) or one using parameter defaults (they run inside the
+        // function, before self is pushed): the call as instructions
 
         // the return tag goes right after the function's own instructions (pushed below, not onto the function's
         // stored instructions: changing that shared vector copies part of it on every call)
@@ -608,95 +903,35 @@ impl Instruction for FuncCall {
         let while_depth = env.loop_stack.len();
         let try_depth = env.try_stack.len();
        
-        let mut instructions = Instructions::with_capacity(func_instructions.len() + self.args.len() * 2 + params.len() * 3 + 24);
-
-        // A self override (prototype self or oself) is evaluated first, in the caller's scope; it stays on the
-        // stack under the arguments until PUSH_SELF, after the parameters are bound.
-        let mut self_on_stack = false;
-        if let Some(proto_self) = &func_context.prototype_self {
-            instructions.push(proto_self.clone());
-            self_on_stack = true;
-        } else if let Some(oself) = &self.oself {
-            instructions.push(oself.clone());
-            self_on_stack = true;
-        }
-
-        // only computed when the arguments are invalid
-        let func_name = || func.data_name(graph).map(|name| name.to_string()).unwrap_or_else(|| "fn".to_string());
-        // Arguments: Some(explicit arg) or None (use the param's default)
-        let mut named_args = Vec::new();
-        let mut args: Vec<Option<Arc<dyn Instruction>>> = Vec::new();
-        for arg in &self.args {
-            if let Some(named) = arg.as_dyn_any().downcast_ref::<NamedArg>() {
-                let mut index = 0;
-                let mut found = false;
-                for pn in params.iter() {
-                    if pn.name == named.name {
-                        named_args.push((index, named.ins.clone()));
-                        found = true; break;
-                    }
-                    index += 1;
-                }
-                if !found {
-                    return Err(args_error(&func_name(), &params, format!("unknown argument '{}'", named.name)));
-                }
-            } else {
-                args.push(Some(arg.clone()));
-            }
-        }
-        if !named_args.is_empty() {
-            named_args.sort_by(|a, b| a.0.cmp(&b.0));
-            for (index, ins) in named_args {
-                while index > args.len() {
-                    if params.get(args.len()).map(|param| param.default.is_some()).unwrap_or(false) {
-                        args.push(None);
-                    } else {
-                        return Err(args_error(&func_name(), &params, count_problem(args.len(), &params)));
-                    }
-                }
-                args.insert(index, Some(ins));
-            }
-        }
-        while args.len() < params.len() && params[args.len()].default.is_some() {
-            args.push(None);
-        }
-        if args.len() != params.len() {
-            return Err(args_error(&func_name(), &params, count_problem(args.len(), &params)));
-        }
+        let mut instructions = Instructions::with_capacity(self.args.len() * 2 + defaults.len() * 3 + 24);
+        if let Some(self_override) = self_override { instructions.push(self_override); }
 
         // Evaluate the explicit arguments in the caller's scope, before the call starts (an argument never
         // sees the callee's parameters, and "this" is still the caller).
         for (index, arg) in args.iter().enumerate() {
-            if let Some(arg) = arg {
-                instructions.push(arg.clone());
-                instructions.push(Arc::new(Base::Cast(params[index].param_type.clone())));
+            if let Some(position) = arg {
+                instructions.instructions.extend(flat_args.args[*position].iter().cloned());
+                instructions.push(binds[index].0.clone());
             }
         }
 
         // Start the call: call stack, return, and the function's own scope (a boundary: the function never
         // sees its caller's variables)
-        instructions.push(Arc::new(Base::Literal(Val::Fn(func.clone().into()))));
-        instructions.push(DUPLICATE.clone());
-        instructions.push(PUSH_CALL.clone());
-        instructions.push(PUSH_RETURN.clone());
+        instructions.push(Arc::new(Base::EnterCall(func.clone())));
         instructions.push(if arrow { Arc::new(ArrowScope { captured }) } else { PUSH_FUNCTION_SCOPE.clone() });
 
         // Bind the explicit parameters from the stack (the last argument is on top)
         for (index, arg) in args.iter().enumerate().rev() {
             if arg.is_some() {
-                let param = &params[index];
-                instructions.push(Arc::new(Base::DeclareVar(ArcStr::from(param.name.as_ref()), param.param_type.clone()))); // these must keep their type
+                instructions.push(binds[index].1.clone()); // these keep their type
             }
         }
         // Then defaults, in order, inside the function (a default can use earlier params, Ex. fn f(a, b = a * 2))
-        for (index, arg) in args.iter().enumerate() {
-            if arg.is_none() {
-                let param = &params[index];
-                if let Some(default) = &param.default {
-                    instructions.push(default.clone());
-                    instructions.push(Arc::new(Base::Cast(param.param_type.clone())));
-                    instructions.push(Arc::new(Base::DeclareVar(ArcStr::from(param.name.as_ref()), param.param_type.clone())));
-                }
+        for (index, default) in defaults.into_iter().enumerate() {
+            if let Some(default) = default {
+                instructions.push(default);
+                instructions.push(binds[index].0.clone());
+                instructions.push(binds[index].1.clone());
             }
         }
 
@@ -705,20 +940,10 @@ impl Instruction for FuncCall {
         if self_on_stack {
             instructions.push(PUSH_SELF.clone());
             pushed_self = true;
-        } else if !unself {
+        } else if let Some(nref) = self_node {
             pushed_self = true;
-            let mut set = false;
-            for nref in func.data_nodes(graph) {
-                if nref.node_exists(graph) {
-                    instructions.push(Arc::new(Base::Literal(Val::Obj(nref))));
-                    instructions.push(PUSH_SELF.clone());
-                    set = true; break;
-                }
-            }
-            if !set {
-                instructions.push(Arc::new(Base::Literal(Val::Obj(graph.ensure_main_root()))));
-                instructions.push(PUSH_SELF.clone());
-            }
+            instructions.push(Arc::new(Base::Literal(Val::Obj(nref))));
+            instructions.push(PUSH_SELF.clone());
         }
 
         // Push the yield instruction after everything has been set up
@@ -727,7 +952,7 @@ impl Instruction for FuncCall {
         // Push the function instructions
         if !rtype.empty() {
             instructions.push(PUSH_VAL_RET.clone());
-            instructions.append(&func_instructions);
+            instructions.push(func_instructions);
             instructions.push(return_tag);
             instructions.push(VALIDATE_FN_RET.clone());
             if !is_async { // await will perform the cast lazily
@@ -735,17 +960,14 @@ impl Instruction for FuncCall {
             }
         } else {
             instructions.push(PUSH_VOID_RET.clone());
-            instructions.append(&func_instructions);
+            instructions.push(func_instructions);
             instructions.push(return_tag);
             instructions.push(VALIDATE_FN_RET.clone());
         }
 
         // Cleanup stacks
-        instructions.push(Arc::new(Base::PopTryUntilDepth(try_depth)));
-        instructions.push(Arc::new(Base::PopLoopUntilDepth(while_depth)));
-        instructions.push(Arc::new(Base::PopSymbolScopeUntilDepth(scope_depth)));
-        instructions.push(POP_CALL.clone());
-        instructions.push(POP_RETURN.clone());
+        instructions.push(Arc::new(Base::PopUntil(try_depth, while_depth, scope_depth)));
+        instructions.push(EXIT_CALL.clone());
         
         // Pop self stack
         if pushed_self {
@@ -761,6 +983,92 @@ impl Instruction for FuncCall {
         } else {
             Ok(Some(instructions))
         }
+    }
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The start of a call, after its arguments (see FuncCall): it enters the call (the call stack, sealed parts, the
+/// return tag), pushes the function's scope, binds the parameters from the stack, pushes `self`, and records what the
+/// call's end puts back (proc::CallRecord), in one step. The process runs it (see Instructions::exec), pushing the
+/// function's epilogue and body (both shared by every call, see Func) as frames, so a call builds nothing but its
+/// record. Made per call, never stored in documents.
+pub struct CallIns {
+    pub func: DataRef,
+    /// How each parameter is declared (Func::binds); the arguments were cast before this.
+    #[serde(skip)]
+    pub binds: Option<Arc<Vec<(Arc<dyn Instruction>, Arc<dyn Instruction>)>>>,
+    #[serde(skip)]
+    pub body: Option<Arc<Vec<Arc<dyn Instruction>>>>,
+    /// Where each tag is in the body (see Func::body_tags).
+    #[serde(skip)]
+    pub body_tags: Option<Arc<crate::runtime::instruction::TagIndex>>,
+    #[serde(skip)]
+    pub epilogue: Option<Arc<Vec<Arc<dyn Instruction>>>>,
+    /// An arrow function: its scope holds what it captured (named functions start a boundary).
+    pub arrow: bool,
+    #[serde(skip)]
+    pub captured: Option<Captured>,
+    /// `self` is on the stack under the arguments (a prototype's, or an override).
+    pub self_on_stack: bool,
+    /// Else, this object is `self` (None: the function doesn't push one).
+    pub self_node: Option<NodeRef>,
+    /// The function returns a value (the body has to leave one).
+    pub returns_value: bool,
+}
+impl CallIns {
+    /// Everything this call does before its body runs. The process runs the body and epilogue after it.
+    pub fn enter(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<(), Error> {
+        let record_depths = (env.call_stack.len(), env.try_stack.len(), env.loop_stack.len(), env.table.scopes.len());
+
+        // the call stack (and sealed parts), as EnterCall does
+        env.call_stack.push(self.func.clone());
+        if !env.confines.is_empty() || !graph.seals.confines.is_empty() {
+            if let Err(error) = env.enter_confined(&self.func, graph) {
+                env.call_stack.pop();
+                return Err(error);
+            }
+        }
+        env.return_stack.push(CALL_RETURN_TAG);
+
+        // the function's own scope, then its parameters from the stack (the last argument is on top)
+        if self.arrow { env.table.push_captured(self.captured.clone()); } else { env.table.push_boundary(); }
+        if let Some(binds) = &self.binds {
+            for (_, declare) in binds.iter().rev() {
+                declare.exec(env, graph)?; // a declaration never expands
+            }
+        }
+
+        // self
+        let mut pushed_self = false;
+        if self.self_on_stack {
+            match env.stack.pop().and_then(|var| var.try_obj()) {
+                Some(obj) => env.self_stack.push(obj),
+                None => return Err(Error::SelfStackError),
+            }
+            pushed_self = true;
+        } else if let Some(nref) = &self.self_node {
+            env.self_stack.push(nref.clone());
+            pushed_self = true;
+        }
+
+        // what the body has to leave on the stack, and what the call's end puts back
+        env.ret_valid_stack.push(if self.returns_value { env.stack.len() + 1 } else { env.stack.len() });
+        let (call_depth, try_depth, loop_depth, scope_depth) = record_depths;
+        env.call_records.push(CallRecord { call_depth, try_depth, loop_depth, scope_depth, pushed_self });
+        Ok(())
+    }
+}
+#[typetag::serde(name = "CallIns")]
+impl Instruction for CallIns {
+    /// The process runs a call with `enter` and frames (see Instructions::exec); this is the same as instructions.
+    fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        self.enter(env, graph)?;
+        let mut instructions = Instructions::with_capacity(3);
+        instructions.push(YIELD.clone());
+        if let Some(body) = &self.body { instructions.push(Arc::new(Base::Run(body.clone()))); }
+        if let Some(epilogue) = &self.epilogue { instructions.push(Arc::new(Base::Run(epilogue.clone()))); }
+        Ok(Some(instructions))
     }
 }
 

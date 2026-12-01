@@ -19,18 +19,146 @@ use arcstr::ArcStr;
 use colored::Colorize;
 use imbl::Vector;
 use serde::{Deserialize, Serialize};
-use crate::{model::Graph, runtime::{instructions::{list::{NEW_LIST, PUSH_LIST}, Base, ConsumeStack, AWAIT}, proc::{ProcEnv, ProcRes}, memory, Error, FnRef, Val, Variable}};
+use crate::{model::Graph, runtime::{instructions::{call::CallIns, list::{NEW_LIST, PUSH_LIST}, Base, ConsumeStack, AWAIT, CALL_RETURN_TAG}, proc::{ProcEnv, ProcRes}, memory, Error, FnRef, Val, Variable}};
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A list of instructions running in a process, with where it's up to: the next instruction is `ins[pc]`.
+/// An instruction that expands into more instructions runs them as a new frame on top, and when a frame's last
+/// instruction has run, the frame under it carries on. Frames share their list (`Arc`), so starting one never copies
+/// instructions.
+pub struct Frame {
+    pub ins: Arc<Vec<Arc<dyn Instruction>>>,
+    pub pc: usize,
+
+    /// Jumps this frame has made within itself (from a position to a tag: where it went), so a loop going back to
+    /// its top or an if skipping its body finds the place once, not on every iteration. A frame's instructions never
+    /// change, so these stay right.
+    #[serde(skip)]
+    jumps: Vec<(usize, ArcStr, usize)>,
+
+    /// Where each tag is in these instructions, when the list has one made (a function's body, which every call
+    /// runs): a jump finds its place there, not by looking through the list.
+    #[serde(skip)]
+    tags: Option<Arc<TagIndex>>,
+}
+impl Frame {
+    #[inline(always)]
+    fn new(ins: Vec<Arc<dyn Instruction>>) -> Self {
+        Self::shared(Arc::new(flatten(ins)))
+    }
+
+    #[inline(always)]
+    fn shared(ins: Arc<Vec<Arc<dyn Instruction>>>) -> Self {
+        Self { ins, pc: 0, jumps: Vec::new(), tags: None }
+    }
+
+    #[inline(always)]
+    fn indexed(ins: Arc<Vec<Arc<dyn Instruction>>>, tags: Option<Arc<TagIndex>>) -> Self {
+        Self { ins, pc: 0, jumps: Vec::new(), tags }
+    }
+
+    /// Jump from the current position to a tag in this frame (after it when forward, else before), remembering where
+    /// it was. Returns whether the frame has it there.
+    fn jump(&mut self, tag: &ArcStr, forward: bool) -> bool {
+        if forward && tag == &CALL_RETURN_TAG {
+            // a return: its tag is only ever first in a call's epilogue (see Func::epilogue), so the frames over that
+            // one (the body, and what it was running) have no need of a search
+            if self.pc == 0 && self.ins.first().is_some_and(|ins| is_tag(ins, tag)) {
+                self.pc = 1;
+                return true;
+            }
+            return false;
+        }
+        let from = self.pc;
+        if let Some(tags) = &self.tags {
+            // the same places a look through the list finds: the first at or after `from`, or the last before it
+            let Some(at) = tags.get(tag) else { return false; };
+            let found = if forward {
+                at.get(at.partition_point(|index| *index < from)).copied()
+            } else {
+                let before = at.partition_point(|index| *index < from.min(self.ins.len()));
+                if before > 0 { Some(at[before - 1]) } else { None }
+            };
+            return match found {
+                Some(index) => { self.pc = index + 1; true },
+                None => false,
+            };
+        }
+        for (at, to_tag, to) in &self.jumps {
+            if *at == from && to_tag == tag {
+                self.pc = *to;
+                return true;
+            }
+        }
+        let found = if forward { self.tag_after(tag, from) } else { self.tag_before(tag, from) };
+        match found {
+            Some(index) => {
+                if self.jumps.len() < 16 { self.jumps.push((from, tag.clone(), index + 1)); }
+                self.pc = index + 1;
+                true
+            },
+            None => false,
+        }
+    }
+
+    #[inline(always)]
+    fn done(&self) -> bool {
+        self.pc >= self.ins.len()
+    }
+
+    /// Where this tag is in the frame, at or after `from` (Ex. a break's tag after the loop's body).
+    fn tag_after(&self, tag: &ArcStr, from: usize) -> Option<usize> {
+        let from = from.min(self.ins.len());
+        self.ins[from..].iter().position(|ins| is_tag(ins, tag)).map(|index| from + index)
+    }
+
+    /// Where this tag is in the frame, before `to` (Ex. a loop's top, behind the instruction that loops back).
+    fn tag_before(&self, tag: &ArcStr, to: usize) -> Option<usize> {
+        self.ins[..to.min(self.ins.len())].iter().rposition(|ins| is_tag(ins, tag))
+    }
+}
+
+/// Where each tag is in a list of instructions (each position, in order): see Frame.
+pub type TagIndex = rustc_hash::FxHashMap<ArcStr, Vec<usize>>;
+
+/// The tags in a list of instructions, and where they are.
+pub fn tag_index(ins: &[Arc<dyn Instruction>]) -> TagIndex {
+    let mut tags = TagIndex::default();
+    for (index, ins) in ins.iter().enumerate() {
+        if let Some(Base::Tag(tag)) = ins.as_dyn_any().downcast_ref::<Base>() {
+            tags.entry(tag.clone()).or_default().push(index);
+        }
+    }
+    tags
+}
+
+#[inline(always)]
+fn is_tag(ins: &Arc<dyn Instruction>, tag: &ArcStr) -> bool {
+    matches!(ins.as_dyn_any().downcast_ref::<Base>(), Some(Base::Tag(tagged)) if tagged == tag)
+}
 
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-/// Instructions.
+/// Instructions: a list to build (an instruction's expansion, a function's body), and how a process runs them.
+///
+/// While building, `instructions` is the list. A process runs `frames`, a stack of lists that each know where they're
+/// up to (see Frame), so running an instruction never moves the ones around it, a loop goes back by moving its
+/// frame's position, and a jump (break, continue, return, a caught error) moves forward to its tag, leaving the frames
+/// that don't have it. Instructions added to a process (`push`, `append`) run after everything it has left.
 pub struct Instructions {
-    /// Uses structural sharing, then only copies the Arc when needed lazily.
-    /// Store instructions in a Func, then clone into the proc without any copies.
-    /// Runtime queue and history of a process: plain deques (cheap push/pop at both ends). Static storage
-    /// (Func, Block, ...) stays an imbl Vector (structural sharing), copied in by Arc on use.
+    /// Instructions not yet in a frame: what's being built, or what a process starts with.
     pub instructions: VecDeque<Arc<dyn Instruction>>,
-    pub executed: VecDeque<Arc<dyn Instruction>>,
+
+    /// What a process is running, innermost (running now) last.
+    pub frames: Vec<Frame>,
+
+    /// The first instruction this process ran that didn't expand into others: the test and main reporters name the
+    /// function that finished from it (the function's literal).
+    pub entry: Option<Arc<dyn Instruction>>,
+
+    /// Source locations for error frames, one per call depth: the last statement marker (`Base::Src`) at each.
+    pub markers: Vec<Option<(u32, u32)>>,
 }
 impl From<Arc<dyn Instruction>> for Instructions {
     fn from(value: Arc<dyn Instruction>) -> Self {
@@ -56,7 +184,7 @@ impl Instructions {
     }
 
     #[inline]
-    /// Instructions with room for `capacity` (an expansion that knows its size grows its queue once).
+    /// Instructions with room for `capacity` (an expansion that knows its size grows its list once).
     pub fn with_capacity(capacity: usize) -> Self {
         Self { instructions: VecDeque::with_capacity(capacity), ..Default::default() }
     }
@@ -65,52 +193,64 @@ impl Instructions {
     /// Clear these instructions.
     pub fn clear(&mut self) {
         self.instructions.clear();
-        self.executed.clear();
+        self.frames.clear();
     }
 
     #[inline(always)]
     /// Are there more instructions to process?
     pub fn more(&self) -> bool {
-        !self.instructions.is_empty()
+        !self.instructions.is_empty() || self.frames.iter().any(|frame| !frame.done())
     }
 
-    /// Trace out the last N instructions that were executed.
-    pub fn trace_n(&self, n: usize) -> String {
-        let mut count = 0;
-        let mut ins = VecDeque::new();
-        for exec in self.executed.iter().rev() {
-            ins.push_front(exec.clone());
-            count += 1;
-            if count >= n { break; }
+    #[inline(always)]
+    /// Instructions added since the process last ran go under its frames: they run after everything it has left.
+    fn take_pending(&mut self) {
+        if !self.instructions.is_empty() {
+            let pending = Frame::new(std::mem::take(&mut self.instructions).into());
+            self.frames.insert(0, pending);
         }
+    }
 
-        let mut output = String::default();
-        for i in 0..ins.len() {
-            let ins = &ins[i];
-            let inner = format!("{i}: {:?}", ins);
-            if i == 0 {
-                output.push_str(&format!("\t\t{}", inner.dimmed()));
-            } else {
-                output.push_str(&format!("\n\t\t{}", inner.dimmed()));
+    #[inline]
+    /// Run these instructions next, before anything the process has left (Ex. an error to raise where it waited).
+    pub fn push_next(&mut self, instructions: Vec<Arc<dyn Instruction>>) {
+        if !instructions.is_empty() {
+            self.frames.push(Frame::new(instructions));
+        }
+    }
+
+    /// Trace out the last N instructions that were executed (the ones before each frame's position, innermost first).
+    pub fn trace_n(&self, n: usize) -> String {
+        let mut ins = VecDeque::new();
+        'frames: for frame in self.frames.iter().rev() {
+            for exec in frame.ins[..frame.pc.min(frame.ins.len())].iter().rev() {
+                if ins.len() >= n { break 'frames; }
+                ins.push_front(exec.clone());
             }
         }
-        output
+        Self::list(ins)
     }
 
     /// Trace out the next N instructions that are going to be executed.
     pub fn peek_n(&self, n: usize) -> String {
-        let mut count = 0;
         let mut ins = VecDeque::new();
-        for exec in self.instructions.iter() {
-            ins.push_back(exec.clone());
-            count += 1;
-            if count >= n { break; }
+        'frames: for frame in self.frames.iter().rev() {
+            for next in frame.ins[frame.pc.min(frame.ins.len())..].iter() {
+                if ins.len() >= n { break 'frames; }
+                ins.push_back(next.clone());
+            }
         }
+        for next in self.instructions.iter() {
+            if ins.len() >= n { break; }
+            ins.push_back(next.clone());
+        }
+        Self::list(ins)
+    }
 
+    fn list(ins: VecDeque<Arc<dyn Instruction>>) -> String {
         let mut output = String::default();
         for i in 0..ins.len() {
-            let ins = &ins[i];
-            let inner = format!("{i}: {:?}", ins);
+            let inner = format!("{i}: {:?}", &ins[i]);
             if i == 0 {
                 output.push_str(&format!("\t\t{}", inner.dimmed()));
             } else {
@@ -120,47 +260,26 @@ impl Instructions {
         output
     }
 
-    /// Backup to a specific tag in these instructions.
-    pub fn back_to(&mut self, tag: &ArcStr) {
-        'unwind: while let Some(ins) = self.executed.pop_back() {
-            if let Some(base) = ins.as_dyn_any().downcast_ref::<Base>() {
-                match base {
-                    Base::Tag(tagged) => {
-                        if tagged == tag {
-                            self.executed.push_back(ins);
-                            break 'unwind;
-                        }
-                    },
-                    _ => {}
-                }
+    /// Go back to a tag: the next instruction is the one right after it. Looks in the running frame (before its
+    /// position), then in the frames under it, leaving the ones above. Returns whether it found the tag (if not,
+    /// nothing changes).
+    pub fn back_to(&mut self, tag: &ArcStr) -> bool {
+        for depth in (0..self.frames.len()).rev() {
+            if self.frames[depth].jump(tag, false) {
+                self.frames.truncate(depth + 1);
+                return true;
             }
-            self.instructions.push_front(ins);
         }
+        false
     }
 
-    /// Backup to a specific tag in these instructions, killing all instructions.
-    /// If the tag isn't in the executed history, nothing is removed (never wipe history
-    /// that doesn't belong to the tag's scope).
-    pub fn kill_back_to(&mut self, tag: &ArcStr) {
-        let found = self.executed.iter().rposition(|ins| {
-            matches!(ins.as_dyn_any().downcast_ref::<Base>(), Some(Base::Tag(tagged)) if tagged == tag)
-        });
-        if let Some(index) = found {
-            self.executed.truncate(index + 1); // keep the tag
-        }
-    }
-
-    /// Backup to a specific tag in these instructions.
+    /// Go forward to a tag: the next instruction is the one right after it. Looks in the running frame (after its
+    /// position), then in the frames under it, leaving the ones it passes. If no frame has it, nothing is left to run.
     pub fn forward_to(&mut self, tag: &ArcStr) {
-        'fast_forward: while let Some(ins) = self.instructions.pop_front() {
-            self.executed.push_back(ins.clone());
-            if let Some(base) = ins.as_dyn_any().downcast_ref::<Base>() {
-                if let Base::Tag(tagged) = base {
-                    if tagged == tag {
-                        break 'fast_forward;
-                    }
-                }
-            }
+        self.take_pending();
+        while let Some(frame) = self.frames.last_mut() {
+            if frame.jump(tag, true) { return; }
+            self.frames.pop();
         }
     }
 
@@ -180,6 +299,8 @@ impl Instructions {
         if env.start_time.is_none() {
             env.start_time = Some(web_time::Instant::now());
         }
+        self.take_pending();
+        if self.markers.is_empty() { self.markers.push(None); }
         let keep_count = limit > 0;
         let mut since_clock_check: u32 = 0;
         let mut confined_late = false; // a confined part ran past its own time (an error code outside it can catch)
@@ -227,7 +348,7 @@ impl Instructions {
                 // confined code runs only while it's called: a process its code spawned ends (with no value, so
                 // anything awaiting it carries on) once the part has been left
                 if graph.confined.iter().any(|reach| reach.has_ended()) {
-                    self.instructions.clear();
+                    self.clear();
                     for val in env.table.take_all_using() {
                         match val {
                             Val::Obj(nref) => { graph.remove_node(&nref, true); },
@@ -249,11 +370,47 @@ impl Instructions {
                 }
             }
 
-            if let Some(ins) = self.instructions.pop_front() {
-                self.executed.push_back(ins.clone());
+            // the next instruction: the running frame's, or (when it's done) the one under it
+            let next = loop {
+                let Some(frame) = self.frames.last_mut() else { break None; };
+                if let Some(ins) = frame.ins.get(frame.pc) {
+                    frame.pc += 1;
+                    break Some(ins.clone());
+                }
+                self.frames.pop();
+            };
+            if let Some(ins) = next {
+                // the process's first instruction, unless it expands (then it's the first of those)
+                let entry_now = self.entry.is_none();
+                if entry_now {
+                    // a call's start names the function as its literal would (the reporters read a function literal)
+                    self.entry = Some(match ins.as_dyn_any().downcast_ref::<Base>() {
+                        Some(Base::EnterCall(func)) => Arc::new(Base::Literal(Val::Fn(func.clone().into()))),
+                        _ => match ins.as_dyn_any().downcast_ref::<CallIns>() {
+                            Some(call) => Arc::new(Base::Literal(Val::Fn(call.func.clone().into()))),
+                            None => ins.clone(),
+                        },
+                    });
+                }
+
+                // a call's start (see CallIns): it runs below like any instruction (its errors are caught the same
+                // way), then its epilogue and body run as frames, both shared by every call
+                let call = ins.as_dyn_any().downcast_ref::<CallIns>();
+                if call.is_some() { self.markers.push(None); } // an error frame for the call, as EnterCall has
 
                 if let Some(base) = ins.as_dyn_any().downcast_ref::<Base>() {
                     match base {
+                        Base::Run(code) => {
+                            // a shared list (Ex. a function's body) runs as a frame of its own, without copying it
+                            if entry_now { self.entry = None; }
+                            self.frames.push(Frame::shared(code.clone()));
+                            continue 'exec_loop;
+                        },
+                        // call depths and statement locations, for error frames (they run as usual below)
+                        Base::PushCall | Base::EnterCall(_) => self.markers.push(None),
+                        Base::PopCall | Base::ExitCall => { if self.markers.len() > 1 { self.markers.pop(); } },
+                        Base::PopCallUntilDepth(depth) => self.markers.truncate(depth + 1),
+                        Base::Src(line, col) => { if let Some(last) = self.markers.last_mut() { *last = Some((*line, *col)); } },
                         Base::CtrlTrace(n) => {
                             return Ok(ProcRes::Trace(*n));
                         },
@@ -275,16 +432,16 @@ impl Instructions {
                                 if let Some((pid, cast_type)) = promise.try_promise() {
                                     if !cast_type.empty() {
                                         // Special instruction to cast the awaited value when we return to this process
-                                        self.instructions.push_front(Arc::new(Base::CtrlAwaitCast(cast_type)));
+                                        self.push_next(vec![Arc::new(Base::CtrlAwaitCast(cast_type))]);
                                     }
                                     return Ok(ProcRes::Wait(pid.clone()));
-                                } else if promise.val.read().list() || promise.val.read().set() {
+                                } else if promise.read().list() || promise.read().set() {
                                     let mut gtg = true;
                                     let mut awaits = Vec::new();
 
-                                    match promise.val.read().deref() {
+                                    match promise.read().deref() {
                                         Val::List(vals) => {
-                                            for val in vals {
+                                            for val in vals.iter() {
                                                 if let Some(_) = val.read().try_promise() {
                                                     awaits.push(Arc::new(Base::Literal(val.read().clone())));
                                                 } else {
@@ -305,17 +462,18 @@ impl Instructions {
                                     }
 
                                     if gtg {
-                                        self.executed.pop_back();
                                         // the new list sits on top of the stack while each promise is awaited: a process
                                         // that finishes without a value adds null, so every item is there
                                         let with_list = env.stack.len() + 1;
-                                        for promise in awaits.into_iter().rev() {
-                                            self.instructions.push_front(PUSH_LIST.clone());
-                                            self.instructions.push_front(Arc::new(Base::EnsureValue(with_list)));
-                                            self.instructions.push_front(AWAIT.clone());
-                                            self.instructions.push_front(promise);
+                                        let mut next: Vec<Arc<dyn Instruction>> = Vec::with_capacity(1 + awaits.len() * 4);
+                                        next.push(NEW_LIST.clone());
+                                        for promise in awaits {
+                                            next.push(promise);
+                                            next.push(AWAIT.clone());
+                                            next.push(Arc::new(Base::EnsureValue(with_list)));
+                                            next.push(PUSH_LIST.clone());
                                         }
-                                        self.instructions.push_front(NEW_LIST.clone());
+                                        self.push_next(next);
                                     } else {
                                         env.stack.push(promise); // not a collection of promises
                                     }
@@ -326,8 +484,7 @@ impl Instructions {
                             // Awaits on anything else are a passthrough operation...
                         },
                         Base::CtrlAwaitCast(cast_type) => {
-                            self.executed.pop_back(); // This one doesn't stick around, which makes it special
-                            if let Some(var) = env.stack.pop() {
+                            if let Some(mut var) = env.stack.pop() {
                                 var.cast(cast_type, graph, Some(env.self_ptr()))?;
                                 env.stack.push(var);
                             } else if cast_type.empty() {
@@ -378,28 +535,27 @@ impl Instructions {
                             }
                         },
                         Base::CtrlBreak => {
-                            if let Some(loop_tag) = env.loop_stack.last() {
-                                let break_tag: ArcStr = format!("{}_brk", &loop_tag).into();
+                            if let Some(entry) = env.loop_stack.last() {
+                                let break_tag = entry.break_tag.clone();
                                 self.forward_to(&break_tag);
                                 continue 'exec_loop;
                             }
                         },
                         Base::CtrlContinue => {
-                            if let Some(loop_tag) = env.loop_stack.last() {
-                                let continue_tag: ArcStr = format!("{}_con", &loop_tag).into();
+                            if let Some(entry) = env.loop_stack.last() {
+                                let continue_tag = entry.continue_tag.clone();
                                 self.forward_to(&continue_tag);
                                 continue 'exec_loop;
                             }
                         },
-                        Base::CtrlLoopBackTo { top_tag, .. } => {
-                            // Trim this iteration's history back to the loop's top tag (keeping the tag)...
-                            self.kill_back_to(top_tag);
-                            // ...then put this instruction back: the replacement step below pops the last
-                            // executed instruction (meant to be this one). Without this, it popped the top tag,
-                            // so the next iteration's kill_back_to wiped the entire history (including the
-                            // function literal the test/main reporters use to name a finished process).
-                            self.executed.push_back(ins.clone());
-                            // don't continue...
+                        Base::CtrlLoopBackTo { top_tag, .. } | Base::CtrlLoopBack(top_tag, _) => {
+                            // the loop's frame has its test and body after its top tag: go back there, and let other
+                            // processes run between iterations (if this process yields)
+                            if self.back_to(top_tag) {
+                                if env.yield_enabled { return Ok(ProcRes::More); }
+                                continue 'exec_loop;
+                            }
+                            // not in a frame this process is running: the loop goes on from its own expansion below
                         },
                         Base::CtrlJumpTable(table, default, end) => {
                             // Compares the value on the top of the stack and jumps forwards to the associated tag
@@ -416,6 +572,13 @@ impl Instructions {
                                 }
                             } else {
                                 return Err(Error::StackError);
+                            }
+                        },
+                        Base::CtrlLoopTest(tag) => {
+                            // with nothing on the stack, it runs below (an error code can catch)
+                            if let Some(val) = env.stack.pop() {
+                                if !val.truthy() { self.forward_to(tag); }
+                                continue 'exec_loop;
                             }
                         },
                         Base::CtrlForwardToIfTruthy(tag, consume) => {
@@ -471,6 +634,8 @@ impl Instructions {
                 let mut res = if confined_late {
                     confined_late = false;
                     Err(Error::Sealed("this sealed part ran past its time limit".into()))
+                } else if let Some(call) = call {
+                    call.enter(env, graph).map(|_| None)
                 } else {
                     ins.exec(env, graph)
                 };
@@ -481,13 +646,19 @@ impl Instructions {
                     if res.is_ok() { res = Err(Error::Sealed(why)); }
                 }
                 match res {
+                    Ok(_) if call.is_some() => {
+                        let call = call.unwrap();
+                        if let Some(epilogue) = &call.epilogue { self.frames.push(Frame::shared(epilogue.clone())); }
+                        if let Some(body) = &call.body { self.frames.push(Frame::indexed(body.clone(), call.body_tags.clone())); }
+                        // other processes can run before the body starts (if this one yields), as at a call's start
+                        if env.yield_enabled { return Ok(ProcRes::More); }
+                    },
                     Ok(replacements) => {
-                        if let Some(mut dynamic) = replacements {
-                            if dynamic.more() {
-                                self.executed.pop_back(); // replacing this instruction with these instructions
-                                while dynamic.more() {
-                                    self.instructions.push_front(dynamic.instructions.pop_back().unwrap());
-                                }
+                        if let Some(dynamic) = replacements {
+                            if !dynamic.instructions.is_empty() {
+                                // this instruction is replaced by its expansion, which runs next
+                                if entry_now { self.entry = None; }
+                                self.frames.push(Frame::new(dynamic.instructions.into()));
                             }
                         }
                     },
@@ -569,6 +740,41 @@ impl Instructions {
 pub trait Instruction: InsDynAny + std::fmt::Debug + InsClone + Send + Sync {
     /// Execute this instruction given the process it's running on and the graph.
     fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error>;
+
+    /// What this instruction always expands into, whatever the process and graph (Ex. a block's statements, or
+    /// `a + b` as a, b, add), so a frame can hold those in its place instead of expanding it each time it runs (see
+    /// `flatten`). None (the default) for an instruction that runs, or expands depending on what it finds.
+    fn expand_static(&self) -> Option<Vec<Arc<dyn Instruction>>> {
+        None
+    }
+}
+
+
+/// These instructions, with each one that always expands the same way (`Instruction::expand_static`) replaced by
+/// what it expands into, all the way down: the same instructions run in the same order, without expanding as they
+/// run. A frame is made from these (a function's body once, and an expansion when it starts).
+pub fn flatten(list: impl IntoIterator<Item = Arc<dyn Instruction>>) -> Vec<Arc<dyn Instruction>> {
+    let mut list = list.into_iter().collect::<Vec<_>>();
+    // nothing to replace (Ex. most expansions, made of instructions that run): the same list, as it is
+    let Some((first, inner)) = list.iter().enumerate().find_map(|(index, ins)| ins.expand_static().map(|inner| (index, inner))) else {
+        return list;
+    };
+    let rest = list.split_off(first + 1);
+    list.pop(); // the one replaced by `inner`
+    let mut out = list;
+    out.reserve(inner.len() + rest.len());
+    // a stack of lists being walked, not recursion: an expression can nest deeply
+    let mut walking: Vec<std::vec::IntoIter<Arc<dyn Instruction>>> = vec![rest.into_iter(), inner.into_iter()];
+    while let Some(top) = walking.last_mut() {
+        match top.next() {
+            Some(ins) => match ins.expand_static() {
+                Some(inner) => walking.push(inner.into_iter()),
+                None => out.push(ins),
+            },
+            None => { walking.pop(); },
+        }
+    }
+    out
 }
 
 

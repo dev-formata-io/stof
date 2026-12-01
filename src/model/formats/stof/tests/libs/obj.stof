@@ -150,7 +150,7 @@ Index: {
 
     #[test]
     fn get_ref() {
-        let a_ref = &self.obj_for_ref[0][1];
+        let a_ref = &self.obj_for_ref.at(0)[1]; // a field's value by its position (indexing is by name)
         assert_eq(a_ref, 'a');
         a_ref = 'aa';
         assert_eq(a_ref, 'aa');

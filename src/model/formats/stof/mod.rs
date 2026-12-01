@@ -71,6 +71,7 @@ impl Format for StofFormat {
                     cnull: false,
                     args: vector![Arc::new(Base::Literal(Val::Str(path.into()))) as Arc<dyn Instruction>],
                     oself: None,
+                    site: Default::default(),
                 });
                 match context.eval(ins) {
                     Ok(res) => {

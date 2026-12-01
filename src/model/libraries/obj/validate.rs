@@ -49,7 +49,7 @@ pub fn validation(graph: &mut Graph, schema: &NodeRef, target: &NodeRef, field: 
                 if let Some(field) = graph.get_stof_data::<Field>(&schema_field_ref) {
                     if let Some(attr) = field.attributes.get("schema") {
                         schema_attr_val = Some(attr.clone());
-                        schema_field_val = Some(field.value.val.duplicate(false));
+                        schema_field_val = Some(field.value.duplicate_cell(false));
                     }
                 }
                 if let Some(schema_val) = schema_field_val {
@@ -181,6 +181,7 @@ pub fn validation(graph: &mut Graph, schema: &NodeRef, target: &NodeRef, field: 
                         cnull: false,
                         args,
                         oself: None,
+                        site: Default::default(),
                     }) as Arc<dyn Instruction>
                 ];
                 if func.return_type.empty() {
@@ -198,7 +199,7 @@ pub fn validation(graph: &mut Graph, schema: &NodeRef, target: &NodeRef, field: 
         Val::Tup(list) |
         Val::List(list) => {
             // Use a pipeline of validation objects
-            for validate in list {
+            for validate in *list {
                 let validate = validate.read().clone();
                 validation_instructions.append(&mut validation(graph, schema, target, field.clone(), validate, schema_val.clone(), target_val.clone(), remove_invalid, remove_undefined));
             }

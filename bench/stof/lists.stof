@@ -1,0 +1,7 @@
+#[main] fn main() -> int {
+    const items = [];
+    for (let i = 0; i < 1000000; i += 1) { items.push_back(i); }
+    let total = 0;
+    for (const x in items) { total += x; }
+    return total;
+}

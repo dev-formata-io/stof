@@ -167,7 +167,7 @@ impl Stof {
         let _ = instruction.exec(&mut proc_env, &mut *graph); // don't care about res
         
         if let Some(var) = proc_env.stack.pop() {
-            Ok(JsValue::from(var.val.read().clone()))
+            Ok(JsValue::from(var.get()))
         } else {
             Ok(JsValue::NULL)
         }
@@ -211,7 +211,7 @@ impl Stof {
                     attrs.insert(attribute.to_string());
                 },
                 Val::List(vals) => {
-                    for val in vals {
+                    for val in *vals {
                         match val.read().deref() {
                             Val::Str(att) => { attrs.insert(att.to_string()); },
                             _ => {}
@@ -246,7 +246,7 @@ impl Stof {
                 attrs.insert(attribute.to_string());
             },
             Val::List(vals) => {
-                for val in vals {
+                for val in *vals {
                     match val.read().deref() {
                         Val::Str(att) => { attrs.insert(att.to_string()); },
                         _ => {}
@@ -285,7 +285,7 @@ impl Stof {
         let mut graph = self.graph_mut()?;
         match to_graph_value(args, &graph) {
             Val::List(vals) => {
-                for val in vals {
+                for val in *vals {
                     arguments.push(val.read().clone());
                 }
             },

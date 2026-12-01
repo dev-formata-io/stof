@@ -1,0 +1,5 @@
+#[main] fn main() -> int {
+    const parts = [];
+    for (let i = 0; i < 200000; i += 1) { parts.push_back(`item-${i}`); }
+    return parts.join(',').len();
+}

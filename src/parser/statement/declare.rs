@@ -201,9 +201,9 @@ pub(self) fn declare_mut_var(input: &str) -> IResult<&str, Vector<Arc<dyn Instru
     block.push_back(value_of(expr));
     if let Some(cast_type) = cast_type {
         block.push_back(Arc::new(Base::Cast(cast_type.clone())));
-        block.push_back(Arc::new(Base::DeclareVar(varname.to_string().into(), cast_type)));
+        block.push_back(Arc::new(Base::DeclareVar(varname.to_string().into(), Arc::new(cast_type))));
     } else {
-        block.push_back(Arc::new(Base::DeclareVar(varname.to_string().into(), Type::Void))); // no type enforcement
+        block.push_back(Arc::new(Base::DeclareVar(varname.to_string().into(), Arc::new(Type::Void)))); // no type enforcement
     }
     Ok((input, block))
 }
@@ -222,9 +222,9 @@ pub(self) fn declare_const_var(input: &str) -> IResult<&str, Vector<Arc<dyn Inst
     block.push_back(value_of(expr));
     if let Some(cast_type) = cast_type {
         block.push_back(Arc::new(Base::Cast(cast_type.clone())));
-        block.push_back(Arc::new(Base::DeclareConstVar(varname.to_string().into(), cast_type)));
+        block.push_back(Arc::new(Base::DeclareConstVar(varname.to_string().into(), Arc::new(cast_type))));
     } else {
-        block.push_back(Arc::new(Base::DeclareConstVar(varname.to_string().into(), Type::Void))); // no type enforcement
+        block.push_back(Arc::new(Base::DeclareConstVar(varname.to_string().into(), Arc::new(Type::Void)))); // no type enforcement
     }
     Ok((input, block))
 }
@@ -245,9 +245,9 @@ pub fn declare_using_var(input: &str) -> IResult<&str, Vector<Arc<dyn Instructio
     block.push_back(value_of(expr));
     if let Some(cast_type) = cast_type {
         block.push_back(Arc::new(Base::Cast(cast_type.clone())));
-        block.push_back(Arc::new(Base::DeclareConstVar(varname.to_string().into(), cast_type)));
+        block.push_back(Arc::new(Base::DeclareConstVar(varname.to_string().into(), Arc::new(cast_type))));
     } else {
-        block.push_back(Arc::new(Base::DeclareConstVar(varname.to_string().into(), Type::Void))); // no type enforcement
+        block.push_back(Arc::new(Base::DeclareConstVar(varname.to_string().into(), Arc::new(Type::Void)))); // no type enforcement
     }
     block.push_back(Arc::new(Base::MarkUsing(varname.to_string().into())));
     Ok((input, block))
@@ -265,9 +265,9 @@ pub(self) fn declare_null_var(input: &str) -> IResult<&str, Vector<Arc<dyn Instr
     block.push_back(Arc::new(Base::Literal(Val::Null)) as Arc<dyn Instruction>);
     if let Some(cast_type) = cast_type {
         block.push_back(Arc::new(Base::Cast(cast_type.clone())));
-        block.push_back(Arc::new(Base::DeclareVar(varname.to_string().into(), cast_type)));
+        block.push_back(Arc::new(Base::DeclareVar(varname.to_string().into(), Arc::new(cast_type))));
     } else {
-        block.push_back(Arc::new(Base::DeclareVar(varname.to_string().into(), Type::Void))); // no type enforcement
+        block.push_back(Arc::new(Base::DeclareVar(varname.to_string().into(), Arc::new(Type::Void)))); // no type enforcement
     }
     Ok((input, block))
 }

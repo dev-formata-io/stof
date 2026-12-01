@@ -149,7 +149,7 @@ impl Instruction for FsIns {
         match self {
             Self::Read => {
                 if let Some(var) = env.stack.pop() {
-                    let path = var.val.read().to_string();
+                    let path = var.read().to_string();
                     match fs::read(path) {
                         Ok(contents) => {
                             env.stack.push(Variable::val(Val::Blob(contents.into())));
@@ -164,7 +164,7 @@ impl Instruction for FsIns {
             },
             Self::ReadString => {
                 if let Some(var) = env.stack.pop() {
-                    let path = var.val.read().to_string();
+                    let path = var.read().to_string();
                     match fs::read_to_string(path) {
                         Ok(contents) => {
                             env.stack.push(Variable::val(Val::Str(contents.into())));
@@ -180,8 +180,8 @@ impl Instruction for FsIns {
             Self::Write => { // path, then content
                 if let Some(content) = env.stack.pop() {
                     if let Some(path) = env.stack.pop() {
-                        let path = path.val.read().to_string();
-                        match content.val.read().deref() {
+                        let path = path.read().to_string();
+                        match content.read().deref() {
                             Val::Blob(content) => {
                                 match fs::write(path, content) {
                                     Ok(_) => {
@@ -210,7 +210,7 @@ impl Instruction for FsIns {
             },
             Self::CreateDir => {
                 let Some(path) = env.stack.pop() else { return Err(Error::FsWriteStackError); };
-                let path = path.val.read().to_string();
+                let path = path.read().to_string();
                 if let Err(error) = fs::create_dir_all(path) {
                     return Err(Error::FsWriteError(error.to_string()));
                 }

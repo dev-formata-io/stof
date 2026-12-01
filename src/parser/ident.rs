@@ -14,7 +14,7 @@
 // limitations under the License.
 //
 
-use nom::{bytes::complete::take_while1, combinator::{opt, recognize}, AsChar, IResult, Parser};
+use nom::{bytes::complete::{tag, take_while1}, character::complete::satisfy, combinator::{not, opt, peek, recognize}, sequence::terminated, AsChar, IResult, Parser};
 use crate::parser::doc::StofParseError;
 
 
@@ -64,4 +64,11 @@ mod tests {
         assert_eq!(ident("@a").unwrap().1, "@a");
         assert_eq!(ident("@a13@45: str").unwrap().1, "@a13@45");
     }
+}
+
+
+/// A keyword as a whole word: `loop` in `loop {` and `return` in `return x;`, never the start of a name (`looped`,
+/// `returnValue`), which would otherwise read as the keyword followed by the rest of the name.
+pub fn keyword<'a>(word: &'static str) -> impl Parser<&'a str, Output = &'a str, Error = StofParseError> {
+    terminated(tag(word), not(peek(satisfy(|c: char| c.is_alphanumeric() || c == '_' || c == '@'))))
 }

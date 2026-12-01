@@ -58,7 +58,7 @@ impl StofData for Field {
     /// If so, and you want this data to be removed when the node is removed, say yes.
     fn hard_node_ref(&self, node: &NodeRef) -> bool {
         // compared in place (called for every field in the graph when an object is dropped)
-        matches!(&*self.value.val.read(), Val::Obj(nref) if nref == node)
+        matches!(&*self.value.read(), Val::Obj(nref) if nref == node)
     }
 
     /// Deep copy.
@@ -93,14 +93,14 @@ impl FieldDoc {
 }
 
 impl Field {
-    /// Create a new field.
+    /// Create a new field. Its value is always in a shared cell: paths, references (`&self.x`), and hosts reach it.
     pub fn new(value: Variable, attrs: Option<FxHashMap<String, Val>>) -> Self {
         let mut attributes = FxHashMap::default();
         if let Some(attr) = attrs {
             attributes = attr;
         }
         Self {
-            value,
+            value: value.into_shared(),
             attributes
         }
     }
@@ -132,7 +132,7 @@ impl Field {
     }
 
     /// The field named `field_name` on the object a path found, if it found one.
-    fn field_on(graph: &mut Graph, node: Option<NodeRef>, field_name: &str) -> Option<DataRef> {
+    pub(crate) fn field_on(graph: &mut Graph, node: Option<NodeRef>, field_name: &str) -> Option<DataRef> {
         if let Some(node) = node {
             if graph.confined.is_empty() { return Self::field(graph, &node, field_name); }
             // a field found through a parent (Ex. super) lives on that object: confined code reaches only its own,

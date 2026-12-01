@@ -16,7 +16,7 @@
 
 use std::sync::Arc;
 use arcstr::{literal, ArcStr};
-use crate::{model::{Graph, LibFunc, Param}, runtime::{NumT, Type, Val, instruction::Instructions, instructions::{Base, list::{APPEND_LIST, AT_LIST, AT_REF_LIST, CLEAR_LIST, CONTAINS_LIST, EMPTY_LIST, FIRST_LIST, FIRST_REF_LIST, INDEX_OF_LIST, INSERT_LIST, IS_UNIFORM_LIST, JOIN_LIST, LAST_LIST, LAST_REF_LIST, LEN_LIST, ListIns, POP_BACK_LIST, POP_FRONT_LIST, REMOVE_ALL_LIST, REMOVE_FIRST_LIST, REMOVE_LAST_LIST, REMOVE_LIST, REPLACE_LIST, REVERSE_LIST, REVERSED_LIST, SORT_LIST, SORT_LIST_BY, TO_UNIFORM_LIST}}}};
+use crate::{model::{Graph, LibFunc, Param}, runtime::{NumT, Type, Val, instruction::Instructions, instructions::{Base, list::{APPEND_LIST, AT_LIST, AT_REF_LIST, CLEAR_LIST, CONTAINS_LIST, EMPTY_LIST, FIRST_LIST, FIRST_REF_LIST, INDEX_OF_LIST, INSERT_LIST, IS_UNIFORM_LIST, JOIN_LIST, LAST_LIST, LAST_REF_LIST, LEN_LIST, ListIns, POP_BACK_LIST, POP_FRONT_LIST, REMOVE_ALL_LIST, REMOVE_FIRST_LIST, REMOVE_LAST_LIST, REMOVE_LIST, REPLACE_LIST, REVERSE_LIST, REVERSED_LIST, SET_LIST, SORT_LIST, SORT_LIST_BY, TO_UNIFORM_LIST}}}};
 
 
 mod each;
@@ -38,6 +38,8 @@ pub fn insert_list_lib(graph: &mut Graph) {
     graph.insert_libfunc(list_reversed());
     graph.insert_libfunc(list_len());
     graph.insert_libfunc(list_at());
+    graph.insert_libfunc(list_set());
+    graph.insert_libfunc(super::renamed(list_at(), "get", "# List::get(list: list, index: int) -> unknown\nThe item at an index (`list[i]` calls this), optionally by reference: the same as `at`, which a `for` loop calls.\n```rust\nconst array = [1, 2, 3];\nassert_eq(array[1], 2); // List::get(array, 1)\nlet v = &array[1];\nv = 5;\nassert_eq(array, [1, 5, 3]);\n```"));
     graph.insert_libfunc(list_empty());
     graph.insert_libfunc(each::list_any());
     graph.insert_libfunc(each::list_map());
@@ -783,6 +785,38 @@ assert_eq(array, ["1", "hi", "true"]);
         func: Arc::new(|_as_ref, _arg_count, _env, _graph| {
             let mut instructions = Instructions::default();
             instructions.push(TO_UNIFORM_LIST.clone());
+            Ok(instructions)
+        })
+    }
+}
+
+
+/// Set (`list[i] = v`).
+fn list_set() -> LibFunc {
+    LibFunc {
+        library: LIST_LIB.clone(),
+        name: "set".into(),
+        is_async: false,
+        docs: r#"# List::set(list: list, index: int, value: unknown) -> void
+Set the item at an index (`list[i] = value` calls this). The value is assigned, as a variable is: a list given here is a
+copy, where `push_back` and `replace` share it. An index that isn't in the list (past its end, or negative) is an error;
+`replace` keeps to the list's ends and returns the old item.
+```rust
+const array = [1, 2, 3];
+array[1] = 5; // List::set(array, 1, 5)
+assert_eq(array, [1, 5, 3]);
+```"#.into(),
+        params: crate::params![
+            Param { name: "list".into(), param_type: Type::List, default: None },
+            Param { name: "index".into(), param_type: Type::Num(NumT::Int), default: None },
+            Param { name: "value".into(), param_type: Type::Void, default: None }
+        ],
+        return_type: None,
+        unbounded_args: false,
+        args_to_symbol_table: false,
+        func: Arc::new(|_as_ref, _arg_count, _env, _graph| {
+            let mut instructions = Instructions::default();
+            instructions.push(SET_LIST.clone());
             Ok(instructions)
         })
     }

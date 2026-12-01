@@ -91,7 +91,7 @@ impl StofExportContext {
                                             self.push_line(&format!("// #[{}({})]", attr.0, attr.1.print(graph)), false);
                                         }
                                     }
-                                    self.push_line(&format!("// {}: {};", data.name.as_ref(), field.value.val.read().print(graph)), false);
+                                    self.push_line(&format!("// {}: {};", data.name.as_ref(), field.value.read().print(graph)), false);
                                 }
 
                                 let str = format!("{bytes:?}");
@@ -197,7 +197,7 @@ impl StofExportContext {
                 let mut context = Self::default();
                 context.push_text("[", false);
                 let mut first = true;
-                for val in vals {
+                for val in *vals {
                     if !first { context.push_text(", ", false); }
                     else { first = false; }
                     context.export_value(graph, val.read().clone());
@@ -209,7 +209,7 @@ impl StofExportContext {
                 let mut context = Self::default();
                 context.push_text("(", false);
                 let mut first = true;
-                for val in vals {
+                for val in *vals {
                     if !first { context.push_text(", ", false); }
                     else { first = false; }
                     context.export_value(graph, val.read().clone());

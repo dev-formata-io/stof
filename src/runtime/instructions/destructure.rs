@@ -14,10 +14,11 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use std::sync::Arc;
 use arcstr::ArcStr;
 use serde::{Deserialize, Serialize};
-use crate::{model::{Field, Graph}, runtime::{instruction::{Instruction, Instructions}, instructions::{nullcheck::NullcheckIns, Base, POP_STACK}, proc::ProcEnv, Error, Type, Val, ValRef, Variable}};
+use crate::{model::{Field, Graph}, runtime::{instruction::{Instruction, Instructions}, instructions::{nullcheck::NullcheckIns, Base, POP_STACK}, proc::ProcEnv, Error, Type, Val, Variable}};
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,7 +68,7 @@ impl Instruction for DestructureIns {
                                 if field.is_private() && !dref.data_nodes(graph).contains(&env.self_ptr()) { return Variable::val(Val::Null); }
                                 graph.field_var(&dref, &field.value, false)
                             })),
-                        Val::Map(map) => map.get(&ValRef::new(Val::Str(key.clone()))).map(|value| Variable::refval(value.duplicate(false))),
+                        Val::Map(map) => map.get(&Item::new(Val::Str(key.clone()))).map(|value| Variable::refval(value.duplicate(false))),
                         other => return Err(cannot_destructure(other, graph, "fields", "an object or map")),
                     };
                     self.bind(&mut instructions, part, target, default);
@@ -96,8 +97,8 @@ impl DestructureIns {
         }
         match target {
             Pattern::Name(name) if name == "_" => instructions.push(POP_STACK.clone()),
-            Pattern::Name(name) if self.is_const => instructions.push(Arc::new(Base::DeclareConstVar(name.clone(), Type::Void))),
-            Pattern::Name(name) => instructions.push(Arc::new(Base::DeclareVar(name.clone(), Type::Void))),
+            Pattern::Name(name) if self.is_const => instructions.push(Arc::new(Base::DeclareConstVar(name.clone(), Type::Void.into()))),
+            Pattern::Name(name) => instructions.push(Arc::new(Base::DeclareVar(name.clone(), Type::Void.into()))),
             pattern => instructions.push(Arc::new(DestructureIns { pattern: pattern.clone(), is_const: self.is_const })),
         }
     }

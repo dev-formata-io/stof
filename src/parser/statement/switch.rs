@@ -18,6 +18,7 @@ use std::sync::Arc;
 use imbl::{vector, Vector};
 use nom::{branch::alt, bytes::complete::tag, character::complete::{char, multispace0}, combinator::{opt, peek}, multi::fold_many0, sequence::{delimited, preceded, terminated}, IResult, Parser};
 use rustc_hash::FxHashMap;
+use crate::parser::ident::keyword;
 use crate::{model::{Graph, Profile}, parser::{context::ParseContext, doc::StofParseError, expr::expr, statement::{block, statement}, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{block::Block, switch::SwitchIns}}};
 
 
@@ -25,7 +26,7 @@ use crate::{model::{Graph, Profile}, parser::{context::ParseContext, doc::StofPa
 /// Case values must be literal exprs or evaluatable without the graph.
 pub fn switch_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
     let (input, _) = whitespace(input)?;
-    let (input, value_expr) = preceded(terminated(tag("switch"), multispace0), delimited(char('('), expr, char(')'))).parse(input)?;
+    let (input, value_expr) = preceded(terminated(keyword("switch"), multispace0), delimited(char('('), expr, char(')'))).parse(input)?;
     let (input, cases) = preceded(preceded(multispace0, char('{')), case_statements).parse(input)?;
 
     let (input, default_ins) = opt(default_case).parse(input)?;

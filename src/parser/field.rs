@@ -77,10 +77,10 @@ pub fn parse_field<'a>(input: &'a str, context: &mut ParseContext) -> IResult<&'
     if let Some(cast_type) = field_type.filter(|_| !outline_only) {
         let context_node = Some(context.self_ptr());
         if let Err(error) = value.cast(&cast_type, &mut context.graph, context_node) {
-            let message = format!("'{name}' ({:?}) cannot be cast to type '{}': {}", value.val.read().deref(), cast_type.rt_type_of(&context.graph), error.to_string());
+            let message = format!("'{name}' ({:?}) cannot be cast to type '{}': {}", value.read().deref(), cast_type.rt_type_of(&context.graph), error.to_string());
             return Err(nom::Err::Failure(StofParseError::from(format!("{} {message}", "field cast error:".dimmed()))));
         }
-        value.vtype = Some(cast_type); // keep the field this type when assigning in the future
+        value.vtype = Some(cast_type.into()); // keep the field this type when assigning in the future
     }
 
     // Optionally end the field declaration with a semicolon or a comma
@@ -90,7 +90,7 @@ pub fn parse_field<'a>(input: &'a str, context: &mut ParseContext) -> IResult<&'
     // Check the do_insert_field, which will check attributes and profile for ignored fields and such after parsing
     if !do_insert_field {
         // If we just created an object, remove the entire thing from the graph!
-        match value.val.read().deref() {
+        match value.read().deref() {
             Val::Obj(nref) => {
                 let self_ptr = context.self_ptr();
                 if nref.child_of(&context.graph, &self_ptr) && nref != &self_ptr {
@@ -238,7 +238,7 @@ fn array_value<'a>(input: &'a str, _name: &str, context: &mut ParseContext) -> I
         match res {
             Ok((rest, var)) => {
                 input = rest;
-                values.push_back(var.val);
+                values.push_back(var.into_item());
             },
             Err(error) => {
                 return Err(error); // not a valid value
@@ -253,7 +253,7 @@ fn array_value<'a>(input: &'a str, _name: &str, context: &mut ParseContext) -> I
         input = rest;
         if del.contains(']') { break; } // end of the array
     }
-    Ok((input, Variable::val(Val::List(values))))
+    Ok((input, Variable::val(Val::List(Box::new(values)))))
 }
 
 
@@ -280,7 +280,7 @@ fn object_value<'a>(input: &'a str, name: &str, context: &mut ParseContext, attr
         let self_ptr = context.self_ptr();
         existing = Field::child_obj(&context.graph, &self_ptr, name);
     }
-    let value = match existing {
+    let mut value = match existing {
         Some((obj, field_attributes)) => context.push_existing_self(name, obj, field_attributes, attributes),
         None => context.push_self(name, attributes, cid),
     };

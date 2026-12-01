@@ -727,9 +727,9 @@ impl Instruction for ImageIns {
                             if let Some(dref) = var.try_data_or_func() {
                                 if let Some(image) = graph.get_mut_stof_data::<Image>(&dref) {
                                     let mut resized = false;
-                                    match height_var.val.read().deref() {
+                                    match height_var.read().deref() {
                                         Val::Num(height) => {
-                                            match width_var.val.read().deref() {
+                                            match width_var.read().deref() {
                                                 Val::Num(width) => {
                                                     let height = height.int();
                                                     let width = width.int();
@@ -759,9 +759,9 @@ impl Instruction for ImageIns {
                             if let Some(dref) = var.try_data_or_func() {
                                 if let Some(image) = graph.get_mut_stof_data::<Image>(&dref) {
                                     let mut resized = false;
-                                    match height_var.val.read().deref() {
+                                    match height_var.read().deref() {
                                         Val::Num(height) => {
-                                            match width_var.val.read().deref() {
+                                            match width_var.read().deref() {
                                                 Val::Num(width) => {
                                                     let height = height.int();
                                                     let width = width.int();
@@ -791,9 +791,9 @@ impl Instruction for ImageIns {
                             if let Some(dref) = var.try_data_or_func() {
                                 if let Some(image) = graph.get_mut_stof_data::<Image>(&dref) {
                                     let mut resized = false;
-                                    match height_var.val.read().deref() {
+                                    match height_var.read().deref() {
                                         Val::Num(height) => {
-                                            match width_var.val.read().deref() {
+                                            match width_var.read().deref() {
                                                 Val::Num(width) => {
                                                     let height = height.int();
                                                     let width = width.int();
@@ -823,9 +823,9 @@ impl Instruction for ImageIns {
                             if let Some(dref) = var.try_data_or_func() {
                                 if let Some(image) = graph.get_mut_stof_data::<Image>(&dref) {
                                     let mut resized = false;
-                                    match height_var.val.read().deref() {
+                                    match height_var.read().deref() {
                                         Val::Num(height) => {
-                                            match width_var.val.read().deref() {
+                                            match width_var.read().deref() {
                                                 Val::Num(width) => {
                                                     let height = height.int();
                                                     let width = width.int();
@@ -854,7 +854,7 @@ impl Instruction for ImageIns {
                     if let Some(var) = env.stack.pop() {
                         if let Some(dref) = var.try_data_or_func() {
                             if let Some(image) = graph.get_mut_stof_data::<Image>(&dref) {
-                                match blur_var.val.read().deref() {
+                                match blur_var.read().deref() {
                                     Val::Num(blur) => {
                                         image.blur(blur.float(None) as f32);
                                     },
@@ -872,7 +872,7 @@ impl Instruction for ImageIns {
                     if let Some(var) = env.stack.pop() {
                         if let Some(dref) = var.try_data_or_func() {
                             if let Some(image) = graph.get_mut_stof_data::<Image>(&dref) {
-                                match blur_var.val.read().deref() {
+                                match blur_var.read().deref() {
                                     Val::Num(blur) => {
                                         image.fast_blur(blur.float(None) as f32);
                                     },
@@ -890,7 +890,7 @@ impl Instruction for ImageIns {
                     if let Some(var) = env.stack.pop() {
                         if let Some(dref) = var.try_data_or_func() {
                             if let Some(image) = graph.get_mut_stof_data::<Image>(&dref) {
-                                match contrast_var.val.read().deref() {
+                                match contrast_var.read().deref() {
                                     Val::Num(contrast) => {
                                         image.adjust_contrast(contrast.float(None) as f32);
                                     },
@@ -908,7 +908,7 @@ impl Instruction for ImageIns {
                     if let Some(var) = env.stack.pop() {
                         if let Some(dref) = var.try_data_or_func() {
                             if let Some(image) = graph.get_mut_stof_data::<Image>(&dref) {
-                                match bright_var.val.read().deref() {
+                                match bright_var.read().deref() {
                                     Val::Num(bright) => {
                                         image.brighten(bright.int() as i32);
                                     },
@@ -1041,7 +1041,7 @@ impl Instruction for ImageIns {
 
             Self::FromBlob => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Blob(blob) => {
                             match Image::from_bytes(blob.to_vec()) {
                                 Ok(image) => {

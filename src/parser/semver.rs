@@ -37,7 +37,7 @@ pub fn parse_semver(input: &str) -> IResult<&str, Val, StofParseError> {
 pub fn parse_semver_basic(input: &str) -> IResult<&str, Val, StofParseError> {
     map(
         parse_vers,
-        |vers| Val::Ver(vers.0, vers.1, vers.2, None, None)
+        |vers| Val::version(vers.0, vers.1, vers.2, None, None)
     ).parse(input)
 }
 pub fn parse_semver_release(input: &str) -> IResult<&str, Val, StofParseError> {
@@ -46,7 +46,7 @@ pub fn parse_semver_release(input: &str) -> IResult<&str, Val, StofParseError> {
             parse_vers,
             parse_ver_release,
         ),
-        |(vers, rel)| Val::Ver(vers.0, vers.1, vers.2, Some(ArcStr::from(rel)), None)
+        |(vers, rel)| Val::version(vers.0, vers.1, vers.2, Some(ArcStr::from(rel)), None)
     ).parse(input)
 }
 pub fn parse_semver_build(input: &str) -> IResult<&str, Val, StofParseError> {
@@ -55,7 +55,7 @@ pub fn parse_semver_build(input: &str) -> IResult<&str, Val, StofParseError> {
             parse_vers,
             parse_ver_build,
         ),
-        |(vers, build)| Val::Ver(vers.0, vers.1, vers.2, None, Some(ArcStr::from(build)))
+        |(vers, build)| Val::version(vers.0, vers.1, vers.2, None, Some(ArcStr::from(build)))
     ).parse(input)
 }
 pub fn parse_semver_full(input: &str) -> IResult<&str, Val, StofParseError> {
@@ -65,7 +65,7 @@ pub fn parse_semver_full(input: &str) -> IResult<&str, Val, StofParseError> {
             parse_ver_release,
             parse_ver_build,
         ),
-        |(vers, rel, build)| Val::Ver(vers.0, vers.1, vers.2, Some(ArcStr::from(rel)), Some(ArcStr::from(build)))
+        |(vers, rel, build)| Val::version(vers.0, vers.1, vers.2, Some(ArcStr::from(rel)), Some(ArcStr::from(build)))
     ).parse(input)
 }
 fn parse_vers(input: &str) -> IResult<&str, (i32, i32, i32), StofParseError> {

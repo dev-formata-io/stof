@@ -172,7 +172,7 @@ The public key (`age1...`) for an identity (`Data<Age>`, or its secret key as a 
 
 /// An Age identity from a value: a `Data<Age>`, or the secret key as a string (`AGE-SECRET-KEY-1...`).
 fn age_identity(graph: &Graph, var: &Variable) -> Result<Option<age::x25519::Identity>, Error> {
-    if let Val::Str(secret) = &*var.val.read() {
+    if let Val::Str(secret) = &*var.read() {
         return age::x25519::Identity::from_str(secret.trim()).map(Some)
             .map_err(|_| Error::Custom("an Age secret key is a string that starts with AGE-SECRET-KEY-1 (or a Data<Age> from Age::generate)".into()));
     }
@@ -243,7 +243,7 @@ impl Instruction for AgeIns {
                                         let id = age_identity(graph, &age_data_var)?;
                                         if let Some(id) = id {
                                             let mut context = env.self_ptr();
-                                            match context_var.val.read().deref() {
+                                            match context_var.read().deref() {
                                                 Val::Str(path) => {
                                                     let mut ctx = None;
                                                     if path.starts_with(SELF_STR_KEYWORD.as_str()) || path.starts_with(SUPER_STR_KEYWORD.as_str()) {
@@ -274,7 +274,7 @@ impl Instruction for AgeIns {
                                             }
                                             
                                             let mut format = "stof".to_string();
-                                            match format_var.val.read().deref() {
+                                            match format_var.read().deref() {
                                                 Val::Str(fmt) => {
                                                     format = fmt.to_string();
                                                 },
@@ -285,7 +285,7 @@ impl Instruction for AgeIns {
                                                 }
                                             }
 
-                                            let profile = match profile_var.val.read().to_string().as_str() {
+                                            let profile = match profile_var.read().to_string().as_str() {
                                                 "test" => Profile::test(),
                                                 "prod" => Profile::prod(),
                                                 "prod_docs" => Profile::docs(false),
@@ -294,7 +294,7 @@ impl Instruction for AgeIns {
                                                 _ => Profile::default(),
                                             };
 
-                                            match encrypted_bin_var.val.read().deref() {
+                                            match encrypted_bin_var.read().deref() {
                                                 Val::Blob(bytes) => {
                                                     if let Err(error) = graph.age_decrypt_import(&format, bytes.clone(), Some(context), &id, Some(profile)) {
                                                         if error == Error::AgeNoMatchingKeys {
@@ -328,7 +328,7 @@ impl Instruction for AgeIns {
                             if let Some(encrypted_bin_var) = env.stack.pop() {
                                 if let Some(pass_var) = env.stack.pop() {
                                     let mut context = env.self_ptr();
-                                    match context_var.val.read().deref() {
+                                    match context_var.read().deref() {
                                         Val::Str(path) => {
                                             let mut ctx = None;
                                             if path.starts_with(SELF_STR_KEYWORD.as_str()) || path.starts_with(SUPER_STR_KEYWORD.as_str()) {
@@ -359,7 +359,7 @@ impl Instruction for AgeIns {
                                     }
                                     
                                     let mut format = "stof".to_string();
-                                    match format_var.val.read().deref() {
+                                    match format_var.read().deref() {
                                         Val::Str(fmt) => {
                                             format = fmt.to_string();
                                         },
@@ -370,7 +370,7 @@ impl Instruction for AgeIns {
                                         }
                                     }
 
-                                    let profile = match profile_var.val.read().to_string().as_str() {
+                                    let profile = match profile_var.read().to_string().as_str() {
                                         "test" => Profile::test(),
                                         "prod" => Profile::prod(),
                                         "prod_docs" => Profile::docs(false),
@@ -379,8 +379,8 @@ impl Instruction for AgeIns {
                                         _ => Profile::default(),
                                     };
 
-                                    let passphrase = pass_var.val.read().to_string();
-                                    match encrypted_bin_var.val.read().deref() {
+                                    let passphrase = pass_var.read().to_string();
+                                    match encrypted_bin_var.read().deref() {
                                         Val::Blob(bytes) => {
                                             let passphrase = SecretString::from(passphrase);
                                             let identity = age::scrypt::Identity::new(passphrase);
@@ -412,7 +412,7 @@ impl Instruction for AgeIns {
                     if let Some(format_var) = env.stack.pop() {
                         if let Some(recipients_var) = env.stack.pop() {
                             let mut format = "stof".to_string();
-                            match format_var.val.read().deref() {
+                            match format_var.read().deref() {
                                 Val::Str(fmt) => {
                                     format = fmt.to_string();
                                 },
@@ -424,7 +424,7 @@ impl Instruction for AgeIns {
                             }
 
                             let mut ctx = None;
-                            match context_var.val.read().deref() {
+                            match context_var.read().deref() {
                                 Val::Obj(nref) => {
                                     ctx = Some(nref.clone());
                                 },
@@ -436,7 +436,7 @@ impl Instruction for AgeIns {
                             }
 
                             let mut recipients = vec![];
-                            match recipients_var.val.read().deref() {
+                            match recipients_var.read().deref() {
                                 Val::Str(pubkey) => {
                                     recipients.push(age::x25519::Recipient::from_str(pubkey.as_str()).map_err(|error| Error::StdBlobify(format!("invalid age public key '{pubkey}': {error}")))?);
                                 },
@@ -446,13 +446,13 @@ impl Instruction for AgeIns {
                                     }
                                 },
                                 Val::List(vals) => {
-                                    for val in vals {
+                                    for val in vals.iter() {
                                         match val.read().deref() {
                                             Val::Str(pubkey) => {
                                                 recipients.push(age::x25519::Recipient::from_str(pubkey.as_str()).map_err(|error| Error::StdBlobify(format!("invalid age public key '{pubkey}': {error}")))?);
                                             },
                                             Val::Data(dref) => {
-                                                if let Some(identity) = graph.get_stof_data::<AgeIdentity>(dref) {
+                                                if let Some(identity) = graph.get_stof_data::<AgeIdentity>(&dref) {
                                                     recipients.push(identity.id.to_public());
                                                 }
                                             },
@@ -481,7 +481,7 @@ impl Instruction for AgeIns {
                     if let Some(format_var) = env.stack.pop() {
                         if let Some(pass_var) = env.stack.pop() {
                             let mut format = "stof".to_string();
-                            match format_var.val.read().deref() {
+                            match format_var.read().deref() {
                                 Val::Str(fmt) => {
                                     format = fmt.to_string();
                                 },
@@ -493,7 +493,7 @@ impl Instruction for AgeIns {
                             }
 
                             let mut ctx = None;
-                            match context_var.val.read().deref() {
+                            match context_var.read().deref() {
                                 Val::Obj(nref) => {
                                     ctx = Some(nref.clone());
                                 },
@@ -505,7 +505,7 @@ impl Instruction for AgeIns {
                             }
 
                             let recipient;
-                            match pass_var.val.read().deref() {
+                            match pass_var.read().deref() {
                                 Val::Str(pubkey) => {
                                     let passphrase = SecretString::from(pubkey.to_string());
                                     recipient = age::scrypt::Recipient::new(passphrase);

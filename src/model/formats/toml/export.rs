@@ -14,9 +14,10 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use imbl::Vector;
 use toml::{Table, Value};
-use crate::{model::{Field, Graph, NodeRef, NOEXPORT_FIELD_ATTR}, runtime::{Num, Val, ValRef}};
+use crate::{model::{Field, Graph, NodeRef, NOEXPORT_FIELD_ATTR}, runtime::{Num, Val}};
 
 
 pub(super) fn toml_value_from_node(graph: &Graph, node: &NodeRef) -> Table {
@@ -69,8 +70,8 @@ pub(super) fn toml_value(graph: &Graph, val: Val) -> Option<Value> {
         },
         Val::Fn(_dref) => None,
         Val::Data(_dref) => None,
-        Val::List(vals) => Some(value_from_array(graph, vals)),
-        Val::Tup(vals) => Some(value_from_array(graph, vals)),
+        Val::List(vals) => Some(value_from_array(graph, *vals)),
+        Val::Tup(vals) => Some(value_from_array(graph, *vals)),
         Val::Ver(..) => Some(Value::String(val.to_string())),
         Val::Set(vals) => Some(value_from_array(graph, vals.into_iter().collect())),
         Val::Obj(nref) => {
@@ -90,7 +91,7 @@ pub(super) fn toml_value(graph: &Graph, val: Val) -> Option<Value> {
     }
 }
 
-fn value_from_array(graph: &Graph, vals: Vector<ValRef<Val>>) -> Value {
+fn value_from_array(graph: &Graph, vals: Vector<Item>) -> Value {
     let mut results: Vec<Value> = Vec::new();
     for val in vals {
         if let Some(value) = toml_value(graph, val.read().clone()) {

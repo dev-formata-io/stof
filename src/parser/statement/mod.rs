@@ -16,7 +16,8 @@
 
 use std::sync::Arc;
 use imbl::{vector, Vector};
-use nom::{branch::alt, combinator::map, bytes::complete::tag, character::complete::{char, multispace0}, combinator::{opt, value}, multi::fold_many0, sequence::{delimited, pair, preceded, terminated}, IResult, Parser};
+use nom::{branch::alt, combinator::map, character::complete::{char, multispace0}, combinator::{opt, value}, multi::fold_many0, sequence::{delimited, pair, preceded, terminated}, IResult, Parser};
+use crate::parser::ident::keyword;
 use crate::{parser::{source, doc::{StofParseError, err_fail, note_statement_error}, expr::expr, statement::{assign::assign, declare::{declare_statement, declare_using_var}, forin::for_in_loop, fors::for_loop, ifs::if_statement, switch::switch_statement, trycatch::try_catch_statement, whiles::{break_statement, continue_statement, loop_statement, while_statement}}, whitespace::whitespace}, runtime::{instruction::{Instruction, Instructions}, instructions::{empty::EmptyIns, ret::RetIns, Base, POP_STACK, POP_SYMBOL_SCOPE, PUSH_SYMBOL_SCOPE, SUSPEND}, Type}};
 
 pub mod declare;
@@ -162,8 +163,8 @@ fn with_marker<'a>(start: &'a str, res: IResult<&'a str, Vector<Arc<dyn Instruct
 fn return_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
     let (input, _) = whitespace(input)?;
     let (input, res) = alt((
-        value(Arc::new(RetIns { expr: None }) as Arc<dyn Instruction>, terminated(tag("return"), preceded(multispace0, char(';')))),
-        map(delimited(tag("return"), expr, preceded(multispace0, char(';'))), |expr| Arc::new(RetIns { expr: Some(expr) }) as Arc<dyn Instruction>)
+        value(Arc::new(RetIns { expr: None }) as Arc<dyn Instruction>, terminated(keyword("return"), preceded(multispace0, char(';')))),
+        map(delimited(keyword("return"), expr, preceded(multispace0, char(';'))), |expr| Arc::new(RetIns { expr: Some(expr) }) as Arc<dyn Instruction>)
     )).parse(input)?;
     Ok((input, vector![res]))
 }
@@ -193,7 +194,7 @@ fn expr_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, St
 /// Async block statement.
 fn async_block(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
     let (input, _) = whitespace(input)?;
-    let (input, ins) = preceded(tag("async"), alt((
+    let (input, ins) = preceded(keyword("async"), alt((
         block,
         statement
     ))).parse(input)?;

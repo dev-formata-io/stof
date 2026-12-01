@@ -14,12 +14,13 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use std::sync::Arc;
 use arcstr::{literal, ArcStr};
 use bytes::Bytes;
 use imbl::{vector, OrdMap};
 use serde::{Deserialize, Serialize};
-use crate::{model::{pdf::pdf::Pdf, Graph, LibFunc, Param}, runtime::{instruction::{Instruction, Instructions}, proc::ProcEnv, Error, Type, Val, ValRef, Variable}};
+use crate::{model::{pdf::pdf::Pdf, Graph, LibFunc, Param}, runtime::{instruction::{Instruction, Instructions}, proc::ProcEnv, Error, Type, Val, Variable}};
 
 const PDF_LIB: ArcStr = literal!("Pdf");
 
@@ -108,17 +109,17 @@ impl Instruction for PdfIns {
                             for image in pdf.extract_images() {
                                 let mut map = OrdMap::default();
 
-                                map.insert(ValRef::new(Val::Str("content".into())), ValRef::new(Val::Blob(Bytes::copy_from_slice(image.content))));
-                                map.insert(ValRef::new(Val::Str("id".into())), ValRef::new(Val::Tup(vector![ValRef::new(Val::from(image.id.0)), ValRef::new(Val::from(image.id.1))])));
-                                map.insert(ValRef::new(Val::Str("width".into())), ValRef::new(Val::from(image.width)));
-                                map.insert(ValRef::new(Val::Str("height".into())), ValRef::new(Val::from(image.height)));
+                                map.insert(Item::new(Val::Str("content".into())), Item::new(Val::Blob(Bytes::copy_from_slice(image.content))));
+                                map.insert(Item::new(Val::Str("id".into())), Item::new(Val::Tup(Box::new(vector![Item::new(Val::from(image.id.0)), Item::new(Val::from(image.id.1))]))));
+                                map.insert(Item::new(Val::Str("width".into())), Item::new(Val::from(image.width)));
+                                map.insert(Item::new(Val::Str("height".into())), Item::new(Val::from(image.height)));
                                 if let Some(color_space) = image.color_space {
-                                    map.insert(ValRef::new(Val::Str("color_space".into())), ValRef::new(Val::from(color_space.as_str())));
+                                    map.insert(Item::new(Val::Str("color_space".into())), Item::new(Val::from(color_space.as_str())));
                                 }
 
-                                list.push_back(ValRef::new(Val::Map(map)));
+                                list.push_back(Item::new(Val::Map(map)));
                             }
-                            env.stack.push(Variable::val(Val::List(list)));
+                            env.stack.push(Variable::val(Val::List(Box::new(list))));
                             return Ok(None);
                         }
                     }

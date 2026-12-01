@@ -44,7 +44,7 @@ fn encode_node(graph: &Graph, node: &NodeRef, results: &mut Vec<String>, path: &
             if let Some(field) = graph.get_stof_data::<Field>(dref) {
                 if !field.attributes.contains_key(NOEXPORT_FIELD_ATTR.as_str()) {
                     // could still be objects... just not child object fields (unles you create another reference...)
-                    encode_field_value(graph, field.value.val.read().clone(), &name, results, path);
+                    encode_field_value(graph, field.value.get(), &name, results, path);
                 }
             }
         }

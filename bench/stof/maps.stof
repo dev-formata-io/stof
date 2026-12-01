@@ -1,0 +1,7 @@
+#[main] fn main() -> int {
+    const m = map();
+    for (let i = 0; i < 200000; i += 1) { m.insert(`k${i}`, i); }
+    let total = 0;
+    for (let i = 0; i < 200000; i += 1) { total += m.get(`k${i}`); }
+    return total;
+}

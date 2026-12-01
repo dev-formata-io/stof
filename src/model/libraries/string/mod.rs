@@ -14,13 +14,14 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use std::{ops::{Deref, DerefMut}, sync::Arc};
 use arcstr::{literal, ArcStr};
 use imbl::{Vector, vector};
 use lazy_static::lazy_static;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use crate::{model::{Graph, string::ops::{str_at, str_contains, str_ends_with, str_find_matches, str_first, str_index_of, str_last, str_len, str_lower, str_matches, str_push, str_replace, str_split, str_starts_with, str_substr, str_trim, str_trim_end, str_trim_start, str_upper, str_chars, str_char_len, str_char_at, str_char_index_of, str_char_substring}}, runtime::{Error, Num, Val, ValRef, Variable, instruction::{Instruction, Instructions}, memory, proc::ProcEnv}};
+use crate::{model::{Graph, string::ops::{str_at, str_contains, str_ends_with, str_find_matches, str_first, str_index_of, str_last, str_len, str_lower, str_matches, str_push, str_replace, str_split, str_starts_with, str_substr, str_trim, str_trim_end, str_trim_start, str_upper, str_chars, str_char_len, str_char_at, str_char_index_of, str_char_substring}}, runtime::{Error, Num, Val, Variable, instruction::{Instruction, Instructions}, memory, proc::ProcEnv}};
 
 mod ops;
 
@@ -32,6 +33,7 @@ pub(self) const STR_LIB: ArcStr = literal!("Str");
 pub fn insert_string_lib(graph: &mut Graph) {
     graph.insert_libfunc(str_len());
     graph.insert_libfunc(str_at());
+    graph.insert_libfunc(super::renamed(str_at(), "get", "# Str::get(val: str, index: int) -> str\nThe character at a byte index (`text[i]` calls this): the same as `at`, which a `for` loop calls.\n```rust\nassert_eq('hello'[1], 'e'); // Str::get('hello', 1)\n```"));
     graph.insert_libfunc(str_first());
     graph.insert_libfunc(str_last());
     graph.insert_libfunc(str_starts_with());
@@ -123,7 +125,7 @@ impl Instruction for StrIns {
         match self {
             Self::Len => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(str) => {
                             env.stack.push(Variable::val(Val::Num(Num::Int(str.len() as i64))));
                             return Ok(None);
@@ -134,11 +136,11 @@ impl Instruction for StrIns {
                 Err(Error::StrLen)
             },
             Self::At => {
-                if let Some(index_var) = env.stack.pop() {
+                if let Some(mut index_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        if let Some(num) = index_var.val.write().try_num() {
+                        if let Some(num) = index_var.write().try_num() {
                             let mut index = num.int() as usize;
-                            match var.val.read().deref() {
+                            match var.read().deref() {
                                 Val::Str(str) => {
                                     // byte offsets, like len and index_of; an offset inside a character gives that character
                                     if str.is_empty() {
@@ -162,7 +164,7 @@ impl Instruction for StrIns {
             },
             Self::First => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(str) => {
                             let char;
                             if str.len() < 1 {
@@ -180,7 +182,7 @@ impl Instruction for StrIns {
             },
             Self::Last => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(str) => {
                             let char;
                             if str.len() < 1 {
@@ -199,9 +201,9 @@ impl Instruction for StrIns {
             Self::StartsWith => {
                 if let Some(test_val) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match test_val.val.read().deref() {
+                        match test_val.read().deref() {
                             Val::Str(test) => {
-                                match var.val.read().deref() {
+                                match var.read().deref() {
                                     Val::Str(str) => {
                                         let val = str.starts_with(test.as_str());
                                         env.stack.push(Variable::val(Val::Bool(val)));
@@ -219,9 +221,9 @@ impl Instruction for StrIns {
             Self::EndsWith => {
                 if let Some(test_val) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match test_val.val.read().deref() {
+                        match test_val.read().deref() {
                             Val::Str(test) => {
-                                match var.val.read().deref() {
+                                match var.read().deref() {
                                     Val::Str(str) => {
                                         let val = str.ends_with(test.as_str());
                                         env.stack.push(Variable::val(Val::Bool(val)));
@@ -238,11 +240,11 @@ impl Instruction for StrIns {
             },
             Self::Push => {
                 if let Some(to_push) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
+                    if let Some(mut var) = env.stack.pop() {
                         let mut push = false;
-                        match to_push.val.read().deref() {
+                        match to_push.read().deref() {
                             Val::Str(to_push) => {
-                                match var.val.write().deref_mut() {
+                                match var.write().deref_mut() {
                                     Val::Str(val) => {
                                         *val = ArcStr::from(format!("{val}{to_push}"));
                                         push = true;
@@ -262,9 +264,9 @@ impl Instruction for StrIns {
             Self::Contains => {
                 if let Some(test_val) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match test_val.val.read().deref() {
+                        match test_val.read().deref() {
                             Val::Str(test) => {
-                                match var.val.read().deref() {
+                                match var.read().deref() {
                                     Val::Str(str) => {
                                         let val = str.contains(test.as_str());
                                         env.stack.push(Variable::val(Val::Bool(val)));
@@ -282,9 +284,9 @@ impl Instruction for StrIns {
             Self::IndexOf => {
                 if let Some(test_val) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match test_val.val.read().deref() {
+                        match test_val.read().deref() {
                             Val::Str(test) => {
-                                match var.val.read().deref() {
+                                match var.read().deref() {
                                     Val::Str(str) => {
                                         let val = str.find(test.as_str());
                                         if let Some(val) = val {
@@ -307,11 +309,11 @@ impl Instruction for StrIns {
                 if let Some(replace_var) = env.stack.pop() {
                     if let Some(find_var) = env.stack.pop() {
                         if let Some(var) = env.stack.pop() {
-                            match replace_var.val.read().deref() {
+                            match replace_var.read().deref() {
                                 Val::Str(replace_with) => {
-                                    match find_var.val.read().deref() {
+                                    match find_var.read().deref() {
                                         Val::Str(find) => {
-                                            match var.val.read().deref() {
+                                            match var.read().deref() {
                                                 Val::Str(val) => {
                                                     if replace_with.len() > find.len() {
                                                         // the result can be many times the input: check its size first
@@ -341,9 +343,9 @@ impl Instruction for StrIns {
             Self::Split => {
                 if let Some(split_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match split_var.val.read().deref() {
+                        match split_var.read().deref() {
                             Val::Str(split) => {
-                                match var.val.read().deref() {
+                                match var.read().deref() {
                                     Val::Str(str) => {
                                         // each piece is a list element: check how many there can be first
                                         let most = if split.is_empty() { str.len() + 2 } else { str.len() / split.len() + 1 };
@@ -352,9 +354,9 @@ impl Instruction for StrIns {
                                             memory::check_elements(env.max_memory, count, memory::ELEMENT_COST)?;
                                         }
                                         let list = str.split(split.as_str())
-                                            .map(|v| ValRef::new(Val::Str(ArcStr::from(v))))
-                                            .collect::<Vector<ValRef<Val>>>();
-                                        env.stack.push(Variable::val(Val::List(list)));
+                                            .map(|v| Item::new(Val::Str(ArcStr::from(v))))
+                                            .collect::<Vector<Item>>();
+                                        env.stack.push(Variable::val(Val::List(Box::new(list))));
                                         return Ok(None);
                                     },
                                     _ => {}
@@ -368,7 +370,7 @@ impl Instruction for StrIns {
             },
             Self::Upper => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(str) => {
                             env.stack.push(Variable::val(Val::Str(ArcStr::from(str.to_uppercase()))));
                             return Ok(None);
@@ -380,7 +382,7 @@ impl Instruction for StrIns {
             },
             Self::Lower => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(str) => {
                             env.stack.push(Variable::val(Val::Str(ArcStr::from(str.to_lowercase()))));
                             return Ok(None);
@@ -392,7 +394,7 @@ impl Instruction for StrIns {
             },
             Self::Trim => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(str) => {
                             env.stack.push(Variable::val(Val::Str(ArcStr::from(str.trim()))));
                             return Ok(None);
@@ -403,8 +405,8 @@ impl Instruction for StrIns {
                 Err(Error::StrTrim)
             },
             Self::TrimStart => {
-                if let Some(var) = env.stack.pop() {
-                    match var.val.write().deref_mut() {
+                if let Some(mut var) = env.stack.pop() {
+                    match var.write().deref_mut() {
                         Val::Str(str) => {
                             env.stack.push(Variable::val(Val::Str(ArcStr::from(str.trim_start()))));
                             return Ok(None);
@@ -416,7 +418,7 @@ impl Instruction for StrIns {
             },
             Self::TrimEnd => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(str) => {
                             env.stack.push(Variable::val(Val::Str(ArcStr::from(str.trim_end()))));
                             return Ok(None);
@@ -430,8 +432,8 @@ impl Instruction for StrIns {
                 let text = pop_str(env, "chars")?;
                 let count = text.chars().count();
                 memory::check_elements(env.max_memory, count, memory::ELEMENT_COST)?;
-                let list = text.chars().map(|c| ValRef::new(Val::Str(String::from(c).into()))).collect::<Vector<ValRef<Val>>>();
-                env.stack.push(Variable::val(Val::List(list)));
+                let list = text.chars().map(|c| Item::new(Val::Str(String::from(c).into()))).collect::<Vector<Item>>();
+                env.stack.push(Variable::val(Val::List(Box::new(list))));
                 Ok(None)
             },
             Self::CharLen => {
@@ -475,11 +477,11 @@ impl Instruction for StrIns {
                 if let Some(end_var) = env.stack.pop() {
                     if let Some(start_var) = env.stack.pop() {
                         if let Some(var) = env.stack.pop() {
-                            match end_var.val.read().deref() {
+                            match end_var.read().deref() {
                                 Val::Num(end) => {
-                                    match start_var.val.read().deref() {
+                                    match start_var.read().deref() {
                                         Val::Num(start) => {
-                                            match var.val.read().deref() {
+                                            match var.read().deref() {
                                                 Val::Str(val) => {
                                                     let start = start.int();
                                                     let end = end.int();
@@ -521,9 +523,9 @@ impl Instruction for StrIns {
             Self::IsMatch => {
                 if let Some(matches_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match var.val.read().deref() {
+                        match var.read().deref() {
                             Val::Str(val) => {
-                                match matches_var.val.read().deref() {
+                                match matches_var.read().deref() {
                                     Val::Str(matches) => {
                                         if let Ok(regex) = Regex::new(&matches) {
                                             env.stack.push(Variable::val(Val::Bool(regex.is_match(&val))));
@@ -546,21 +548,21 @@ impl Instruction for StrIns {
             Self::FindAll => {
                 if let Some(regex) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match var.val.read().deref() {
+                        match var.read().deref() {
                             Val::Str(val) => {
-                                match regex.val.read().deref() {
+                                match regex.read().deref() {
                                     Val::Str(regex) => {
                                         if let Ok(regex) = Regex::new(&regex) {
                                             let mut list = vector![];
                                             for re_match in regex.find_iter(&val) {
                                                 let tup = vector![
-                                                    ValRef::new(Val::Str(re_match.as_str().into())),
-                                                    ValRef::new(Val::Num(Num::Int(re_match.start() as i64))),
-                                                    ValRef::new(Val::Num(Num::Int(re_match.end() as i64))),
+                                                    Item::new(Val::Str(re_match.as_str().into())),
+                                                    Item::new(Val::Num(Num::Int(re_match.start() as i64))),
+                                                    Item::new(Val::Num(Num::Int(re_match.end() as i64))),
                                                 ];
-                                                list.push_back(ValRef::new(Val::Tup(tup)));
+                                                list.push_back(Item::new(Val::Tup(Box::new(tup))));
                                             }
-                                            env.stack.push(Variable::val(Val::List(list)));
+                                            env.stack.push(Variable::val(Val::List(Box::new(list))));
                                             return Ok(None);
                                         } else {
                                             return Err(Error::StrRegexFail);
@@ -592,7 +594,7 @@ fn floor_char_boundary(text: &str, offset: usize) -> usize {
 /// The string argument of a `char_` function (popped from the stack).
 fn pop_str(env: &mut ProcEnv, name: &str) -> Result<ArcStr, Error> {
     if let Some(var) = env.stack.pop() {
-        if let Val::Str(text) = var.val.read().deref() { return Ok(text.clone()); }
+        if let Val::Str(text) = var.read().deref() { return Ok(text.clone()); }
     }
     Err(Error::Custom(format!("Str.{name}: expected a string").into()))
 }
@@ -600,7 +602,7 @@ fn pop_str(env: &mut ProcEnv, name: &str) -> Result<ArcStr, Error> {
 /// An int argument of a `char_` function (popped from the stack).
 fn pop_int(env: &mut ProcEnv, name: &str) -> Result<i64, Error> {
     if let Some(var) = env.stack.pop() {
-        if let Val::Num(num) = var.val.read().deref() { return Ok(num.int()); }
+        if let Val::Num(num) = var.read().deref() { return Ok(num.int()); }
     }
     Err(Error::Custom(format!("Str.{name}: expected an int index").into()))
 }

@@ -143,7 +143,7 @@ impl Instruction for JsLibFuncIns {
                                     // arguments are on the stack in order (last on top)
                                     let mut args: Vec<JsValue> = Vec::with_capacity(*arg_count);
                                     for _ in 0..*arg_count {
-                                        if let Some(var) = env.stack.pop() { args.push(var.val.read().clone().into()); }
+                                        if let Some(var) = env.stack.pop() { args.push(var.get().into()); }
                                     }
                                     args.reverse();
                                     if let Some(scopes) = &fetch_scopes {
@@ -235,7 +235,7 @@ impl Instruction for JsLibFuncIns {
                 if rejected.read().truthy() {
                     if let Some(error) = env.stack.pop() {
                         let mut instructions = Instructions::default();
-                        instructions.push(Arc::new(Base::Literal(error.val.read().clone())));
+                        instructions.push(Arc::new(Base::Literal(error.get())));
                         instructions.push(THROW.clone());
                         return Ok(Some(instructions));
                     }

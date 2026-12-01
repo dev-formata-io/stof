@@ -217,7 +217,7 @@ mod tests {
 
         // nesting deeper than the limit is an error, not a stack overflow
         let mut val = crate::runtime::Val::Null;
-        for _ in 0..200 { val = crate::runtime::Val::List(Vector::from(vec![crate::runtime::ValRef::new(val)])); }
+        for _ in 0..200 { val = crate::runtime::Val::List(Box::new(Vector::from(vec![crate::runtime::Item::new(val)]))); }
         let bytes = bincode::serialize(&val).unwrap();
         assert!(bincode_deserialize::<crate::runtime::Val>(&bytes).is_err());
 

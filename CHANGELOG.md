@@ -1,9 +1,291 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
+
+### Performance: instructions run in frames
+
+A process ran its instructions from a queue: each one moved into a history as it ran, an instruction that expands
+(a block, `a + b`, an `if`, a call) pushed its parts onto the front every time it ran, and a loop copied its test and
+body back in on every iteration. Jumps (`break`, `continue`, `return`, a caught error) scanned for their tag.
+
+- **Frames:** a process now runs a stack of frames, each a list and a position in it. An expansion runs as a frame
+  on top, a loop goes back by moving its frame's position, and a jump moves forward to its tag (in the frames it's
+  in), with each frame remembering where its jumps land.
+- **Flattened once:** instructions that always expand the same way (blocks, operators, `if`, `return`, `??`) are
+  replaced by their parts when a frame is made, so they don't expand as they run. A function's body is flattened on
+  its first call and shared by every call after, so a call no longer copies it.
+- **One instruction for an op with a simple right value:** `x * 2` or `total + step` (a literal, or a local
+  variable) runs the op with that value directly, instead of putting it on the stack first (`Base::BinaryLit`,
+  `Base::BinaryVar`; a name that isn't a local variable loads as before).
+- **Paths from self or a local variable** (`self.count`, `user.name`) are looked up without splitting the path and
+  joining the rest again; **a loop's test** is one instruction (`Base::CtrlLoopTest`); and **a comparison reads a
+  local variable as it is** (`i < n`, `Base::LoadShared`) instead of copying it first.
+- **Calls do less:** a call starts and ends in one step each (`Base::EnterCall`, `Base::ExitCall`, in place of a
+  function literal, `Dup`, `PushCall`, `PushReturn`, and `PopCall`, `PopReturn`), puts its stacks back in one step
+  (`Base::PopUntil`), and binds its parameters with instructions made once per function (`Func::binds`).
+- **Measured** (`bench/`, before and after, alternating runs): a numeric loop 2.2 times faster, recursive calls 1.9,
+  field access 1.7, closures 1.6, lists 1.5, method calls 1.5, library-heavy work (maps, sort, strings) 1.2 to 1.3,
+  and a Limitr `allow()` 1.2. Every test passes unchanged except where behavior changed on purpose (below), plus new
+  ones for jumps in shared, recursive code, every op with a literal or variable on the right, paths from self and
+  local variables, and `using` values when returning from inside a loop.
+- **Rust:** `Instructions` has `frames` (and `entry`, `markers`) instead of `executed`; `back_to` returns whether it
+  found the tag, and `kill_back_to` is gone. `Instruction` has `expand_static` (default none), and `Func` has `flat`
+  and `param_binds` fields (made with `Func::new`, or `..Default::default()`). New: `instruction::flatten`;
+  `Base::Run`, `BinaryLit`, `BinaryVar`, `CtrlLoopTest`, `LoadShared`, `AssignOp`, `EnterCall`, `ExitCall`, and
+  `PopUntil` (at the end of `Base`, so BSTF is unchanged); `Variable::unshared`; `Func::binds`; and each op's `_val`
+  form on `Variable` (Ex. `add_val`), taking the right value as a `Val`.
+
+### Performance: smaller values
+
+- **A value (`Val`) is 40 bytes instead of 96:** the large or rare kinds keep their contents in a box (a list's or
+  tuple's items, a version's parts, a promise's type, a prompt), so they no longer set the size of every value on the
+  stack, in a variable, or in a list. Tested in Rust (`val_stays_small`). Measured against the frames work above:
+  neutral to slightly faster everywhere, lists included (the box costs one more allocation per new list).
+- **BSTF from 0.12 still loads:** a document compiled by Stof 0.12.0 (`formats/compat-0.12.bstf`, with every kind of
+  value, a typed field, nested objects, and functions) is loaded and run by the tests, so a compiled document keeps
+  working through this redesign. A box is written as its contents, so BSTF doesn't change.
+- **Rust:** `Val::List(Box<Vector<..>>)`, `Val::Tup(Box<Vector<..>>)`, `Val::Ver(Box<SemVer>)` (`SemVer` is the
+  tuple of five parts it held), `Val::Promise(SId, Box<Type>)`, and `Val::Prompt(Box<Prompt>)`. Make a version with
+  `Val::version(major, minor, patch, release, build)`, and a list with `Val::List(Box::new(items))` (or
+  `items.into()`). Iterate a list's items with `items.iter()`.
+- **A variable (`Variable`) is 32 bytes instead of 96:** its declared type is shared (`vtype: Option<Arc<Type>>`), so
+  a typed declaration, a typed parameter, or a `for` loop's index takes the instruction's type instead of copying it.
+  Tested in Rust (`variable_stays_small`). `Base::DeclareVar` and `DeclareConstVar` hold an `Arc<Type>`, written as
+  the type, so BSTF doesn't change.
+- **Plain values are held in place:** a number, string, bool, version, or object or function reference that only one
+  variable holds is kept in the variable itself, not in a shared, locked cell, so loading a local, an op's result,
+  a literal, and a comparison allocate nothing. A value others can hold still gets a shared cell: collections, field
+  values, and a variable behind a reference (`&x`), captured by an arrow, or used as a method's receiver (a library
+  function can change it in place, Ex. `s.push(x)`); the variable's value moves into one the first time. Nothing
+  changes in what runs: new tests in `lang/assignment.stof` (references to locals, references as arguments, method
+  receivers, arrows, a plain value that becomes a list, field references, ops on locals) pass on the old runtime
+  and the new one. Measured against the step before: a numeric loop 1.4 times faster, lists 1.2, field access 1.2,
+  strings 1.1 (`Variable` is 56 bytes, holding the value itself, instead of 32 with a pointer to it).
+- **Rust:** a variable's value is a `Cell` (`Inline(Val)` or `Shared(ValRef<Val>)`), written as before, so BSTF
+  doesn't change. `read()` returns a `ValRead` and `write()` a `ValWrite`, which deref to the value either way.
+  New: `Variable::load(by_ref)` (a load that can share the value), `share()` and `into_shared()` (move the value into
+  a shared cell), `is_shared()`, `settled()`, and `SymbolTable::load` and `share`. `cast` and the ops (`add`,
+  `add_val`, ...) take `&mut self`. `Field::new` always puts the value in a shared cell.
+- **Cheaper scopes:** a scope is a short list of variables, searched newest first, that shares each declaration's
+  name with its instruction, instead of a hash map with a new `String` per declaration. Measured against the step
+  before: method calls 1.2 times faster, lists and loops 1.06. Tested with a scope of many variables, shadowing,
+  and an arrow that captures from it (`lang/funcs/scoping.stof`). `SymbolTable::insert` takes `impl Into<ArcStr>`.
+
+### Performance: native calls
+
+A call was about 15 instructions built for it each time it ran (entering the call, the scope, each parameter, self,
+the return check, the stacks to put back, ...), several allocations, and its arguments flattened again on every call.
+
+- **One step to start a call:** after its arguments, `CallIns` enters the call (the call stack, sealed parts, the
+  return tag), pushes the function's scope, binds the parameters, pushes `self`, and records what the call's end puts
+  back (`proc::CallRecord`: its try, loop, and scope depths, and whether it pushed `self`). The function's body and
+  its epilogue (the return tag, the return check and cast, and putting the stacks back) run as frames, both made once
+  per function and shared by every call (`Func::epilogue`).
+- **Nothing is cached about which function a call finds, or its `self`:** each call still finds them, so the same
+  call site can reach a different function or object each time. A call's arguments are flattened once per call
+  site (they never change). A catch drops the records of the calls an error unwound, with the rest of their state.
+- **The old expansion stays for what a native call doesn't cover:** async calls (spawned with their expansion), and
+  calls that use a parameter's default (it runs inside the function before `self` is pushed).
+- **Flattening skips lists with nothing to flatten:** a frame made from an expansion no longer copies it.
+- **Measured** against the step before: recursive calls 1.4 to 1.5 times faster, method calls 1.1, a Limitr
+  `allow()` 1.1 (other benchmarks the same). Tested in a new `lang/funcs/calls.stof` (errors unwinding calls from
+  inside loops, returns from loops several calls deep, calls that find a different function each time, functions
+  made at runtime, calls in async code, defaults and return types) and a Rust test of the call depth limit, all
+  passing on the runtime before too; `stof run` and `stof test` print the same as before (error frames, call
+  stacks, traces).
+- **Rust:** new `CallIns`, `CallRecord` (`ProcEnv::call_records`), `Func::epilogue`, `Func::body_code`, and
+  `instructions::CALL_RETURN_TAG`; `Base::FinishScopes` and `FinishSelf` (at the end of `Base`); `FuncCall` and
+  `Func` have a cache field each (`flat`, `call_end`: `Default::default()` in a literal).
+
+### Performance: library calls
+
+A call to a library function (Ex. `items.push_back(x)`, `m.get(k)`, `s.split(',')`) copied the whole function from
+the graph every time, its docs included, made a cast for each typed parameter and three instructions to put the stacks
+back, split its path (`items.push_back`) into parts and joined them again, and made an instruction for the value it
+was on.
+
+- **Shared, not copied:** the graph keeps each library function as an `Arc<LibCall>`: the function, with the casts and
+  declarations every call to it uses made once. One instruction puts the stacks back.
+- **Each call site works out its path once** (`items.push_back` is the variable `items` and the method `push_back`),
+  alongside its flattened arguments (`FuncCall::site`, a `CallSite`). Which function and library a call finds is
+  still found on every call. A path is checked for `::` only when it has a `:`.
+- **The value a method is on goes straight onto the stack,** cast to the first parameter's type as an argument is,
+  instead of through an instruction made for it.
+- **A cast to the type a value already has** (most casts: arguments, declared variables) only reads the value.
+- **Measured** against the step before: map-heavy code 1.3 times faster, strings 1.4, lists 1.2, and a Limitr
+  `allow()` runs 8% fewer instructions (counted with callgrind: timings on this machine vary too much to show it).
+- **Rust:** `Graph::libfuncs` holds `Arc<LibCall>` (it derefs to the `LibFunc`), `Graph::libfunc` returns
+  `Option<Arc<LibCall>>`, and `remove_libfunc` and `remove_lib` return them. `FuncCall`'s cache field is `site`
+  (`Default::default()` in a literal).
+
+### Changed (Rust): a variable's value is reached through methods
+
+`Variable.val` is private, so how a variable holds its value can change without touching the code that uses it (the
+next steps keep numbers and other plain values out of a shared cell). Nothing changes in what runs.
+
+- **Read and write:** `var.read()` (a read guard), `var.write()` (a write guard; takes `&mut self`), and `var.get()`
+  (a copy of the value), in place of `var.val.read()`, `var.val.write()`, and `var.val.read().clone()`.
+- **The cell itself,** for code that keeps or compares it: `into_cell()` (the value as a `ValRef` to put in a
+  collection), `cell()` (another handle to it), `duplicate_cell(by_ref)` (as a load makes it), `same_cell(&other)`,
+  `would_hold(&item)` and `would_hold_var(&other)` (would it hold itself), and `with_val(val)` (the same variable
+  with a new value in a cell of its own).
+- **stof-cli** reads field values with `get()`, which builds against this and against 0.12.
+
+### Changed: assignment gives a variable a new value
+
+`a = x` gave `a` its new value by writing it into the value `a` held, so anything else holding that value saw the
+change: after `let a = [1]; const b = a; a = [9];`, `b` was `[9]`, and assigning a list parameter (`l = [0]`) changed
+the caller's list. Now assignment works as in most languages:
+
+- **`a = x` gives `a` a new value**; anything that held the old one keeps it (`b` stays `[1]`). This is the same for
+  lists, maps, sets, tuples, and prompts as it always was for numbers and strings, and for fields too.
+- **Declaring and passing share a collection, assigning copies it.** `const b = a`, `let b = a`, and an argument
+  share `a`, so a change in place (`push_back`, `insert`, and `+=`, `-=`, ...) shows wherever it's held, as in
+  Python: `p += 'text'` in a function adds to the caller's prompt. Assigning takes a copy: `b = a`, `self.f = a`
+  (a field that's there, or one the assignment makes, which shared `a` before), and `l[0] = a` (see indexing).
+  `copy(a)` is a copy anywhere. Methods (`push_back`, `insert`, `replace`) store the collection itself.
+- **A reference (`&a`, `&self.x`, `obj.get('x')` by reference) is the same variable or field:** assigning through
+  it changes `a`, as before, and now assigning `a` changes what the reference sees too (after `let r = &n; n = 3;` or
+  `let r = &self.x; self.x = 3;`, `r` was still the old value). A reference to a sealed field is still a copy.
+- **An arrow function and the function it's in share a variable:** an assignment in either is seen by the other, as
+  before.
+- **What was taken before an assignment keeps its value,** for references and arrows too: after
+  `let a = [1]; const b = a; let r = &a; a = [2];`, `r` is `[2]` and `b` is still `[1]` (`b` saw the new list
+  before, when the variable was shared with an arrow or a reference).
+- **A variable can take a value that holds its old one:** `l = [l]` makes `[[1]]` (it was an error, since writing in
+  place would have made the list hold itself), through a reference too (a field's included).
+- **Compiled documents (BSTF)** keep their old compound assignments until they're compiled again (`x += y` now
+  compiles to `Base::AssignOp`).
+- Tested in a new `lang/assignment.stof` (every kind of value, references both ways, arguments, fields, typed
+  variables, constants, arrows, two arrows sharing a variable, captured variables by reference, references to
+  fields both ways, and fields exported after a reference to them), which fails on the old runtime.
+- **Rust:** a variable shared with an arrow or a reference is a `Cell::Boxed` (one box holding its current cell,
+  shared by every holder; `Variable::box_up`, `is_boxed`), in place of the `shared` flag, which is gone. A field
+  referenced from code is boxed too (`Graph::field_ref`); a boxed field is written as any other. `share()`
+  returns the cell (`ValRef<Val>`). `parking_lot` is used with its `arc_lock` feature.
+
+### Changed: indexing is by key, with `get` and `set`
+
+Indexing called `at`, the function a `for` loop calls, so a map or an object was indexed by position (`m[0]` was its
+first entry as a `(key, value)` tuple) and `m['a']` was an error. Indexing and loops are now separate:
+
+- **`x[k]` is `x.get(k)`, and `x[k] = v` is `x.set(k, v)`:** by key for a map (`m['a']`, `m['a'] = 1`), by name for
+  an object (`obj['name']`, `obj['name'] = v`), and by position for a list, tuple, string, blob, prompt, or set
+  (`list[1]`, `list[1] = v`). `&x[k]` is `get` by reference: a reference to an object's field is the field itself.
+- **A `for` loop still uses `len` and `at`** (by position), so an object can define how it's indexed (`fn get(k)` and
+  `fn set(k, v)`) and how it's looped over (`len` and `at`) on its own.
+- **`x[k] = v` assigns, as `a = v` does:** the item gets a new value, so a list given this way is a copy
+  (`l[0] = x; x.push_back(1);` leaves `l[0]` as it was, and `l[0] = l` makes `[[...]]`), where the methods
+  (`push_back`, `insert`, `replace`) share it, as before.
+- **New:** `List.set(list, index, value)` (an index that isn't in the list, past its end or negative, is an error,
+  where `replace` keeps to the list's ends), `Map.set` (`insert`, with the value assigned), and `get` for lists, tuples, strings,
+  blobs, prompts, and sets (the same as their `at`). `x[k] = v` works on a variable, a field, a nested item
+  (`self.items[2][0] = v`), or any expression's value (`f()[0] = v`); what `set` returns isn't kept.
+- **Breaking:** `m[0]` and `obj[0]` are the key `0` and the field `0`, not the first entry: use `m.at(0)` and
+  `obj.at(0)` for an entry by position. Documents compiled to BSTF keep their compiled `at` calls, and run as before.
+- Tested in `lang/assignment.stof` (`index_assignment`, `index_assignment_errors`, `index_by_key`,
+  `objects_define_indexing_and_loops_separately`, `index_by_position`); `libs/obj.stof` takes a field's value by
+  position with `.at(0)`. Limitr's tests (two lines) do the same.
+
+### Changed: a reference to an item is its place in the collection
+
+`&list[i]`, `&tuple[i]`, and `&map[k]` referred to the item's value, so assigning the item (`list[i] = v`) left the
+reference with the old value, and a copy of a list made before a `swap` of its items was changed by the swap. Now a
+reference to an item refers to its place, as a reference to a variable or field does:
+
+- **Both ways:** assigning through the reference puts a new item in its place (`let r = &l[1]; r = 5;` makes `l[1]`
+  5), and assigning the item changes what the reference sees (after `l[1] = 7` or `l.set(1, 7)`, `r` is 7). The
+  same for maps (`m[k] = v`, `m.insert(k, v)`) and tuples.
+- **A place, not a value:** a reference reads what's in its place now (after `l.pop_front()`, `&l[0]` reads the old
+  `l[1]`). A place that's gone reads null: a list index past the end can't be assigned (an error), and a key a map no
+  longer has is put back when the reference is assigned.
+- **What was taken before keeps its value:** `const one = l[0]` and a copy of the list (`l + []`) keep their items
+  when the item is assigned through a reference or swapped (`swap(&l[0], &l[1])` puts each value in the other's place).
+- **Collections in collections are still shared:** `outer[0].push_back(x)`, and through a reference (`r.push_back(x)`,
+  `r += [x]`), change the list in `outer`. A reference to an item of an item (`&outer[0][1]`) is to its place in that
+  inner list.
+- **`for (let v in &list)`, `v += 1`, and functions given `&l[i]`** assign the item in its place, as before.
+- **A set's items** (`&set.first()`, `&set[i]`) are values, not references: an item of a set can't change in place
+  (it would be out of order).
+- `&map.first()`, `&map.last()`, `&map.values()`, and `&map.at(i)` still give references to the map's values.
+- Tested in a new `lang/items.stof` (both ways for lists, maps, and tuples, places that are gone, values taken
+  before, copies and swaps, nested collections, op assignment, references as values and arguments, a map's values by
+  reference, and a list that would hold itself), which fails on the old runtime.
+
+### Performance: collection items
+
+A list, tuple, map, or set kept every item in a cell of its own (an allocation, about 80 bytes for a number). Now a
+plain value (a number, string, bool, version, or object or function reference) is kept in the collection itself, in
+40 bytes, and only a collection inside a collection gets a cell. A document holding a million-item list and a
+200,000-entry map peaks at 99 MB, down from 137 MB. Building and reading collections costs about the same (callgrind:
+lists +1.7%, maps -0.5%), and a loop assigning every item through a reference about 7% more.
+
+- **Rust:** `Val::List` and `Val::Tup` hold `Box<Vector<Item>>`, `Val::Map` an `OrdMap<Item, Item>`, and `Val::Set`
+  an `OrdSet<Item>`. `Item` is `Inline(Val)` or `Shared(ValRef<Val>)`: `Item::new(val)` (in place for a plain value),
+  `Item::from(cell)`, `read()`, `write()`, `get()`, `cell()`, and `share()`. A host that builds collections uses
+  `Item::new(val)` where it used `ValRef::new(val)`. `Variable::from_item`, `into_item`, and `to_item` go between a
+  variable and an item. A reference to an item is a `Cell::Slot` (`Slot { collection, key }`, with `SlotKey::Index`
+  or `SlotKey::Key`); `Variable::resolved` gives an operation the item itself, before it locks the collection it
+  changes.
+- **Compiled documents (BSTF)** are unchanged: an item is written as its cell was.
+
+### Performance: loops are made once
+
+A loop made its code every time it started: new tags (formatted strings), the depths of the stacks it ends at, and
+everything nested in it (each `if` in its body) laid out again, then freed when it ended. Now a loop's code is made
+once and kept with it, as a function's body is: a running loop's entry (`LoopEntry`) keeps how deep the symbol table
+was when it started, and `break` and `continue` find their tags on it. A loop in a function is laid out once, with
+the function's body.
+
+- Limitr's `allow` (2,000 calls): 19% fewer instructions with the changes below (8.89 billion to 7.17 billion).
+  Every other benchmark has fewer too (1 to 6%).
+- **Also:** a value's library (`list.len()` finds `List`) no longer makes the value's type (a tuple's was its items'
+  types); an object's prototype is found without a set and a list; an object's names are hashed with `FxHash`; and
+  a call whose value is used (Ex. `const x = f()`) runs in one frame, not one in another.
+- Tested in `control/while.stof` (`Repeated`: a loop in recursion, run many times, in two processes at once, ended
+  by a break after an error, and two loops with one label).
+- **Rust:** `ProcEnv.loop_stack` holds `LoopEntry`s. `Node.data` is an `IndexMap<String, DataRef, FxBuildHasher>`.
+  `WhileIns` has an `expanded` field (never stored). New instructions, at the end for rev-compatibility:
+  `EnterLoop`, `LoopNext`, `LoopExit`, and `CtrlLoopBack`. `Prototype::prototype_node` is the one prototype an
+  object has.
+
+### Performance: finding what a call calls
+
+A call's path (Ex. `self.customers.get(k)`) was looked up as many as six times before the call found what it calls:
+a function at the path, a field there holding one, the object's prototype, then a library function on a field's
+value, on a function, or on an object at the path, each walking the path again from its string. Now the path is
+walked once, and each of those steps, in the same order, asks of the objects it found: the same rules, finding the
+same thing, every call (nothing is kept between calls, so a function or field changed at run time is found as it
+is now).
+
+- A `return` goes straight to its call's end, a function's jumps (an if's, a loop's) find their places from an index
+  of its body's tags made once, and a value's type check answers the usual cases (a string for `str`) without making
+  the value's type.
+- Limitr's `allow` (2,000 calls): 6.67 billion instructions, from 7.17 billion after loops were made once (8.89
+  billion before either): 960 ms, from 1,300 ms, on the machine these were measured on.
+- Tested in a new `lang/lookup.stof` (functions on objects at a path, a field holding a function, prototypes and
+  theirs, library functions on fields, functions, and objects, an object's own and its parent's names, paths from
+  variables and from a call's value, fields holding other objects, private fields, missing names, and functions
+  changed at run time), which passes on the old runtime too.
+- **Rust:** `SPath::walk` (the object at a list of names), `SPath::step` (one name further), and
+  `SPath::reachable` (what confined code may reach) are what `SPath::node` uses. `Func` has a `tags` field and
+  `body_tags()`; `CallIns` has `body_tags` (neither is stored).
 
 ### Fixed
 
+- **A name that starts with a keyword was read as the keyword** (also in 0.12): `looped.push_back(x)` was `loop`
+  followed by `ed.push_back(x)` (failing on a value that isn't there), and `returnValue.push(x)`,
+  `asyncTasks.push(x)`, and `awaitable.len()` were a return, an async block, and an await. Keywords (`loop`, `while`,
+  `for`, `if`, `else`, `switch`, `try`, `catch`, `break`, `continue`, `return`, `async`, `await`, `new`) now match only
+  as whole words (`parser::ident::keyword`). Tested in `lang/assignment.stof` (`names_that_start_with_keywords`).
+- **`a + b` changed `a` when it was a list, set, map, or tuple** held by a variable or field: `items + [3]` returned
+  `[1, 2, 3]` and left `items` as `[1, 2, 3]` too (an op changed its left value in place, and those values are
+  shared). Ops now leave their operands as they were, as in most languages: a shared value is copied first (a new
+  one, held by nothing else, still changes in place).
+- **`List.map`, `filter`, and `any` (with a function) failed on long lists:** a list of more than 100,000 items
+  stopped with a stack overflow, since every call's result waited on the stack until the last one. The result now
+  builds up as each call returns, so any length works (and an error part way through leaves nothing behind).
+  Tested in Rust with a small stack limit, so the test stays fast.
 - **`Obj.get`, `contains`, `set`, and `unset` missed objects that had no field yet.** An object an import makes
   (Ex. `import './spec/mod' as self.Types` in an imported file) has no field until a path reads it, so
   `obj.get('Types')` was null and `obj.contains('Types')` false until something read `obj.Types`, and then they

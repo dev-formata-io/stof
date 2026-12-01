@@ -91,7 +91,7 @@ impl Instruction for LoadIns {
     fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
         match self {
             Self::Start => {
-                let scope = match env.stack.pop().map(|var| var.val.read().clone()) {
+                let scope = match env.stack.pop().map(|var| var.get()) {
                     Some(Val::Obj(node)) => {
                         if !node.node_exists(graph) { return Err(Error::FuncArgsInfo("load: that object doesn't exist".into())); }
                         Some(node)
@@ -114,7 +114,7 @@ impl Instruction for LoadIns {
             Self::Failed { funcs } => {
                 for func in funcs { graph.loading.remove(func); }
                 env.stack.pop(); // the error value (what a catch block gets)
-                let message = env.stack.pop().map(|var| var.val.read().to_string()).unwrap_or_default();
+                let message = env.stack.pop().map(|var| var.read().to_string()).unwrap_or_default();
                 let mut message = message.as_str();
                 while let Some(inner) = message.strip_prefix("awaited process failed: ") { message = inner; }
                 Err(Error::Custom(format!("load failed: {message}").into()))
@@ -145,6 +145,7 @@ fn run_functions(env: &mut ProcEnv, graph: &mut Graph, funcs: Vector<DataRef>) -
             search: None,
             args: Default::default(),
             oself: None,
+            site: Default::default(),
         }) as Arc<dyn Instruction>;
         run.push_back(Arc::new(Base::Spawn(Arc::new((Instructions::from(vector![call]), Type::Void)))) as Arc<dyn Instruction>);
         run.push_back(SUSPEND.clone()); // start it now (a process spawns one at a time)

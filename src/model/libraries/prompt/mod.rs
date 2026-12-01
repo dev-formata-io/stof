@@ -15,13 +15,14 @@
 //
 
 mod ops;
+use crate::runtime::Item;
 use ops::{prompt_str};
 use std::{ops::{Deref, DerefMut}, sync::Arc};
 use arcstr::{literal, ArcStr};
 use imbl::Vector;
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
-use crate::{model::{prompt::ops::{prompt_any, prompt_at, prompt_clear, prompt_empty, prompt_insert, prompt_len, prompt_pop, prompt_prompts, prompt_push, prompt_remove, prompt_replace, prompt_reverse, prompt_set_tag, prompt_set_text, prompt_tag, prompt_text}, Graph}, runtime::{instruction::{Instruction, Instructions}, proc::ProcEnv, Error, Num, Prompt, Val, ValRef, Variable}};
+use crate::{model::{prompt::ops::{prompt_any, prompt_at, prompt_clear, prompt_empty, prompt_insert, prompt_len, prompt_pop, prompt_prompts, prompt_push, prompt_remove, prompt_replace, prompt_reverse, prompt_set_tag, prompt_set_text, prompt_tag, prompt_text}, Graph}, runtime::{instruction::{Instruction, Instructions}, proc::ProcEnv, Error, Num, Prompt, Val, Variable}};
 
 
 /// Prompt lib.
@@ -40,6 +41,7 @@ pub fn insert_prompt_lib(graph: &mut Graph) {
 
     graph.insert_libfunc(prompt_len());
     graph.insert_libfunc(prompt_at());
+    graph.insert_libfunc(super::renamed(prompt_at(), "get", "# Prompt::get(prompt: prompt, index: int) -> prompt\nThe part at an index (`prompt[i]` calls this): the same as `at`, which a `for` loop calls.\n```rust\nconst p = prompt('hello', 'greet', prompt('hello there'));\nassert_eq(p[0], prompt('hello there')); // Prompt::get(p, 0)\n```"));
     graph.insert_libfunc(prompt_any());
     graph.insert_libfunc(prompt_empty());
 
@@ -104,7 +106,7 @@ impl Instruction for PromptIns {
         match self {
             Self::Str => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Prompt(prompt) => {
                             env.stack.push(Variable::val(Val::Str(prompt.to_string().into())));
                             return Ok(None);
@@ -116,7 +118,7 @@ impl Instruction for PromptIns {
             },
             Self::Text => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Prompt(prompt) => {
                             env.stack.push(Variable::val(Val::Str(prompt.text.clone())));
                             return Ok(None);
@@ -128,7 +130,7 @@ impl Instruction for PromptIns {
             },
             Self::Tag => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Prompt(prompt) => {
                             if let Some(tag) = &prompt.tag {
                                 env.stack.push(Variable::val(Val::Str(tag.clone())));
@@ -144,13 +146,13 @@ impl Instruction for PromptIns {
             },
             Self::Prompts => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Prompt(prompt) => {
                             let mut list = Vector::default();
                             for sub in &prompt.prompts {
-                                list.push_back(ValRef::new(Val::Prompt(sub.clone())));
+                                list.push_back(Item::new(Val::Prompt(sub.clone().into())));
                             }
-                            env.stack.push(Variable::val(Val::List(list)));
+                            env.stack.push(Variable::val(Val::List(Box::new(list))));
                             return Ok(None);
                         },
                         _ => {}
@@ -161,9 +163,9 @@ impl Instruction for PromptIns {
 
             Self::SetText => {
                 if let Some(text_var) = env.stack.pop() {
-                    if let Some(prompt) = env.stack.pop() {
-                        let text = text_var.val.read().print(&graph);
-                        match prompt.val.write().deref_mut() {
+                    if let Some(mut prompt) = env.stack.pop() {
+                        let text = text_var.read().print(&graph);
+                        match prompt.write().deref_mut() {
                             Val::Prompt(prompt) => {
                                 prompt.text = text.into();
                                 return Ok(None);
@@ -176,10 +178,10 @@ impl Instruction for PromptIns {
             },
             Self::SetTag => {
                 if let Some(tag_var) = env.stack.pop() {
-                    if let Some(prompt) = env.stack.pop() {
-                        match prompt.val.write().deref_mut() {
+                    if let Some(mut prompt) = env.stack.pop() {
+                        match prompt.write().deref_mut() {
                             Val::Prompt(prompt) => {
-                                match tag_var.val.read().deref() {
+                                match tag_var.read().deref() {
                                     Val::Str(tag) => {
                                         prompt.tag = Some(tag.clone());
                                     },
@@ -198,7 +200,7 @@ impl Instruction for PromptIns {
 
             Self::Len => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Prompt(prompt) => {
                             env.stack.push(Variable::val(Val::Num(Num::Int(prompt.prompts.len() as i64))));
                             return Ok(None);
@@ -211,16 +213,16 @@ impl Instruction for PromptIns {
             Self::At => {
                 if let Some(index_var) = env.stack.pop() {
                     if let Some(prompt_var) = env.stack.pop() {
-                        match index_var.val.read().deref() {
+                        match index_var.read().deref() {
                             Val::Num(num) => {
-                                match prompt_var.val.read().deref() {
+                                match prompt_var.read().deref() {
                                     Val::Prompt(prompt) => {
                                         if prompt.prompts.is_empty() {
                                             env.stack.push(Variable::val(Val::Null));
                                         } else {
                                             let idx = i64::min(i64::max(num.int(), 0), (prompt.prompts.len() - 1) as i64) as usize;
                                             if let Some(prompt) = prompt.prompts.get(idx) {
-                                                env.stack.push(Variable::val(Val::Prompt(prompt.clone())));
+                                                env.stack.push(Variable::val(Val::Prompt(prompt.clone().into())));
                                             }
                                         }
                                         return Ok(None);
@@ -236,7 +238,7 @@ impl Instruction for PromptIns {
             },
             Self::Any => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Prompt(prompt) => {
                             env.stack.push(Variable::val(Val::Bool(!prompt.prompts.is_empty())));
                             return Ok(None);
@@ -248,7 +250,7 @@ impl Instruction for PromptIns {
             },
             Self::Empty => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Prompt(prompt) => {
                             env.stack.push(Variable::val(Val::Bool(prompt.prompts.is_empty())));
                             return Ok(None);
@@ -262,13 +264,13 @@ impl Instruction for PromptIns {
             Self::Push => {
                 if let Some(tag_var) = env.stack.pop() {
                     if let Some(to_push_var) = env.stack.pop() {
-                        if let Some(prompt_var) = env.stack.pop() {
-                            match prompt_var.val.write().deref_mut() {
+                        if let Some(mut prompt_var) = env.stack.pop() {
+                            match prompt_var.write().deref_mut() {
                                 Val::Prompt(prompt) => {
-                                    match to_push_var.val.read().deref() {
+                                    match to_push_var.read().deref() {
                                         Val::Prompt(push_prompt) => {
-                                            let mut to_push = push_prompt.clone();
-                                            match tag_var.val.read().deref() {
+                                            let mut to_push = (**push_prompt).clone();
+                                            match tag_var.read().deref() {
                                                 Val::Str(tag) => {
                                                     to_push.tag = Some(tag.clone());
                                                 },
@@ -278,7 +280,7 @@ impl Instruction for PromptIns {
                                             return Ok(None);
                                         },
                                         Val::Str(push_str) => {
-                                            match tag_var.val.read().deref() {
+                                            match tag_var.read().deref() {
                                                 Val::Str(tag) => {
                                                     prompt.prompts.push_back(Prompt::from((push_str, tag)));
                                                 },
@@ -299,11 +301,11 @@ impl Instruction for PromptIns {
                 Err(Error::PromptPush)
             },
             Self::Pop => {
-                if let Some(prompt_var) = env.stack.pop() {
-                    match prompt_var.val.write().deref_mut() {
+                if let Some(mut prompt_var) = env.stack.pop() {
+                    match prompt_var.write().deref_mut() {
                         Val::Prompt(prompt) => {
                             if let Some(popped) = prompt.prompts.pop_back() {
-                                env.stack.push(Variable::val(Val::Prompt(popped)));
+                                env.stack.push(Variable::val(Val::Prompt(popped.into())));
                             } else {
                                 env.stack.push(Variable::val(Val::Null));
                             }
@@ -315,8 +317,8 @@ impl Instruction for PromptIns {
                 Err(Error::PromptPop)
             },
             Self::Clear => {
-                if let Some(prompt_var) = env.stack.pop() {
-                    match prompt_var.val.write().deref_mut() {
+                if let Some(mut prompt_var) = env.stack.pop() {
+                    match prompt_var.write().deref_mut() {
                         Val::Prompt(prompt) => {
                             prompt.prompts.clear();
                             return Ok(None);
@@ -327,8 +329,8 @@ impl Instruction for PromptIns {
                 Err(Error::PromptClear)
             },
             Self::Reverse => {
-                if let Some(prompt_var) = env.stack.pop() {
-                    match prompt_var.val.write().deref_mut() {
+                if let Some(mut prompt_var) = env.stack.pop() {
+                    match prompt_var.write().deref_mut() {
                         Val::Prompt(prompt) => {
                             let mut prompts = Vector::default();
                             for p in prompt.prompts.iter().rev() {
@@ -344,17 +346,17 @@ impl Instruction for PromptIns {
             },
             Self::Remove => {
                 if let Some(index_var) = env.stack.pop() {
-                    if let Some(prompt_var) = env.stack.pop() {
-                        match prompt_var.val.write().deref_mut() {
+                    if let Some(mut prompt_var) = env.stack.pop() {
+                        match prompt_var.write().deref_mut() {
                             Val::Prompt(prompt) => {
-                                match index_var.val.read().deref() {
+                                match index_var.read().deref() {
                                     Val::Num(num) => {
                                         if prompt.prompts.is_empty() {
                                             env.stack.push(Variable::val(Val::Null));
                                         } else {
                                             let idx = i64::min(i64::max(num.int(), 0), (prompt.prompts.len() - 1) as i64);
                                             let removed = prompt.prompts.remove(idx as usize);
-                                            env.stack.push(Variable::val(Val::Prompt(removed)));
+                                            env.stack.push(Variable::val(Val::Prompt(removed.into())));
                                         }
                                         return Ok(None);
                                     },
@@ -370,18 +372,18 @@ impl Instruction for PromptIns {
             Self::Insert => {
                 if let Some(to_insert_var) = env.stack.pop() {
                     if let Some(index_var) = env.stack.pop() {
-                        if let Some(prompt_var) = env.stack.pop() {
-                            match prompt_var.val.write().deref_mut() {
+                        if let Some(mut prompt_var) = env.stack.pop() {
+                            match prompt_var.write().deref_mut() {
                                 Val::Prompt(prompt) => {
-                                    match to_insert_var.val.read().deref() {
+                                    match to_insert_var.read().deref() {
                                         Val::Prompt(insert) => {
-                                            match index_var.val.read().deref() {
+                                            match index_var.read().deref() {
                                                 Val::Num(num) => {
                                                     if prompt.prompts.is_empty() {
-                                                        prompt.prompts.push_back(insert.clone());
+                                                        prompt.prompts.push_back((**insert).clone());
                                                     } else {
                                                         let idx = i64::min(i64::max(num.int(), 0), prompt.prompts.len() as i64);
-                                                        prompt.prompts.insert(idx as usize, insert.clone());
+                                                        prompt.prompts.insert(idx as usize, (**insert).clone());
                                                     }
                                                     return Ok(None);
                                                 },
@@ -401,19 +403,19 @@ impl Instruction for PromptIns {
             Self::Replace => {
                 if let Some(to_insert_var) = env.stack.pop() {
                     if let Some(index_var) = env.stack.pop() {
-                        if let Some(prompt_var) = env.stack.pop() {
-                            match prompt_var.val.write().deref_mut() {
+                        if let Some(mut prompt_var) = env.stack.pop() {
+                            match prompt_var.write().deref_mut() {
                                 Val::Prompt(prompt) => {
-                                    match to_insert_var.val.read().deref() {
+                                    match to_insert_var.read().deref() {
                                         Val::Prompt(insert) => {
-                                            match index_var.val.read().deref() {
+                                            match index_var.read().deref() {
                                                 Val::Num(num) => {
                                                     if prompt.prompts.is_empty() {
-                                                        prompt.prompts.push_back(insert.clone());
+                                                        prompt.prompts.push_back((**insert).clone());
                                                     } else {
                                                         let idx = i64::min(i64::max(num.int(), 0), (prompt.prompts.len() - 1) as i64) as usize;
                                                         prompt.prompts.remove(idx);
-                                                        prompt.prompts.insert(idx, insert.clone());
+                                                        prompt.prompts.insert(idx, (**insert).clone());
                                                     }
                                                     return Ok(None);
                                                 },

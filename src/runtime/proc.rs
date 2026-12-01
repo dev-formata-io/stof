@@ -17,7 +17,7 @@
 use std::{sync::Arc, time::Duration};
 use arcstr::ArcStr;
 use colored::Colorize;
-use crate::{model::{DataRef, Field, Func, Graph, NodeRef, SId}, parser::source::{self, SrcLoc}, runtime::{instruction::{Instruction, Instructions}, instructions::Base, table::SymbolTable, Error, Val, Variable, WakeRef, Waker}};
+use crate::{model::{DataRef, Field, Func, Graph, NodeRef, SId}, parser::source::{self, SrcLoc}, runtime::{instruction::{Instruction, Instructions}, table::SymbolTable, Error, Val, Variable, WakeRef, Waker}};
 
 
 #[derive(Debug)]
@@ -38,6 +38,30 @@ pub enum ProcRes {
 pub const DEFAULT_MAX_EXECUTION_TIME: Duration = Duration::from_secs(120);
 
 
+#[derive(Clone, Copy, Debug)]
+/// A call started by CallIns: what its end puts back (see Func::epilogue). The rest of a call's state is in the
+/// process's stacks, as for any call, so nothing about one call is kept for the next.
+pub struct CallRecord {
+    /// How deep the call stack was before this call (a catch drops the records of calls it unwound).
+    pub call_depth: usize,
+    pub try_depth: usize,
+    pub loop_depth: usize,
+    pub scope_depth: usize,
+    /// Did the call push `self` (a function marked unself doesn't)?
+    pub pushed_self: bool,
+}
+
+
+#[derive(Clone, Debug)]
+/// A loop that's running: its tag, where `break` and `continue` go, and how deep the symbol table was when it started
+/// (its own scope is the one after), so the loop's code needs no depths of its own (and is the same every time).
+pub struct LoopEntry {
+    pub tag: ArcStr,
+    pub break_tag: ArcStr,
+    pub continue_tag: ArcStr,
+    pub scope_depth: usize,
+}
+
 #[derive(Clone, Debug)]
 /// Process Env.
 pub struct ProcEnv {
@@ -55,11 +79,13 @@ pub struct ProcEnv {
     pub max_stack_size: usize,
     pub stack: Vec<Variable>,
     pub table: Box<SymbolTable>,
-    pub loop_stack: Vec<ArcStr>,
+    pub loop_stack: Vec<LoopEntry>,
     pub return_stack: Vec<ArcStr>,
     pub ret_valid_stack: Vec<usize>,
     /// Open try blocks: each catch's tag, and how deep the call stack was when it opened.
     pub try_stack: Vec<(ArcStr, usize)>,
+    /// What each call started by CallIns has to put back when it ends (see CallRecord).
+    pub call_records: Vec<CallRecord>,
     pub yield_enabled: bool,
 
     /// Confined sealed parts this process is running in: the call stack depth each was entered at, its rule, and
@@ -109,6 +135,7 @@ impl ProcEnv {
             return_stack: Vec::new(),
             ret_valid_stack: Vec::new(),
             try_stack: Vec::new(),
+            call_records: Vec::new(),
             yield_enabled: self.yield_enabled,
             confines: self.confines.clone(),
             suspended: self.suspended.clone(),
@@ -139,6 +166,7 @@ impl Default for ProcEnv {
             return_stack: Default::default(),
             ret_valid_stack: Default::default(),
             try_stack: Default::default(),
+            call_records: Vec::new(),
             spawn: None,
             yield_enabled: true,
             confines: Vec::new(),
@@ -275,7 +303,7 @@ impl Process {
         }
 
         if let Some(result) = &self.result {
-            output.push_str(&format!("\n\t{} {}", "Result:".dimmed().italic(), result.val.read().print(graph).dimmed()));
+            output.push_str(&format!("\n\t{} {}", "Result:".dimmed().italic(), result.read().print(graph).dimmed()));
         }
 
         output.push_str(&format!("\n\t{}{}", "Executed Instructions:\n".dimmed().italic(), self.instructions.trace_n(n)));
@@ -285,21 +313,10 @@ impl Process {
 
     /// Stack of the function calls at the point of an error, innermost first.
     /// Statement locations come from Base::Src markers (debug profiles); otherwise frames have the location
-    /// of the function definition. Only computed on error (walks the executed history once).
+    /// of the function definition. Only computed on error (the markers are kept as the process runs).
     pub fn error_frames(&self, graph: &Graph) -> Vec<ErrorFrame> {
-        // Follow the call depth through the history (mirrors the runtime), keeping the last marker per depth.
-        let mut markers: Vec<Option<(u32, u32)>> = vec![None];
-        for ins in &self.instructions.executed {
-            if let Some(base) = ins.as_dyn_any().downcast_ref::<Base>() {
-                match base {
-                    Base::PushCall => markers.push(None),
-                    Base::PopCall => { if markers.len() > 1 { markers.pop(); } },
-                    Base::PopCallUntilDepth(depth) => markers.truncate(depth + 1),
-                    Base::Src(line, col) => { if let Some(last) = markers.last_mut() { *last = Some((*line, *col)); } },
-                    _ => {}
-                }
-            }
-        }
+        // the last marker at each call depth, kept by the runtime as calls start and end
+        let markers: &[Option<(u32, u32)>] = if self.instructions.markers.is_empty() { &[None] } else { &self.instructions.markers };
 
         let calls = &self.env.call_stack;
         // align innermost frames with the innermost markers (in case early history was trimmed)
@@ -391,7 +408,7 @@ impl Process {
             let mut next = None;
             if let Some(field) = Field::direct_field(graph, &node, segment) {
                 if let Some(field) = graph.get_stof_data::<Field>(&field) {
-                    let val = field.value.val.read();
+                    let val = field.value.read();
                     match val.try_obj() {
                         Some(obj) => next = Some(obj),
                         None => {
@@ -447,7 +464,7 @@ impl Process {
         }
 
         if let Some(result) = &self.result {
-            output.push_str(&format!("\n\t{} {}", "Result:".dimmed().italic(), result.val.read().print(graph).dimmed()));
+            output.push_str(&format!("\n\t{} {}", "Result:".dimmed().italic(), result.read().print(graph).dimmed()));
         }
 
         output.push_str(&format!("\n\t{}{}", "Next Instructions:\n".dimmed().italic(), self.instructions.peek_n(n)));

@@ -315,7 +315,7 @@ fn read_package(bytes: &[u8], limit: u64) -> Result<Vec<(String, Bytes)>, Error>
 /// format, and where they go).
 fn import_field(pkg_graph: &mut Graph, context: &mut ParseContext) -> Result<(), Error> {
     let Some(import_ref) = Field::field_from_path(pkg_graph, "root.import", None) else { return Ok(()) };
-    let Some(import_val) = pkg_graph.get_stof_data::<Field>(&import_ref).map(|field| field.value.val.read().clone()) else { return Ok(()) };
+    let Some(import_val) = pkg_graph.get_stof_data::<Field>(&import_ref).map(|field| field.value.get()) else { return Ok(()) };
     perform_imports(pkg_graph, import_val, context)
 }
 
@@ -362,14 +362,14 @@ fn perform_imports(pkg_graph: &Graph, import_val: Val, context: &mut ParseContex
             let mut path = String::default();
             if let Some(path_ref) = Field::direct_field(pkg_graph, &nref, "path") {
                 if let Some(path_field) = pkg_graph.get_stof_data::<Field>(&path_ref) {
-                    path = path_field.value.val.read().print(pkg_graph);
+                    path = path_field.value.read().print(pkg_graph);
                 }
             }
 
             let mut format = "stof".to_string();
             if let Some(format_ref) = Field::direct_field(pkg_graph, &nref, "format") {
                 if let Some(format_field) = pkg_graph.get_stof_data::<Field>(&format_ref) {
-                    format = format_field.value.val.read().print(pkg_graph);
+                    format = format_field.value.read().print(pkg_graph);
                 }
             } else if path.len() > 0 {
                 let path_list = path.trim_start_matches('.').split('.').collect::<Vec<_>>();
@@ -381,17 +381,17 @@ fn perform_imports(pkg_graph: &Graph, import_val: Val, context: &mut ParseContex
             let mut scope = "self".to_string();
             if let Some(scope_ref) = Field::direct_field(pkg_graph, &nref, "as") {
                 if let Some(scope_field) = pkg_graph.get_stof_data::<Field>(&scope_ref) {
-                    scope = scope_field.value.val.read().print(pkg_graph);
+                    scope = scope_field.value.read().print(pkg_graph);
                 }
             }
             if let Some(scope_ref) = Field::direct_field(pkg_graph, &nref, "on") {
                 if let Some(scope_field) = pkg_graph.get_stof_data::<Field>(&scope_ref) {
-                    scope = scope_field.value.val.read().print(pkg_graph);
+                    scope = scope_field.value.read().print(pkg_graph);
                 }
             }
             if let Some(scope_ref) = Field::direct_field(pkg_graph, &nref, "scope") {
                 if let Some(scope_field) = pkg_graph.get_stof_data::<Field>(&scope_ref) {
-                    scope = scope_field.value.val.read().print(pkg_graph);
+                    scope = scope_field.value.read().print(pkg_graph);
                 }
             }
 
@@ -406,7 +406,7 @@ fn perform_imports(pkg_graph: &Graph, import_val: Val, context: &mut ParseContex
         },
         Val::Tup(vals) |
         Val::List(vals) => {
-            for val in vals {
+            for val in *vals {
                 perform_imports(pkg_graph, val.read().clone(), context)?;
             }
         },

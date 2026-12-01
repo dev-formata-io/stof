@@ -78,7 +78,7 @@ trait ImageFormat {
         }
         if let Some(field_ref) = Field::direct_field(&graph, &exp_node, "image") {
             if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
-                match field.value.val.read().deref() {
+                match field.value.read().deref() {
                     Val::Data(dref) => {
                         if let Some(image) = graph.get_stof_data::<Image>(dref) { 
                             Ok(bytes::Bytes::from(image.raw.clone()))

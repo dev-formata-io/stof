@@ -97,27 +97,30 @@ impl SPath {
     }
 
     fn find_node(graph: &Graph, path: impl Into<Self>, start: Option<NodeRef>) -> Option<NodeRef> {
-        let mut named_path: Self = path.into();
+        let named_path: Self = path.into();
         if named_path.path.is_empty() {
             return start;
         }
         if !named_path.names {
             return Some(named_path.path[named_path.path.len() - 1].clone());
         }
+        Self::walk(graph, start, &named_path.path)
+    }
 
-        named_path.path.reverse();
+    /// The object at these names from `start` (from a graph root without one), as `node` finds it, before confined
+    /// code's limit (see `reachable`). With no names, it's `start`.
+    pub fn walk(graph: &Graph, start: Option<NodeRef>, names: &[SId]) -> Option<NodeRef> {
+        if names.is_empty() { return start; }
+        let mut names = names.iter();
         let mut current = None;
-        if let Some(start) = start {
-            if let Some(node) = start.node(graph) {
-                current = Some(node);
-            }
+        if let Some(start) = &start {
+            current = start.node(graph);
         }
         if current.is_none() {
-            let first = named_path.path.pop().unwrap();
-
+            let first = names.next().unwrap();
             for root in &graph.roots {
                 if let Some(node) = root.node(graph) {
-                    if node.name == first {
+                    if &node.name == first {
                         current = Some(node);
                         break;
                     }
@@ -127,69 +130,68 @@ impl SPath {
             // (Ex. "root.a.b", or "Other.x" for a "root Other {..}" root). Nested objects are never
             // found by name alone (use self, super, or a full path).
         }
+        for name in names {
+            current = Self::step(graph, current?, name);
+        }
+        current.map(|node| node.id.clone())
+    }
 
-        'node_loop: while current.is_some() && !named_path.path.is_empty() {
-            let current_node = current.unwrap();
-            let next_name = named_path.path.pop().unwrap();
-
-            // Look in current node's children
-            for child in &current_node.children {
-                if let Some(child) = child.node(graph) {
-                    if child.name == next_name {
-                        current = Some(child);
-                        continue 'node_loop;
-                    }
+    /// One more name of a path, from the object it has reached (see `walk`): a child with the name, the object a
+    /// field with the name holds, the parent (by its name, or `super`) or a root with the name, or this object (by its
+    /// name, or `self`).
+    pub fn step<'a>(graph: &'a Graph, current_node: &'a crate::model::Node, next_name: &SId) -> Option<&'a crate::model::Node> {
+        // Look in current node's children
+        for child in &current_node.children {
+            if let Some(child) = child.node(graph) {
+                if &child.name == next_name {
+                    return Some(child);
                 }
             }
-
-            // Look for a field in the current node with a name that points to another object
-            // Children are already handled above, so just look for direct fields
-            // This is before parents because it is basically the same as looking for a child
-            if let Some(dref) = Field::direct_field(graph, &current_node.id, next_name.as_ref()) {
-                if let Some(field) = graph.get_stof_data::<Field>(&dref) {
-                    if let Some(nref) = field.value.try_obj() {
-                        if let Some(node) = nref.node(graph) {
-                            current = Some(node);
-                            continue 'node_loop;
-                        }
-                    }
-                }
-            }
-
-            // Look at parent
-            if let Some(parent) = &current_node.parent {
-                if let Some(parent) = parent.node(graph) {
-                    if next_name.as_str() == &SUPER_STR_KEYWORD || next_name == parent.name {
-                        current = Some(parent);
-                        continue 'node_loop;
-                    }
-                }
-            } else {
-                // Look at roots
-                for root in &graph.roots {
-                    if let Some(node) = root.node(graph) {
-                        if node.name == next_name {
-                            current = Some(node);
-                            continue 'node_loop;
-                        }
-                    }
-                }
-            }
-
-            // Handle self (or duplicate) next
-            if next_name.as_str() == &SELF_STR_KEYWORD || current_node.name == next_name {
-                current = Some(current_node);
-                continue 'node_loop;
-            }
-
-            current = None;
         }
 
-        if let Some(node) = current {
-            Some(node.id.clone())
+        // Look for a field in the current node with a name that points to another object
+        // Children are already handled above, so just look for direct fields
+        // This is before parents because it is basically the same as looking for a child
+        if let Some(dref) = Field::direct_field(graph, &current_node.id, next_name.as_ref()) {
+            if let Some(field) = graph.get_stof_data::<Field>(&dref) {
+                if let Some(nref) = field.value.try_obj() {
+                    if let Some(node) = nref.node(graph) {
+                        return Some(node);
+                    }
+                }
+            }
+        }
+
+        // Look at parent
+        if let Some(parent) = &current_node.parent {
+            if let Some(parent) = parent.node(graph) {
+                if next_name.as_str() == &SUPER_STR_KEYWORD || next_name == &parent.name {
+                    return Some(parent);
+                }
+            }
         } else {
-            None
+            // Look at roots
+            for root in &graph.roots {
+                if let Some(node) = root.node(graph) {
+                    if &node.name == next_name {
+                        return Some(node);
+                    }
+                }
+            }
         }
+
+        // Handle self (or duplicate) next
+        if next_name.as_str() == &SELF_STR_KEYWORD || &current_node.name == next_name {
+            return Some(current_node);
+        }
+        None
+    }
+
+    #[inline]
+    /// An object a walk found, if confined code may reach it (as `node` gives it).
+    pub fn reachable(graph: &Graph, found: Option<NodeRef>) -> Option<NodeRef> {
+        if graph.confined.is_empty() { return found; }
+        found.filter(|node| graph.confined_reaches(node))
     }
     
     /// ID path for this named path.

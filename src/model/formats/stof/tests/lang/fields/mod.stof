@@ -205,3 +205,31 @@ ComputedTargets: {
     }
 }
 
+
+Paths: {
+    name: 'paths'
+    deep: { deeper: { value: 3 } }
+    fn helper() -> int 7
+}
+
+#[test]
+/// Paths from self and from local variables: fields, nested objects, functions, private fields, and variables that
+/// don't hold an object.
+fn paths_from_self_and_locals() {
+    assert_eq(self.Paths.name, 'paths');
+    assert_eq(self.Paths.deep.deeper.value, 3);
+    const paths = self.Paths;
+    assert_eq(paths.name, 'paths');
+    assert_eq(paths.deep.deeper.value, 3);
+    assert_eq(paths.helper(), 7);
+    assert_eq(typeof paths.deep, 'obj');
+    assert_eq(paths.missing, null);
+
+    const inner = self.Inner;
+    assert_not(inner.private_field); // private outside its object, from a variable too
+
+    const number = 5;
+    assert_eq(number.field, null); // a variable that isn't an object has no fields
+    const text = 'abc';
+    assert_eq(text.len(), 3); // a method on a value is still a call
+}

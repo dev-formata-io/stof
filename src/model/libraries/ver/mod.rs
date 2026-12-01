@@ -106,8 +106,9 @@ impl Instruction for VerIns {
         match self {
             Self::Major => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
-                        Val::Ver(major, ..) => {
+                    match var.read().deref() {
+                        Val::Ver(ver) => {
+                            let (major, ..) = &**ver;
                             env.stack.push(Variable::val(Val::Num(Num::Int(*major as i64))));
                             return Ok(None);
                         },
@@ -118,11 +119,12 @@ impl Instruction for VerIns {
             },
             Self::SetMajor => {
                 if let Some(set) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
-                        match set.val.read().deref() {
+                    if let Some(mut var) = env.stack.pop() {
+                        match set.read().deref() {
                             Val::Num(num) => {
-                                match var.val.write().deref_mut() {
-                                    Val::Ver(major, ..) => {
+                                match var.write().deref_mut() {
+                                    Val::Ver(ver) => {
+                                        let (major, ..) = &mut **ver;
                                         *major = num.int() as i32;
                                         return Ok(None);
                                     },
@@ -137,8 +139,9 @@ impl Instruction for VerIns {
             },
             Self::Minor => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
-                        Val::Ver(_, minor, ..) => {
+                    match var.read().deref() {
+                        Val::Ver(ver) => {
+                            let (_, minor, ..) = &**ver;
                             env.stack.push(Variable::val(Val::Num(Num::Int(*minor as i64))));
                             return Ok(None);
                         },
@@ -149,11 +152,12 @@ impl Instruction for VerIns {
             },
             Self::SetMinor => {
                 if let Some(set) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
-                        match set.val.read().deref() {
+                    if let Some(mut var) = env.stack.pop() {
+                        match set.read().deref() {
                             Val::Num(num) => {
-                                match var.val.write().deref_mut() {
-                                    Val::Ver(_, minor, ..) => {
+                                match var.write().deref_mut() {
+                                    Val::Ver(ver) => {
+                                        let (_, minor, ..) = &mut **ver;
                                         *minor = num.int() as i32;
                                         return Ok(None);
                                     },
@@ -168,8 +172,9 @@ impl Instruction for VerIns {
             },
             Self::Patch => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
-                        Val::Ver(_, _, patch, ..) => {
+                    match var.read().deref() {
+                        Val::Ver(ver) => {
+                            let (_, _, patch, ..) = &**ver;
                             env.stack.push(Variable::val(Val::Num(Num::Int(*patch as i64))));
                             return Ok(None);
                         },
@@ -180,11 +185,12 @@ impl Instruction for VerIns {
             },
             Self::SetPatch => {
                 if let Some(set) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
-                        match set.val.read().deref() {
+                    if let Some(mut var) = env.stack.pop() {
+                        match set.read().deref() {
                             Val::Num(num) => {
-                                match var.val.write().deref_mut() {
-                                    Val::Ver(_, _, patch, ..) => {
+                                match var.write().deref_mut() {
+                                    Val::Ver(ver) => {
+                                        let (_, _, patch, ..) = &mut **ver;
                                         *patch = num.int() as i32;
                                         return Ok(None);
                                     },
@@ -199,8 +205,9 @@ impl Instruction for VerIns {
             },
             Self::Release => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
-                        Val::Ver(_, _, _, release, _) => {
+                    match var.read().deref() {
+                        Val::Ver(ver) => {
+                            let (_, _, _, release, _) = &**ver;
                             if let Some(release) = release {
                                 env.stack.push(Variable::val(Val::Str(release.clone())));
                             } else {
@@ -215,11 +222,12 @@ impl Instruction for VerIns {
             },
             Self::SetRelease => {
                 if let Some(set) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
-                        match set.val.read().deref() {
+                    if let Some(mut var) = env.stack.pop() {
+                        match set.read().deref() {
                             Val::Str(new_release) => {
-                                match var.val.write().deref_mut() {
-                                    Val::Ver(_, _, _, release, _) => {
+                                match var.write().deref_mut() {
+                                    Val::Ver(ver) => {
+                                        let (_, _, _, release, _) = &mut **ver;
                                         *release = Some(new_release.clone());
                                         return Ok(None);
                                     },
@@ -234,8 +242,9 @@ impl Instruction for VerIns {
             },
             Self::Build => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
-                        Val::Ver(_, _, _, _, build) => {
+                    match var.read().deref() {
+                        Val::Ver(ver) => {
+                            let (_, _, _, _, build) = &**ver;
                             if let Some(build) = build {
                                 env.stack.push(Variable::val(Val::Str(build.clone())));
                             } else {
@@ -250,11 +259,12 @@ impl Instruction for VerIns {
             },
             Self::SetBuild => {
                 if let Some(set) = env.stack.pop() {
-                    if let Some(var) = env.stack.pop() {
-                        match set.val.read().deref() {
+                    if let Some(mut var) = env.stack.pop() {
+                        match set.read().deref() {
                             Val::Str(new_build) => {
-                                match var.val.write().deref_mut() {
-                                    Val::Ver(_, _, _, _, build) => {
+                                match var.write().deref_mut() {
+                                    Val::Ver(ver) => {
+                                        let (_, _, _, _, build) = &mut **ver;
                                         *build = Some(new_build.clone());
                                         return Ok(None);
                                     },
@@ -268,9 +278,10 @@ impl Instruction for VerIns {
                 Err(Error::VerSetBuild)
             },
             Self::ClearRelease => {
-                if let Some(var) = env.stack.pop() {
-                    match var.val.write().deref_mut() {
-                        Val::Ver(_, _, _, release, _) => {
+                if let Some(mut var) = env.stack.pop() {
+                    match var.write().deref_mut() {
+                        Val::Ver(ver) => {
+                            let (_, _, _, release, _) = &mut **ver;
                             *release = None;
                             return Ok(None);
                         },
@@ -280,9 +291,10 @@ impl Instruction for VerIns {
                 Err(Error::VerClearRelease)
             },
             Self::ClearBuild => {
-                if let Some(var) = env.stack.pop() {
-                    match var.val.write().deref_mut() {
-                        Val::Ver(_, _, _, _, build) => {
+                if let Some(mut var) = env.stack.pop() {
+                    match var.write().deref_mut() {
+                        Val::Ver(ver) => {
+                            let (_, _, _, _, build) = &mut **ver;
                             *build = None;
                             return Ok(None);
                         },
@@ -292,8 +304,8 @@ impl Instruction for VerIns {
                 Err(Error::VerClearBuild)
             },
             Self::Matches => {
-                let req = env.stack.pop().map(|var| var.val.read().clone());
-                let ver = env.stack.pop().map(|var| var.val.read().clone());
+                let req = env.stack.pop().map(|var| var.get());
+                let ver = env.stack.pop().map(|var| var.get());
                 let Some(Val::Str(req)) = req else { return Err(Error::FuncArgsInfo("Ver.matches takes a requirement (Ex. '^1.2', '>=1.0.0, <2.0.0')".into())) };
                 let req = VersionReq::parse(&req).map_err(|error| Error::FuncArgsInfo(error))?;
                 let ver = whole_version(ver, "matches")?;
@@ -301,15 +313,16 @@ impl Instruction for VerIns {
                 Ok(None)
             },
             Self::Compatible => {
-                let other = env.stack.pop().map(|var| var.val.read().clone());
-                let ver = env.stack.pop().map(|var| var.val.read().clone());
+                let other = env.stack.pop().map(|var| var.get());
+                let ver = env.stack.pop().map(|var| var.get());
                 let (ver, other) = (whole_version(ver, "compatible")?, whole_version(other, "compatible")?);
                 env.stack.push(Variable::val(Val::Bool(ver.compatible(&other))));
                 Ok(None)
             },
             Self::IsPrerelease => {
-                match env.stack.pop().map(|var| var.val.read().clone()) {
-                    Some(Val::Ver(_, _, _, release, _)) => {
+                match env.stack.pop().map(|var| var.get()) {
+                    Some(Val::Ver(ver)) => {
+                        let (_, _, _, release, _) = &*ver;
                         env.stack.push(Variable::val(Val::Bool(release.is_some())));
                         Ok(None)
                     },
@@ -317,9 +330,10 @@ impl Instruction for VerIns {
                 }
             },
             Self::BumpMajor | Self::BumpMinor | Self::BumpPatch => {
-                let Some(var) = env.stack.pop() else { return Err(Error::FuncArgsInfo("bump takes a version".into())) };
-                let mut val = var.val.write();
-                let Val::Ver(major, minor, patch, release, build) = val.deref_mut() else { return Err(Error::FuncArgsInfo("bump takes a version".into())) };
+                let Some(mut var) = env.stack.pop() else { return Err(Error::FuncArgsInfo("bump takes a version".into())) };
+                let mut val = var.write();
+                let Val::Ver(ver) = val.deref_mut() else { return Err(Error::FuncArgsInfo("bump takes a version".into())) };
+                let (major, minor, patch, release, build) = &mut **ver;
                 if *major < 0 || *minor < 0 || *patch < 0 { return Err(Error::FuncArgsInfo("can't bump a version with a wildcard part".into())); }
                 // as npm and Cargo bump: a pre-release's own version is next (1.2.0-rc.1 bumps its minor to 1.2.0)
                 let pre = release.is_some();

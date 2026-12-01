@@ -80,6 +80,16 @@ const array = [1];
 assert_eq(array.front(), 1);
 ```
 
+# List::get(list: list, index: int) -> unknown
+The item at an index (`list[i]` calls this), optionally by reference: the same as `at`, which a `for` loop calls.
+```rust
+const array = [1, 2, 3];
+assert_eq(array[1], 2); // List::get(array, 1)
+let v = &array[1];
+v = 5;
+assert_eq(array, [1, 5, 3]);
+```
+
 # List::index_of(array: list, v: unknown) -> int
 If the list contains the given value, return the index of the first matched value. Returns -1 if the list does not contain the given value.
 ```rust
@@ -210,6 +220,16 @@ const array = [1, 2, 3];
 const other = array.reversed();
 assert_eq(array, [1, 2, 3]);
 assert_eq(other, [3, 2, 1]);
+```
+
+# List::set(list: list, index: int, value: unknown) -> void
+Set the item at an index (`list[i] = value` calls this). The value is assigned, as a variable is: a list given here is a
+copy, where `push_back` and `replace` share it. An index that isn't in the list (past its end, or negative) is an error;
+`replace` keeps to the list's ends and returns the old item.
+```rust
+const array = [1, 2, 3];
+array[1] = 5; // List::set(array, 1, 5)
+assert_eq(array, [1, 5, 3]);
 ```
 
 # List::sort(array: list) -> void

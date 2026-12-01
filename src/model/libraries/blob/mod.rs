@@ -32,6 +32,7 @@ pub(self) const BLOB_LIB: ArcStr = literal!("Blob");
 pub fn insert_blob_lib(graph: &mut Graph) {
     graph.insert_libfunc(blob_len());
     graph.insert_libfunc(blob_at());
+    graph.insert_libfunc(super::renamed(blob_at(), "get", "# Blob::get(blob: blob, index: int) -> int\nThe byte at an index (`blob[i]` calls this): the same as `at`, which a `for` loop calls.\n```rust\nconst bytes = 'hi' as blob;\nassert_eq(bytes[0], 104); // Blob::get(bytes, 0)\n```"));
     graph.insert_libfunc(blob_size());
     graph.insert_libfunc(blob_utf8());
     graph.insert_libfunc(blob_base64());
@@ -77,7 +78,7 @@ impl Instruction for BlobIns {
         match self {
             Self::Len => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Blob(blob) => {
                             env.stack.push(Variable::val(Val::Num(Num::Int(blob.len() as i64))));
                             return Ok(None);
@@ -89,7 +90,7 @@ impl Instruction for BlobIns {
             },
             Self::Size => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Blob(blob) => {
                             env.stack.push(Variable::val(Val::Num(Num::Units(blob.len() as f64, Units::Bytes))));
                             return Ok(None);
@@ -102,9 +103,9 @@ impl Instruction for BlobIns {
             Self::At => {
                 if let Some(index_var) = env.stack.pop() {
                     if let Some(var) = env.stack.pop() {
-                        match index_var.val.read().deref() {
+                        match index_var.read().deref() {
                             Val::Num(num) => {
-                                match var.val.read().deref() {
+                                match var.read().deref() {
                                     Val::Blob(blob) => {
                                         let index = num.int() as usize;
                                         if index < blob.len() {
@@ -123,7 +124,7 @@ impl Instruction for BlobIns {
             },
             Self::Utf8Str => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Blob(blob) => {
                             if let Ok(res) = str::from_utf8(&blob) {
                                 env.stack.push(Variable::val(Val::Str(res.into())));
@@ -137,7 +138,7 @@ impl Instruction for BlobIns {
             },
             Self::Base64Str => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Blob(blob) => {
                             let res = STANDARD.encode(blob);
                             env.stack.push(Variable::val(Val::Str(res.into())));
@@ -150,7 +151,7 @@ impl Instruction for BlobIns {
             },
             Self::UrlSafeBase64Str => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Blob(blob) => {
                             let res = URL_SAFE.encode(blob);
                             env.stack.push(Variable::val(Val::Str(res.into())));
@@ -163,7 +164,7 @@ impl Instruction for BlobIns {
             },
             Self::FromUtf8Str => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(utf8) => {
                             let blob = str::as_bytes(utf8.as_str());
                             env.stack.push(Variable::val(Val::Blob(Bytes::copy_from_slice(blob))));
@@ -176,7 +177,7 @@ impl Instruction for BlobIns {
             },
             Self::FromBase64Str => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(base64) => {
                             if let Ok(bytes) = STANDARD.decode(base64.as_str()) {
                                 env.stack.push(Variable::val(Val::Blob(bytes.into())));
@@ -190,7 +191,7 @@ impl Instruction for BlobIns {
             },
             Self::FromUrlSafeBase64Str => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(base64) => {
                             if let Ok(bytes) = URL_SAFE.decode(base64.as_str()) {
                                 env.stack.push(Variable::val(Val::Blob(bytes.into())));

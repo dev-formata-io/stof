@@ -15,9 +15,9 @@
 //
 
 pub mod time;
-use std::{fmt::{Debug, Display}, sync::Arc};
+use std::{fmt::{Debug, Display}, ops::Deref, sync::Arc};
 use arcstr::{literal, ArcStr};
-use crate::{model::{Graph, Params}, runtime::{instruction::Instructions, proc::ProcEnv, Error, Type}};
+use crate::{model::{Graph, Params}, runtime::{instruction::{Instruction, Instructions}, instructions::Base, proc::ProcEnv, Error, Type}};
 
 #[cfg(feature = "system")]
 pub mod filesys;
@@ -85,6 +85,47 @@ pub struct LibFunc {
     /// What instructions will this library function execute?
     pub func: Arc<dyn Fn(bool, usize, &mut ProcEnv, &mut Graph)->Result<Instructions, Error> + Send + Sync + 'static>
 }
+/// A library's function under another name, with its own docs (Ex. `get`, the name indexing calls, for a value indexed
+/// by position, whose `at` loops call).
+pub(crate) fn renamed(func: LibFunc, name: &str, docs: &str) -> LibFunc {
+    LibFunc { name: name.into(), docs: docs.into(), ..func }
+}
+
+/// A library function as the graph keeps it (see Graph::insert_libfunc): the function, with the instructions every call
+/// to it uses made once (each argument's cast to its parameter's type, each parameter's declaration, and the cast to
+/// the return type), so a call shares them instead of copying the function or making them again.
+pub struct LibCall {
+    pub libfunc: LibFunc,
+    /// For each parameter, the cast an argument gets (None when the parameter is untyped).
+    pub arg_casts: Vec<Option<Arc<dyn Instruction>>>,
+    /// For each parameter, its declaration (when the function takes its arguments as variables).
+    pub declares: Vec<Arc<dyn Instruction>>,
+    pub return_cast: Option<Arc<dyn Instruction>>,
+}
+impl LibCall {
+    pub fn new(func: LibFunc) -> Self {
+        let arg_casts = func.params.iter()
+            .map(|param| (!param.param_type.empty()).then(|| Arc::new(Base::Cast(param.param_type.clone())) as Arc<dyn Instruction>))
+            .collect();
+        let declares = func.params.iter()
+            .map(|param| Arc::new(Base::DeclareVar(ArcStr::from(param.name.as_ref()), param.param_type.clone().into())) as Arc<dyn Instruction>)
+            .collect();
+        let return_cast = func.return_type.as_ref().map(|rtype| Arc::new(Base::Cast(rtype.clone())) as Arc<dyn Instruction>);
+        Self { libfunc: func, arg_casts, declares, return_cast }
+    }
+}
+impl Deref for LibCall {
+    type Target = LibFunc;
+    fn deref(&self) -> &LibFunc {
+        &self.libfunc
+    }
+}
+impl Debug for LibCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Debug::fmt(&self.libfunc, f)
+    }
+}
+
 impl Display for LibFunc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut rtype = String::from("Void");

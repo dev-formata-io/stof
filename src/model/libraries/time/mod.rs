@@ -100,7 +100,7 @@ lazy_static! {
 /// Parse a ms timestamp from the stack into a chrono UTC DateTime.
 fn pop_ms_as_datetime(env: &mut ProcEnv) -> Option<DateTime<Utc>> {
     if let Some(var) = env.stack.pop() {
-        match var.val.read().deref() {
+        match var.read().deref() {
             Val::Num(num) => {
                 let ms = num.float(Some(Units::Milliseconds)).abs() as i64;
                 return DateTime::from_timestamp_millis(ms);
@@ -340,7 +340,7 @@ impl Instruction for TimeIns {
             },
             Self::Diff => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Num(num) => {
                             let millis = num.float(Some(Units::Milliseconds));
                             let now = SystemTime::now();
@@ -355,7 +355,7 @@ impl Instruction for TimeIns {
             },
             Self::DiffNano => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Num(num) => {
                             let nanos = num.float(Some(Units::Nanoseconds));
                             let now = SystemTime::now();
@@ -370,8 +370,8 @@ impl Instruction for TimeIns {
             },
             Self::Sleep => {
                 let duration;
-                if let Some(val) = env.stack.pop() {
-                    if let Some(num) = val.val.write().try_num() {
+                if let Some(mut val) = env.stack.pop() {
+                    if let Some(num) = val.write().try_num() {
                         duration = num.float(Some(Units::Milliseconds));
                     } else {
                         return Err(Error::TimeSleep);
@@ -396,7 +396,7 @@ impl Instruction for TimeIns {
             },
             Self::ToRFC3339 => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Num(num) => {
                             let ms = num.float(Some(Units::Milliseconds)).abs() as i64;
                             if let Some(time) = DateTime::from_timestamp_millis(ms) {
@@ -411,7 +411,7 @@ impl Instruction for TimeIns {
             },
             Self::ToRFC2822 => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Num(num) => {
                             let ms = num.float(Some(Units::Milliseconds)).abs() as i64;
                             if let Some(time) = DateTime::from_timestamp_millis(ms) {
@@ -426,7 +426,7 @@ impl Instruction for TimeIns {
             },
             Self::FromRFC3339 => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(val) => {
                             if let Ok(res) = DateTime::parse_from_rfc3339(val.as_str()) {
                                 let milli = res.timestamp_millis();
@@ -441,7 +441,7 @@ impl Instruction for TimeIns {
             },
             Self::FromRFC2822 => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(val) => {
                             if let Ok(res) = DateTime::parse_from_rfc2822(val.as_str()) {
                                 let milli = res.timestamp_millis();
@@ -504,7 +504,7 @@ impl Instruction for TimeIns {
             Self::AddMonths => {
                 // Stack: ts (bottom), n (top)
                 let n = if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Num(num) => num.float(None) as i32,
                         _ => return Err(Error::Custom("Time.add_months: n must be a number".into())),
                     }
@@ -533,7 +533,7 @@ impl Instruction for TimeIns {
             Self::AddDays => {
                 // Stack: ts (bottom), n (top)
                 let n = if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Num(num) => num.float(None) as i64,
                         _ => return Err(Error::Custom("Time.add_days: n must be a number".into())),
                     }
@@ -556,7 +556,7 @@ impl Instruction for TimeIns {
             Self::StartOfPeriod => {
                 // Stack: ts (bottom), schedule str (top)
                 let schedule = if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(s) => s.to_string(),
                         _ => return Err(Error::Custom("Time.start_of_period: schedule must be a string".into())),
                     }
@@ -617,7 +617,7 @@ impl Instruction for TimeIns {
             Self::StartOfWeek => {
                 // Stack: ts (bottom), start_day int (top) — 0=Mon (default), 6=Sun
                 let start_day = if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Num(num) => (num.float(None) as u32).min(6),
                         _ => return Err(Error::Custom("Time.start_of_week: start_day must be a number".into())),
                     }

@@ -318,7 +318,7 @@ impl Runtime {
                         // Propagate the error back to the awaiting process, so that it can optionally handle it itself
                         if !graph.quiet { println!("{} {}{}{}{}{}\n{}", "await error".red().bold(), "(".dimmed(), waiting_proc.env.pid.as_ref().dimmed().purple(), " waiting on ".dimmed(), error_proc.env.pid.as_ref().dimmed().cyan(), ")".dimmed(), error_proc.error_report(&graph)); }
                         if let Some(error) = error_proc.error {
-                            waiting_proc.instructions.instructions.push_front(Arc::new(Base::CtrlAwaitError(Box::new(Error::AwaitError(Box::new(error))))));
+                            waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::AwaitError(Box::new(error)))))]);
                         }
                         to_run.push(id.clone());
                     } else if let Some(max) = &waiting_proc.env.max_execution_time {
@@ -326,7 +326,7 @@ impl Runtime {
                             if &start.elapsed() > max {
                                 // If the waiting process has outlived its ttl, then error
                                 if !graph.quiet { println!("{} {}{}{}{}{}", "await timeout error".red().bold(), "(".dimmed(), waiting_proc.env.pid.as_ref().dimmed().purple(), " waiting on ".dimmed(), wait_id.as_ref().dimmed().cyan(), ")".dimmed()); }
-                                waiting_proc.instructions.instructions.push_front(Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout))));
+                                waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
                                 to_run.push(id.clone());
                             }
                         }
@@ -340,7 +340,7 @@ impl Runtime {
                         if &start.elapsed() > max {
                             // If the sleeping process has outlived its ttl, then error
                             if !graph.quiet { println!("{} {}{}{}", "sleep timeout error".red().bold(), "(".dimmed(), sleeping_proc.env.pid.as_ref().dimmed().purple(), ")".dimmed()); }
-                            sleeping_proc.instructions.instructions.push_front(Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout))));
+                            sleeping_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
                             to_run.push(id.clone());
                         }
                     }
@@ -548,7 +548,7 @@ impl Runtime {
                         // Propagate the error back to the awaiting process, so that it can optionally handle it itself
                         if !graph.quiet { println!("{} {}{}{}{}{}\n{}", "await error".red().bold(), "(".dimmed(), waiting_proc.env.pid.as_ref().dimmed().purple(), " waiting on ".dimmed(), error_proc.env.pid.as_ref().dimmed().cyan(), ")".dimmed(), error_proc.error_report(&graph)); }
                         if let Some(error) = error_proc.error {
-                            waiting_proc.instructions.instructions.push_front(Arc::new(Base::CtrlAwaitError(Box::new(Error::AwaitError(Box::new(error))))));
+                            waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::AwaitError(Box::new(error)))))]);
                         }
                         to_run.push(id.clone());
                     } else if let Some(max) = &waiting_proc.env.max_execution_time {
@@ -556,7 +556,7 @@ impl Runtime {
                             if &start.elapsed() > max {
                                 // If the waiting process has outlived its ttl, then error
                                 if !graph.quiet { println!("{} {}{}{}{}{}", "await timeout error".red().bold(), "(".dimmed(), waiting_proc.env.pid.as_ref().dimmed().purple(), " waiting on ".dimmed(), wait_id.as_ref().dimmed().cyan(), ")".dimmed()); }
-                                waiting_proc.instructions.instructions.push_front(Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout))));
+                                waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
                                 to_run.push(id.clone());
                             }
                         }
@@ -570,7 +570,7 @@ impl Runtime {
                         if &start.elapsed() > max {
                             // If the sleeping process has outlived its ttl, then error
                             if !graph.quiet { println!("{} {}{}{}", "sleep timeout error".red().bold(), "(".dimmed(), sleeping_proc.env.pid.as_ref().dimmed().purple(), ")".dimmed()); }
-                            sleeping_proc.instructions.instructions.push_front(Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout))));
+                            sleeping_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
                             to_run.push(id.clone());
                         }
                     }
@@ -670,6 +670,7 @@ impl Runtime {
                                 search: None,
                                 args: Default::default(),
                                 oself: None,
+                                site: Default::default(),
                             }) as Arc<dyn Instruction>;
                             let proc = Process::from(instruction);
                             self.push_running_proc(proc, graph);
@@ -686,6 +687,7 @@ impl Runtime {
                     search: None,
                     args: Default::default(),
                     oself: None,
+                    site: Default::default(),
                 }) as Arc<dyn Instruction>;
                 let proc = Process::from(instruction);
                 self.push_running_proc(proc, graph);
@@ -698,8 +700,8 @@ impl Runtime {
     fn run_report(&self, graph: &Graph, throw: bool) -> Result<String, String> {
         let mut output = String::from("");
         for (_, success) in &self.done {
-            if success.env.call_stack.len() < 1 && success.instructions.executed.len() > 0 {
-                let func = success.instructions.executed[0].clone();
+            if success.env.call_stack.len() < 1 && success.instructions.entry.is_some() {
+                let func = success.instructions.entry.clone().unwrap(); // is_some above
                 if let Some(func) = func.as_dyn_any().downcast_ref::<Base>() {
                     match func {
                         Base::Literal(val) => {
@@ -711,7 +713,7 @@ impl Runtime {
                                     }
                                     // Only print something if there's a result
                                     if let Some(res) = &success.result {
-                                        let suc_str = res.val.read().print(graph);
+                                        let suc_str = res.read().print(graph);
                                         let msg = format!("{} {} {} {} {}\n", "main".purple(), func_path.italic().dimmed(), name.as_ref().italic().blue(), "...".dimmed(), suc_str.bold().bright_cyan());
                                         if output.len() < 1 { output.push('\n'); }
                                         output.push_str(&msg);
@@ -764,6 +766,7 @@ impl Runtime {
                                 search: None,
                                 args: Default::default(),
                                 oself: None,
+                                site: Default::default(),
                             }) as Arc<dyn Instruction>;
                             let proc = Process::from(instruction);
                             rt.push_running_proc(proc, graph);
@@ -780,6 +783,7 @@ impl Runtime {
                     search: None,
                     args: Default::default(),
                     oself: None,
+                    site: Default::default(),
                 }) as Arc<dyn Instruction>;
                 let proc = Process::from(instruction);
                 rt.push_running_proc(proc, graph);
@@ -799,8 +803,8 @@ impl Runtime {
 
         let mut output = String::from("");
         for (_, success) in &rt.done {
-            if success.env.call_stack.len() < 1 && success.instructions.executed.len() > 0 {
-                let func = success.instructions.executed[0].clone();
+            if success.env.call_stack.len() < 1 && success.instructions.entry.is_some() {
+                let func = success.instructions.entry.clone().unwrap(); // is_some above
                 if let Some(func) = func.as_dyn_any().downcast_ref::<Base>() {
                     match func {
                         Base::Literal(val) => {
@@ -812,7 +816,7 @@ impl Runtime {
                                     }
                                     // Only print something if there's a result
                                     if let Some(res) = &success.result {
-                                        let suc_str = res.val.read().print(&graph);
+                                        let suc_str = res.read().print(&graph);
                                         let msg = format!("{} {} {} {} {}\n", "main".purple(), func_path.italic().dimmed(), name.as_ref().italic().blue(), "...".dimmed(), suc_str.bold().bright_cyan());
                                         if output.len() < 1 { output.push('\n'); }
                                         output.push_str(&msg);
@@ -882,6 +886,7 @@ impl Runtime {
                                 search: None,
                                 args: Default::default(),
                                 oself: None,
+                                site: Default::default(),
                             }) as Arc<dyn Instruction>;
                             let proc = Process::from(instruction);
                             let pid = rt.push_running_proc(proc, graph);
@@ -899,6 +904,7 @@ impl Runtime {
                     search: None,
                     args: Default::default(),
                     oself: None,
+                    site: Default::default(),
                 }) as Arc<dyn Instruction>;
                 let proc = Process::from(instruction);
                 let pid = rt.push_running_proc(proc, graph);
@@ -909,8 +915,8 @@ impl Runtime {
         rt.run_to_complete(graph);
         let mut output = String::from("");
         for (_, success) in &rt.done {
-            if success.env.call_stack.len() < 1 && success.instructions.executed.len() > 0 {
-                let func = success.instructions.executed[0].clone();
+            if success.env.call_stack.len() < 1 && success.instructions.entry.is_some() {
+                let func = success.instructions.entry.clone().unwrap(); // is_some above
                 if let Some(func) = func.as_dyn_any().downcast_ref::<Base>() {
                     match func {
                         Base::Literal(val) => {
@@ -922,7 +928,7 @@ impl Runtime {
                                     }
                                     // Only print something if there's a result
                                     if let Some(res) = &success.result {
-                                        let suc_str = res.val.read().print(&graph);
+                                        let suc_str = res.read().print(&graph);
                                         let msg = format!("{} {} {} {} {}\n", "main".purple(), func_path.italic().dimmed(), name.as_ref().italic().blue(), "...".dimmed(), suc_str.bold().bright_cyan());
                                         if output.len() < 1 { output.push('\n'); }
                                         output.push_str(&msg);
@@ -982,7 +988,7 @@ impl Runtime {
         fn collect(val: &Val, out: &mut FxHashSet<NodeRef>) {
             match val {
                 Val::Obj(nref) => { out.insert(nref.clone()); },
-                Val::List(vals) | Val::Tup(vals) => for val in vals { collect(&val.read(), out); },
+                Val::List(vals) | Val::Tup(vals) => for val in vals.iter() { collect(&val.read(), out); },
                 Val::Set(vals) => for val in vals { collect(&val.read(), out); },
                 Val::Map(map) => for (key, val) in map { collect(&key.read(), out); collect(&val.read(), out); },
                 _ => {}
@@ -994,7 +1000,7 @@ impl Runtime {
         let mut referenced = FxHashSet::default();
         for dref in graph.data.keys() {
             if let Some(field) = graph.get_stof_data::<Field>(dref) {
-                collect(&field.value.val.read(), &mut referenced);
+                collect(&field.value.read(), &mut referenced);
             }
         }
         let leaked: FxHashSet<NodeRef> = created.into_iter().filter(|nref| !referenced.contains(nref)).collect();
@@ -1030,6 +1036,7 @@ impl Runtime {
                                 search: None,
                                 args: Default::default(),
                                 oself: None,
+                                site: Default::default(),
                             }) as Arc<dyn Instruction>;
                             let proc = Process::from(instruction);
                             count += 1;
@@ -1052,6 +1059,7 @@ impl Runtime {
                     search: None,
                     args: Default::default(),
                     oself: None,
+                    site: Default::default(),
                 }) as Arc<dyn Instruction>;
                 let proc = Process::from(instruction);
                 count += 1;
@@ -1067,8 +1075,8 @@ impl Runtime {
         // Create and set callbacks for printing successes and failures
         rt.done_callback = Some(Box::new(|graph, success| {
             // if this is top-level and executed something, print out a success message
-            if success.env.call_stack.len() < 1 && success.instructions.executed.len() > 0 {
-                let func = success.instructions.executed[0].clone();
+            if success.env.call_stack.len() < 1 && success.instructions.entry.is_some() {
+                let func = success.instructions.entry.clone().unwrap(); // is_some above
                 if let Some(func) = func.as_dyn_any().downcast_ref::<Base>() {
                     match func {
                         Base::Literal(val) => {
@@ -1167,8 +1175,8 @@ impl Runtime {
                     // failed before the call started (Ex. a missing required argument)
                     func_ref = entry_funcs[&failure.env.pid].clone();
                     err_str = failure.error_report(graph);
-                } else if failure.env.call_stack.len() < 1 && failure.instructions.executed.len() > 0 {
-                    let func = failure.instructions.executed[0].clone();
+                } else if failure.env.call_stack.len() < 1 && failure.instructions.entry.is_some() {
+                    let func = failure.instructions.entry.clone().unwrap(); // is_some above
                     if let Some(func) = func.as_dyn_any().downcast_ref::<Base>() {
                         match func {
                             Base::Literal(val) => {
@@ -1263,6 +1271,7 @@ impl Runtime {
             search: Some(search.into()),
             args: arguments,
             oself: None,
+            site: Default::default(),
         });
         Self::eval(graph, instruction)
     }
@@ -1281,6 +1290,7 @@ impl Runtime {
             search: Some(search.into()),
             args: arguments,
             oself: None,
+            site: Default::default(),
         });
         Self::async_eval(graph, instruction).await
     }
@@ -1300,6 +1310,7 @@ impl Runtime {
             search: None,
             args: arguments,
             oself: None,
+            site: Default::default(),
         });
         Self::eval(graph, instruction)
     }
@@ -1460,6 +1471,7 @@ impl JsTask {
             search: Some(search.into()),
             args: arguments,
             oself: None,
+            site: Default::default(),
         });
         Self::eval(graph, instruction, None)
     }
@@ -1584,6 +1596,7 @@ impl SourceCall {
             search: None,
             args: arguments,
             oself: Some(Arc::new(Base::Literal(Val::Obj(context)))),
+            site: Default::default(),
         });
         Ok((source, instruction))
     }

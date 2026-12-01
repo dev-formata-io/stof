@@ -14,6 +14,7 @@
 // limitations under the License.
 //
 
+use crate::runtime::Item;
 use std::{mem::swap, ops::{Deref, DerefMut}, sync::Arc, time::Duration};
 use arcstr::{literal, ArcStr};
 use imbl::{vector, OrdSet, Vector};
@@ -23,7 +24,7 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "log")]
 use crate::model::stof_std::print::{std_log_debug, std_log_error, std_log_info, std_log_trace, std_log_warn};
-use crate::{model::{Field, Func, Graph, Profile, Prototype, SELF_STR_KEYWORD, SPath, SUPER_STR_KEYWORD, stof_std::{assert::{assert, assert_eq, assert_neq, assert_not, assert_not_null, assert_null, throw}, containers::{std_copy, std_drop, std_funcs, std_list, std_map, std_set, std_shallow_drop, std_swap}, exit::stof_exit, ops::{std_blobify, std_callstack, std_format_content_type, std_formats, std_graph_id, std_has_format, std_has_lib, std_libs, std_max, std_min, std_inf, std_nan, std_nanoid, std_sha256, std_parse, std_peek, std_stringify, std_trace, std_tracestack}, print::{dbg, err, pln, prompt, string, xmltag}, sleep::stof_sleep}}, runtime::{Error, Prompt, Type, Units, Val, ValRef, Variable, instruction::{Instruction, Instructions}, instructions::{Base, DUPLICATE, EXIT, call::FuncCall, list::{NEW_LIST, PUSH_LIST}, map::{NEW_MAP, PUSH_MAP}, set::{NEW_SET, PUSH_SET}}, memory, proc::ProcEnv}};
+use crate::{model::{Field, Func, Graph, Profile, Prototype, SELF_STR_KEYWORD, SPath, SUPER_STR_KEYWORD, stof_std::{assert::{assert, assert_eq, assert_neq, assert_not, assert_not_null, assert_null, throw}, containers::{std_copy, std_drop, std_funcs, std_list, std_map, std_set, std_shallow_drop, std_swap}, exit::stof_exit, ops::{std_blobify, std_callstack, std_format_content_type, std_formats, std_graph_id, std_has_format, std_has_lib, std_libs, std_max, std_min, std_inf, std_nan, std_nanoid, std_sha256, std_parse, std_peek, std_stringify, std_trace, std_tracestack}, print::{dbg, err, pln, prompt, string, xmltag}, sleep::stof_sleep}}, runtime::{Error, Prompt, Type, Units, Val, Variable, instruction::{Instruction, Instructions}, instructions::{Base, DUPLICATE, EXIT, call::FuncCall, list::{NEW_LIST, PUSH_LIST}, map::{NEW_MAP, PUSH_MAP}, set::{NEW_SET, PUSH_SET}}, memory, proc::ProcEnv}};
 
 #[cfg(feature = "system")]
 use crate::model::stof_std::ops::{std_env, std_set_env, std_remove_env, std_env_vars};
@@ -277,7 +278,7 @@ impl Instruction for StdIns {
                     if !seen_str {
                         if var.gen_type() == Type::Str { seen_str = true; }
                     }
-                    let out = var.val.read().print(&graph);
+                    let out = var.read().print(&graph);
                     output.push(out);
                 }
                 let mut sep = "";
@@ -301,7 +302,7 @@ impl Instruction for StdIns {
                     if !seen_str {
                         if var.gen_type() == Type::Str { seen_str = true; }
                     }
-                    let out = var.val.read().print(&graph);
+                    let out = var.read().print(&graph);
                     output.push(out);
                 }
                 let mut sep = "";
@@ -323,7 +324,7 @@ impl Instruction for StdIns {
                     if !seen_str {
                         if var.gen_type() == Type::Str { seen_str = true; }
                     }
-                    let out = var.val.read().debug(&graph);
+                    let out = var.read().debug(&graph);
                     output.push(out);
                 }
                 let mut sep = "";
@@ -345,7 +346,7 @@ impl Instruction for StdIns {
                     if !seen_str {
                         if var.gen_type() == Type::Str { seen_str = true; }
                     }
-                    let out = var.val.read().print(&graph);
+                    let out = var.read().print(&graph);
                     output.push(out);
                 }
                 let mut sep = "";
@@ -357,8 +358,8 @@ impl Instruction for StdIns {
             Self::XmlTag => {
                 if let Some(tag_var) = env.stack.pop() {
                     if let Some(text_var) = env.stack.pop() {
-                        let tag = tag_var.val.read().print(&graph);
-                        let text = text_var.val.read().print(&graph);
+                        let tag = tag_var.read().print(&graph);
+                        let text = text_var.read().print(&graph);
                         env.stack.push(Variable::val(Val::Str(format!("<{tag}>{text}</{tag}>").into())));
                     }
                 }
@@ -368,9 +369,9 @@ impl Instruction for StdIns {
                 if *arg_count > 2 {
                     for _ in 0..(*arg_count - 2) {
                         if let Some(var) = env.stack.pop() {
-                            match var.val.read().deref() {
+                            match var.read().deref() {
                                 Val::Prompt(prompt) => {
-                                    additional_prompts.push_front(prompt.clone());
+                                    additional_prompts.push_front((**prompt).clone());
                                 },
                                 val => {
                                     additional_prompts.push_front(Prompt::from(val.print(&graph)));
@@ -381,18 +382,18 @@ impl Instruction for StdIns {
                 }
                 if let Some(tag_var) = env.stack.pop() {
                     if let Some(text_var) = env.stack.pop() {
-                        match tag_var.val.read().deref() {
+                        match tag_var.read().deref() {
                             Val::Str(tag) => {
-                                env.stack.push(Variable::val(Val::Prompt(Prompt {
-                                    text: text_var.val.read().print(&graph).into(),
+                                env.stack.push(Variable::val(Val::Prompt(Box::new(Prompt {
+                                    text: text_var.read().print(&graph).into(),
                                     tag: Some(tag.clone()),
                                     prompts: additional_prompts,
-                                })));
+                                }))));
                             },
                             _ => {
-                                let mut prompt = Prompt::from(text_var.val.read().print(&graph));
+                                let mut prompt = Prompt::from(text_var.read().print(&graph));
                                 prompt.prompts = additional_prompts;
-                                env.stack.push(Variable::val(Val::Prompt(prompt)));
+                                env.stack.push(Variable::val(Val::Prompt(prompt.into())));
                             }
                         }
                     }
@@ -401,8 +402,8 @@ impl Instruction for StdIns {
             
             Self::Sleep => {
                 let duration;
-                if let Some(val) = env.stack.pop() {
-                    if let Some(num) = val.val.write().try_num() {
+                if let Some(mut val) = env.stack.pop() {
+                    if let Some(num) = val.write().try_num() {
                         duration = num.float(Some(Units::Milliseconds));
                     } else {
                         return Err(Error::StackError);
@@ -455,8 +456,8 @@ impl Instruction for StdIns {
             Self::Assert => {
                 let message = assert_message(env, graph);
                 if let Some(val) = env.stack.pop() {
-                    if !val.val.read().truthy() {
-                        let detail = format!("'{}' is not truthy", val.val.read().print(&graph));
+                    if !val.read().truthy() {
+                        let detail = format!("'{}' is not truthy", val.read().print(&graph));
                         return Err(Error::AssertFailed(with_message(message, detail)));
                     }
                 }
@@ -464,8 +465,8 @@ impl Instruction for StdIns {
             Self::AssertNot => {
                 let message = assert_message(env, graph);
                 if let Some(val) = env.stack.pop() {
-                    if val.val.read().truthy() {
-                        let detail = format!("'{}' is truthy", val.val.read().print(&graph));
+                    if val.read().truthy() {
+                        let detail = format!("'{}' is truthy", val.read().print(&graph));
                         return Err(Error::AssertNotFailed(with_message(message, detail)));
                     }
                 }
@@ -475,8 +476,8 @@ impl Instruction for StdIns {
                 if let Some(val) = env.stack.pop() {
                     if let Some(other) = env.stack.pop() {
                         if let Ok(res) = val.equal(&other) {
-                            if !res.val.read().truthy() {
-                                let detail = format!("'{}' does not equal '{}'", other.val.read().print(&graph), val.val.read().print(&graph));
+                            if !res.read().truthy() {
+                                let detail = format!("'{}' does not equal '{}'", other.read().print(&graph), val.read().print(&graph));
                                 return Err(Error::AssertEqFailed(with_message(message, detail)));
                             }
                         }
@@ -486,8 +487,8 @@ impl Instruction for StdIns {
             Self::AssertNull => {
                 let message = assert_message(env, graph);
                 if let Some(val) = env.stack.pop() {
-                    if !val.val.read().empty() {
-                        let detail = format!("'{}' is not null", val.val.read().print(&graph));
+                    if !val.read().empty() {
+                        let detail = format!("'{}' is not null", val.read().print(&graph));
                         return Err(Error::AssertFailed(with_message(message, detail)));
                     }
                 }
@@ -495,7 +496,7 @@ impl Instruction for StdIns {
             Self::AssertNotNull => {
                 let message = assert_message(env, graph);
                 if let Some(val) = env.stack.pop() {
-                    if val.val.read().empty() {
+                    if val.read().empty() {
                         return Err(Error::AssertNotFailed(with_message(message, "value is null".into())));
                     }
                 }
@@ -505,8 +506,8 @@ impl Instruction for StdIns {
                 if let Some(val) = env.stack.pop() {
                     if let Some(other) = env.stack.pop() {
                         if let Ok(res) = val.equal(&other) {
-                            if res.val.read().truthy() {
-                                let detail = format!("'{}' equals '{}'", other.val.read().print(&graph), val.val.read().print(&graph));
+                            if res.read().truthy() {
+                                let detail = format!("'{}' equals '{}'", other.read().print(&graph), val.read().print(&graph));
                                 return Err(Error::AssertNotEqFailed(with_message(message, detail)));
                             }
                         }
@@ -553,7 +554,7 @@ impl Instruction for StdIns {
                     args.push(env.stack.pop().unwrap());
                 }
                 for arg in args.into_iter().rev() {
-                    match arg.val.read().deref() {
+                    match arg.read().deref() {
                         Val::Tup(vals) => {
                             if vals.len() == 2 {
                                 instructions.push(Arc::new(Base::Variable(Variable::refval(vals[0].duplicate(false)))));
@@ -589,17 +590,31 @@ impl Instruction for StdIns {
             Self::Swap => {
                 if let Some(first) = env.stack.pop() {
                     if let Some(second) = env.stack.pop() {
-                        if !Arc::ptr_eq(&first.val, &second.val) {
+                        let (mut first, mut second) = (first, second);
+                        if first.is_slot() || second.is_slot() {
+                            // a reference to an item: each place gets the other's value (as assigning it would), so
+                            // a copy of the collection made before keeps its items
+                            if first.same_cell(&second) { return Ok(None); }
+                            if first.would_hold_var(&second) || second.would_hold_var(&first) {
+                                return Err(Error::Custom(crate::runtime::HOLDS_ITSELF.into()));
+                            }
+                            let (a, b) = (first.get(), second.get());
+                            first.replace(b)?;
+                            second.replace(a)?;
+                            for obj in [first.try_obj(), second.try_obj()].into_iter().flatten() {
+                                graph.add_field_holder(&obj, None);
+                            }
+                        } else if !first.same_cell(&second) {
                             // swapped in place: neither may then hold itself (Ex. swap(a, b) with b = [a])
-                            if first.val.read().holds(&second.val.0) || second.val.read().holds(&first.val.0) {
+                            if first.would_hold_var(&second) || second.would_hold_var(&first) {
                                 return Err(Error::Custom(crate::runtime::HOLDS_ITSELF.into()));
                             }
                             // either value can end up in a field (swapped in place): their holders aren't known
                             for obj in [first.try_obj(), second.try_obj()].into_iter().flatten() {
                                 graph.add_field_holder(&obj, None);
                             }
-                            let mut first = first.val.write();
-                            let mut second = second.val.write();
+                            let mut first = first.write();
+                            let mut second = second.write();
 
                             let first = first.deref_mut();
                             let second = second.deref_mut();
@@ -612,14 +627,14 @@ impl Instruction for StdIns {
 
             Self::Functions => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Void |
                         Val::Null => {
                             let functions = Func::all_functions(&graph, &None)
                                 .into_iter()
-                                .map(|dref| ValRef::new(Val::Fn(dref.into())))
+                                .map(|dref| Item::new(Val::Fn(dref.into())))
                                 .collect::<Vector<_>>();
-                            env.stack.push(Variable::val(Val::List(functions)));
+                            env.stack.push(Variable::val(Val::List(Box::new(functions))));
                             return Ok(None);
                         },
                         Val::Str(attr) => {
@@ -627,15 +642,15 @@ impl Instruction for StdIns {
                             attributes.insert(attr.to_string());
                             let functions = Func::all_functions(&graph, &Some(attributes))
                                 .into_iter()
-                                .map(|dref| ValRef::new(Val::Fn(dref.into())))
+                                .map(|dref| Item::new(Val::Fn(dref.into())))
                                 .collect::<Vector<_>>();
-                            env.stack.push(Variable::val(Val::List(functions)));
+                            env.stack.push(Variable::val(Val::List(Box::new(functions))));
                             return Ok(None);
                         },
                         Val::Tup(attrs) |
                         Val::List(attrs) => {
                             let mut attributes = FxHashSet::default();
-                            for attr in attrs {
+                            for attr in attrs.iter() {
                                 match attr.read().deref() {
                                     Val::Str(attr) => { attributes.insert(attr.to_string()); },
                                     _ => {}
@@ -643,9 +658,9 @@ impl Instruction for StdIns {
                             }
                             let functions = Func::all_functions(&graph, &Some(attributes))
                                 .into_iter()
-                                .map(|dref| ValRef::new(Val::Fn(dref.into())))
+                                .map(|dref| Item::new(Val::Fn(dref.into())))
                                 .collect::<Vector<_>>();
-                            env.stack.push(Variable::val(Val::List(functions)));
+                            env.stack.push(Variable::val(Val::List(Box::new(functions))));
                             return Ok(None);
                         },
                         Val::Set(attrs) => {
@@ -658,9 +673,9 @@ impl Instruction for StdIns {
                             }
                             let functions = Func::all_functions(&graph, &Some(attributes))
                                 .into_iter()
-                                .map(|dref| ValRef::new(Val::Fn(dref.into())))
+                                .map(|dref| Item::new(Val::Fn(dref.into())))
                                 .collect::<Vector<_>>();
-                            env.stack.push(Variable::val(Val::List(functions)));
+                            env.stack.push(Variable::val(Val::List(Box::new(functions))));
                             return Ok(None);
                         },
                         _ => {}
@@ -702,6 +717,7 @@ impl Instruction for StdIns {
                                 cnull: false,
                                 args: vector![], // no args for a constructor
                                 oself: None,
+                                site: Default::default(),
                             }));
                         }
                     }
@@ -719,32 +735,32 @@ impl Instruction for StdIns {
                 }
                 let mut results = Vector::default();
                 for var in vars.into_iter().rev() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(path) => {
                             let mut context = None;
                             if path.starts_with(SELF_STR_KEYWORD.as_str()) || path.starts_with(SUPER_STR_KEYWORD.as_str()) {
                                 context = Some(env.self_ptr());
                             }
                             let dropped = graph.drop_path(path.as_str(), context, false);
-                            results.push_back(ValRef::new(Val::Bool(dropped)));
+                            results.push_back(Item::new(Val::Bool(dropped)));
                         },
                         Val::Obj(nref) => {
                             // cleans up fields that reference this obj as well
-                            results.push_back(ValRef::new(Val::Bool(graph.remove_node(nref, true))));
+                            results.push_back(Item::new(Val::Bool(graph.remove_node(nref, true))));
                         },
                         Val::Fn(dref) => {
-                            results.push_back(ValRef::new(Val::Bool(graph.remove_data(dref, None))));
+                            results.push_back(Item::new(Val::Bool(graph.remove_data(dref, None))));
                         },
                         Val::Data(dref) => {
-                            results.push_back(ValRef::new(Val::Bool(graph.remove_data(dref, None))));
+                            results.push_back(Item::new(Val::Bool(graph.remove_data(dref, None))));
                         },
                         _ => {}
                     }
                 }
                 if results.len() == 1 {
-                    env.stack.push(Variable::refval(results.pop_front().unwrap()));
+                    env.stack.push(Variable::from_item(results.pop_front().unwrap()));
                 } else if results.len() > 1 {
-                    env.stack.push(Variable::val(Val::List(results)));
+                    env.stack.push(Variable::val(Val::List(Box::new(results))));
                 }
             },
             Self::ShallowDrop(arg_count) => {
@@ -754,32 +770,32 @@ impl Instruction for StdIns {
                 }
                 let mut results = Vector::default();
                 for var in vars.into_iter().rev() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(path) => {
                             let mut context = None;
                             if path.starts_with(SELF_STR_KEYWORD.as_str()) || path.starts_with(SUPER_STR_KEYWORD.as_str()) {
                                 context = Some(env.self_ptr());
                             }
                             let dropped = graph.drop_path(path.as_str(), context, true);
-                            results.push_back(ValRef::new(Val::Bool(dropped)));
+                            results.push_back(Item::new(Val::Bool(dropped)));
                         },
                         Val::Obj(nref) => {
                             // cleans up fields that reference this obj as well
-                            results.push_back(ValRef::new(Val::Bool(graph.remove_node(nref, true))));
+                            results.push_back(Item::new(Val::Bool(graph.remove_node(nref, true))));
                         },
                         Val::Fn(dref) => {
-                            results.push_back(ValRef::new(Val::Bool(graph.remove_data(dref, None))));
+                            results.push_back(Item::new(Val::Bool(graph.remove_data(dref, None))));
                         },
                         Val::Data(dref) => {
-                            results.push_back(ValRef::new(Val::Bool(graph.remove_data(dref, None))));
+                            results.push_back(Item::new(Val::Bool(graph.remove_data(dref, None))));
                         },
                         _ => {}
                     }
                 }
                 if results.len() == 1 {
-                    env.stack.push(Variable::refval(results.pop_front().unwrap()));
+                    env.stack.push(Variable::from_item(results.pop_front().unwrap()));
                 } else if results.len() > 1 {
-                    env.stack.push(Variable::val(Val::List(results)));
+                    env.stack.push(Variable::val(Val::List(Box::new(results))));
                 }
             },
 
@@ -790,7 +806,7 @@ impl Instruction for StdIns {
                         if let Some(context_var) = env.stack.pop() {
                             if let Some(source_var) = env.stack.pop() {
                                 let mut context = env.self_ptr();
-                                match context_var.val.read().deref() {
+                                match context_var.read().deref() {
                                     Val::Str(path) => {
                                         let mut ctx = None;
                                         if path.starts_with(SELF_STR_KEYWORD.as_str()) || path.starts_with(SUPER_STR_KEYWORD.as_str()) {
@@ -821,7 +837,7 @@ impl Instruction for StdIns {
                                 }
                                 
                                 let mut format = "stof".to_string();
-                                match format_var.val.read().deref() {
+                                match format_var.read().deref() {
                                     Val::Str(fmt) => {
                                         format = fmt.to_string();
                                     },
@@ -832,8 +848,8 @@ impl Instruction for StdIns {
                                     }
                                 }
 
-                                let profile = profile_var.val.read().to_string();
-                                parse_source(graph, env, &format, &profile, source_var.val.read().deref(), context)?;
+                                let profile = profile_var.read().to_string();
+                                parse_source(graph, env, &format, &profile, source_var.read().deref(), context)?;
                                 env.stack.push(Variable::val(Val::Bool(true)));
                                 return Ok(None);
                             }
@@ -846,7 +862,7 @@ impl Instruction for StdIns {
                 if let Some(context_var) = env.stack.pop() {
                     if let Some(format_var) = env.stack.pop() {
                         let mut format = "json".to_string();
-                        match format_var.val.read().deref() {
+                        match format_var.read().deref() {
                             Val::Str(fmt) => {
                                 format = fmt.to_string();
                             },
@@ -858,7 +874,7 @@ impl Instruction for StdIns {
                         }
 
                         let mut ctx = None;
-                        match context_var.val.read().deref() {
+                        match context_var.read().deref() {
                             Val::Obj(nref) => {
                                 ctx = Some(nref.clone());
                             },
@@ -885,7 +901,7 @@ impl Instruction for StdIns {
                 if let Some(context_var) = env.stack.pop() {
                     if let Some(format_var) = env.stack.pop() {
                         let mut format = "json".to_string();
-                        match format_var.val.read().deref() {
+                        match format_var.read().deref() {
                             Val::Str(fmt) => {
                                 format = fmt.to_string();
                             },
@@ -897,7 +913,7 @@ impl Instruction for StdIns {
                         }
 
                         let mut ctx = None;
-                        match context_var.val.read().deref() {
+                        match context_var.read().deref() {
                             Val::Obj(nref) => {
                                 ctx = Some(nref.clone());
                             },
@@ -923,7 +939,7 @@ impl Instruction for StdIns {
 
             Self::HasFormat => {
                 if let Some(format_var) = env.stack.pop() {
-                    match format_var.val.read().deref() {
+                    match format_var.read().deref() {
                         Val::Str(format) => {
                             let mut has = graph.get_format(format.as_str()).is_some();
                             if !has {
@@ -940,13 +956,13 @@ impl Instruction for StdIns {
             Self::Formats => {
                 let formats = graph.available_formats()
                     .into_iter()
-                    .map(|fmt| ValRef::new(Val::Str(fmt.into())))
-                    .collect::<OrdSet<ValRef<Val>>>();
+                    .map(|fmt| Item::new(Val::Str(fmt.into())))
+                    .collect::<OrdSet<Item>>();
                 env.stack.push(Variable::val(Val::Set(formats)));
             },
             Self::FormatContentType => {
                 if let Some(format_var) = env.stack.pop() {
-                    match format_var.val.read().deref() {
+                    match format_var.read().deref() {
                         Val::Str(format) => {
                             let mut has = graph.get_format(format.as_str());
                             if has.is_none() {
@@ -968,9 +984,9 @@ impl Instruction for StdIns {
             Self::HasLibFunc => {
                 if let Some(func_var) = env.stack.pop() {
                     if let Some(lib_var) = env.stack.pop() {
-                        match lib_var.val.read().deref() {
+                        match lib_var.read().deref() {
                             Val::Str(lib) => {
-                                match func_var.val.read().deref() {
+                                match func_var.read().deref() {
                                     Val::Str(funcname) => {
                                         if let Some(lib) = graph.libfuncs.get(lib.as_str()) {
                                             if let Some(_) = lib.get(funcname.as_str()) {
@@ -1001,15 +1017,15 @@ impl Instruction for StdIns {
             Self::Libs => {
                 let libs = graph.libfuncs.keys()
                     .into_iter()
-                    .map(|fmt| ValRef::new(Val::Str(fmt.into())))
-                    .collect::<OrdSet<ValRef<Val>>>();
+                    .map(|fmt| Item::new(Val::Str(fmt.into())))
+                    .collect::<OrdSet<Item>>();
                 env.stack.push(Variable::val(Val::Set(libs)));
             },
 
             Self::Sha256 => {
                 use sha2::{Digest, Sha256};
                 if let Some(var) = env.stack.pop() {
-                    let hash = match var.val.read().deref() {
+                    let hash = match var.read().deref() {
                         Val::Str(text) => Sha256::digest(text.as_bytes()),
                         Val::Blob(bytes) => Sha256::digest(bytes),
                         _ => return Err(Error::FuncArgsInfo("sha256 takes text or a blob".into())),
@@ -1021,7 +1037,7 @@ impl Instruction for StdIns {
             },
             Self::NanoId => {
                 if let Some(length_var) = env.stack.pop() {
-                    match length_var.val.read().deref() {
+                    match length_var.read().deref() {
                         Val::Num(num) => {
                             // nanoid loops forever on a length of 0 (or a negative one, as a huge usize)
                             let length = num.int();
@@ -1043,7 +1059,7 @@ impl Instruction for StdIns {
                 let mut res = None;
                 for _ in 0..*arg_count {
                     if let Some(var) = env.stack.pop() {
-                        let min_var = var.val.read().minimum(graph)?;
+                        let min_var = var.read().minimum(graph)?;
                         res = Some(match res {
                             Some(current) => Val::min_of(current, min_var, graph)?,
                             None => min_var,
@@ -1060,7 +1076,7 @@ impl Instruction for StdIns {
                 let mut res = None;
                 for _ in 0..*arg_count {
                     if let Some(var) = env.stack.pop() {
-                        let max_var = var.val.read().maximum(graph)?;
+                        let max_var = var.read().maximum(graph)?;
                         res = Some(match res {
                             Some(current) => Val::max_of(current, max_var, graph)?,
                             None => max_var,
@@ -1077,9 +1093,9 @@ impl Instruction for StdIns {
             Self::Callstack => {
                 let callstack = env.call_stack.iter()
                     .cloned()
-                    .map(|id| ValRef::new(Val::Fn(id.into())))
+                    .map(|id| Item::new(Val::Fn(id.into())))
                     .collect::<Vector<_>>();
-                env.stack.push(Variable::val(Val::List(callstack)));
+                env.stack.push(Variable::val(Val::List(Box::new(callstack))));
             },
             Self::Trace(arg_count) => {
                 let mut n = 10;
@@ -1088,7 +1104,7 @@ impl Instruction for StdIns {
                     let last = env.stack.pop().unwrap();
                     let mut found = false;
                     {
-                        let val = last.val.read();
+                        let val = last.read();
                         match val.deref() {
                             Val::Num(num) => {
                                 n = num.int() as usize;
@@ -1115,7 +1131,7 @@ impl Instruction for StdIns {
                     let last = env.stack.pop().unwrap();
                     let mut found = false;
                     {
-                        let val = last.val.read();
+                        let val = last.read();
                         match val.deref() {
                             Val::Num(num) => {
                                 n = num.int() as usize;
@@ -1142,7 +1158,7 @@ impl Instruction for StdIns {
             #[cfg(feature = "system")]
             Self::Env => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(var) => {
                             if let Ok(env_var) = std::env::var(var.as_str()) {
                                 env.stack.push(Variable::val(Val::Str(env_var.into())));
@@ -1160,9 +1176,9 @@ impl Instruction for StdIns {
             Self::SetEnv => {
                 if let Some(value_var) = env.stack.pop() {
                     if let Some(key_var) = env.stack.pop() {
-                        match key_var.val.read().deref() {
+                        match key_var.read().deref() {
                             Val::Str(key) => {
-                                match value_var.val.read().deref() {
+                                match value_var.read().deref() {
                                     Val::Str(value) => {
                                         unsafe {
                                             std::env::set_var(key.as_str(), value.as_str());
@@ -1181,7 +1197,7 @@ impl Instruction for StdIns {
             #[cfg(feature = "system")]
             Self::RemoveEnv => {
                 if let Some(var) = env.stack.pop() {
-                    match var.val.read().deref() {
+                    match var.read().deref() {
                         Val::Str(var) => {
                             unsafe {
                                 std::env::remove_var(var.as_str());
@@ -1198,7 +1214,7 @@ impl Instruction for StdIns {
                 use imbl::OrdMap;
                 let mut map = OrdMap::default();
                 for (k, v) in std::env::vars() {
-                    map.insert(ValRef::new(Val::Str(k.into())), ValRef::new(Val::Str(v.into())));
+                    map.insert(Item::new(Val::Str(k.into())), Item::new(Val::Str(v.into())));
                 }
                 env.stack.push(Variable::val(Val::Map(map)));
                 return Ok(None);
@@ -1220,7 +1236,7 @@ impl Instruction for StdIns {
                     if !seen_str {
                         if var.gen_type() == Type::Str { seen_str = true; }
                     }
-                    let out = var.val.read().print(&graph);
+                    let out = var.read().print(&graph);
                     output.push(out);
                 }
                 let mut sep = "";
@@ -1243,7 +1259,7 @@ impl Instruction for StdIns {
                     if !seen_str {
                         if var.gen_type() == Type::Str { seen_str = true; }
                     }
-                    let out = var.val.read().print(&graph);
+                    let out = var.read().print(&graph);
                     output.push(out);
                 }
                 let mut sep = "";
@@ -1266,7 +1282,7 @@ impl Instruction for StdIns {
                     if !seen_str {
                         if var.gen_type() == Type::Str { seen_str = true; }
                     }
-                    let out = var.val.read().print(&graph);
+                    let out = var.read().print(&graph);
                     output.push(out);
                 }
                 let mut sep = "";
@@ -1289,7 +1305,7 @@ impl Instruction for StdIns {
                     if !seen_str {
                         if var.gen_type() == Type::Str { seen_str = true; }
                     }
-                    let out = var.val.read().print(&graph);
+                    let out = var.read().print(&graph);
                     output.push(out);
                 }
                 let mut sep = "";
@@ -1312,7 +1328,7 @@ impl Instruction for StdIns {
                     if !seen_str {
                         if var.gen_type() == Type::Str { seen_str = true; }
                     }
-                    let out = var.val.read().print(&graph);
+                    let out = var.read().print(&graph);
                     output.push(out);
                 }
                 let mut sep = "";
@@ -1339,7 +1355,7 @@ pub fn insert_env_functions(graph: &mut Graph) {
 /// The optional message an assert was called with (its last argument), or None for null.
 fn assert_message(env: &mut ProcEnv, graph: &Graph) -> Option<String> {
     let var = env.stack.pop()?;
-    let val = var.val.read();
+    let val = var.read();
     if val.empty() { return None; }
     Some(val.print(graph))
 }

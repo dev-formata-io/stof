@@ -120,6 +120,14 @@ assert_eq(map.remove("b"), 2);
 assert_eq(map, {"a": 1});
 ```
 
+# Map::set(map: map, key: unknown, value: unknown) -> unknown
+Set the value for a key (`map[key] = value` calls this), returning the old value (or null). The value is assigned, as a variable is: a list given here is a copy, where `insert` shares it.
+```rust
+const m = map();
+m['a'] = 1; // Map::set(m, 'a', 1)
+assert_eq(m['a'], 1);
+```
+
 # Map::values(this: map) -> list
 A list of this map's values.
 ```rust

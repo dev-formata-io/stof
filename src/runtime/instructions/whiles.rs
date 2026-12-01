@@ -14,12 +14,12 @@
 // limitations under the License.
 //
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use arcstr::ArcStr;
 use imbl::Vector;
 use serde::{Deserialize, Serialize};
 use crate::runtime::instructions::unique_tag;
-use crate::{model::Graph, runtime::{instruction::{Instruction, Instructions}, instructions::{Base, ConsumeStack, PUSH_SYMBOL_SCOPE, TRUTHY}, proc::ProcEnv, Error}};
+use crate::{model::Graph, runtime::{instruction::{Instruction, Instructions}, instructions::{Base, PUSH_SYMBOL_SCOPE}, proc::ProcEnv, Error}};
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,74 +35,57 @@ pub struct WhileIns {
     // added control flow stuff for flexibility
     pub declare: Option<Arc<dyn Instruction>>,
     pub inc: Option<Arc<dyn Instruction>>,
+
+    /// What this loop runs, made the first time it's needed: it's the same every time (the loop's tags are its own,
+    /// and the depths it ends at are kept on its entry when it starts, see LoopEntry). Never stored in documents.
+    #[serde(skip)]
+    pub expanded: OnceLock<Arc<Vec<Arc<dyn Instruction>>>>,
 }
 #[typetag::serde(name = "WhileIns")]
 impl Instruction for WhileIns {
-    fn exec(&self, env: &mut ProcEnv, _graph: &mut Graph) -> Result<Option<Instructions>, Error> {
-        // Create a tag for this loop (control statements)
-        let mut tag: ArcStr = unique_tag();
-        if let Some(ctag) = &self.tag {
-            tag = ctag.clone();
-        }
-
-        // Create break and continue tags
-        let continue_tag: ArcStr = format!("{}_con", &tag).into();
-        let break_tag: ArcStr = format!("{}_brk", &tag).into();
-
-        // Record scopes for poping at end
-        let scope_count = env.table.scopes.len();
-        let while_count = env.loop_stack.len();
-
-        let mut instructions = Instructions::with_capacity(self.ins.len() + 16);
-        instructions.push(Arc::new(Base::PushLoop(tag)));
-
-        if let Some(declare) = &self.declare {
-            instructions.push(declare.clone());
-        }
-        
-        let top_tag: ArcStr = unique_tag();
-        let end_tag: ArcStr = unique_tag();
-
-        instructions.push(Arc::new(Base::Tag(top_tag.clone())));
-        {
-            // Test if the value is truthy, go to end_tag if not
-            instructions.push(self.test.clone());
-            instructions.push(TRUTHY.clone());
-            instructions.push(Arc::new(Base::CtrlForwardToIfNotTruthy(end_tag.clone(), ConsumeStack::Consume)));
-            
-            // Do the thing
-            instructions.push(PUSH_SYMBOL_SCOPE.clone());
-            instructions.append(&self.ins);
-
-            // Continue statements will go to here
-            instructions.push(Arc::new(Base::Tag(continue_tag.clone())));
-            instructions.push(Arc::new(Base::PopLoopUntilDepth(while_count + 1)));
-            instructions.push(Arc::new(Base::PopSymbolScopeUntilDepth(scope_count + 1))); // take loop count into consideration
-
-            // If we have an inc expr, do that now before we start the loop again
-            if let Some(inc) = &self.inc {
-                instructions.push(inc.clone());
-            }
-
-            // Go back to the top in our special loopy way
-            instructions.push(Arc::new(Base::CtrlLoopBackTo {
-                top_tag,
-                test: self.test.clone(),
-                end_tag: end_tag.clone(),
-                ins: Arc::new(self.ins.clone()),
-                continue_tag,
-                loop_count: while_count,
-                scope_count,
-                inc: self.inc.clone()
-            }));
-        }
-
-        // Break statements will go here, as well as our jump if not truthy
-        instructions.push(Arc::new(Base::Tag(break_tag)));
-        instructions.push(Arc::new(Base::Tag(end_tag)));
-        instructions.push(Arc::new(Base::PopLoopUntilDepth(while_count)));
-        instructions.push(Arc::new(Base::PopSymbolScopeUntilDepth(scope_count)));
+    fn exec(&self, _env: &mut ProcEnv, _graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        let mut instructions = Instructions::default();
+        for ins in self.expansion().iter() { instructions.push(ins.clone()); }
         Ok(Some(instructions))
+    }
+
+    fn expand_static(&self) -> Option<Vec<Arc<dyn Instruction>>> {
+        Some(self.expansion().as_ref().clone())
+    }
+}
+impl WhileIns {
+    /// What this loop always expands into, whatever the process and graph (see `Instruction::expand_static`).
+    fn expansion(&self) -> &Arc<Vec<Arc<dyn Instruction>>> {
+        self.expanded.get_or_init(|| {
+            let tag: ArcStr = self.tag.clone().unwrap_or_else(unique_tag);
+            let continue_tag: ArcStr = format!("{}_con", &tag).into();
+            let break_tag: ArcStr = format!("{}_brk", &tag).into();
+            let top_tag: ArcStr = unique_tag();
+            let end_tag: ArcStr = unique_tag();
+            // a labeled loop's tag is its label, which another loop can have too: its entry needs one of its own
+            let entry_tag: ArcStr = if self.tag.is_some() { unique_tag() } else { tag.clone() };
+
+            // one pass: the test, the body in its own scope, the end of the pass, and the increment
+            let mut pass: Vec<Arc<dyn Instruction>> = Vec::with_capacity(self.ins.len() + 6);
+            pass.push(self.test.clone());
+            pass.push(Arc::new(Base::CtrlLoopTest(end_tag.clone())));
+            pass.push(PUSH_SYMBOL_SCOPE.clone());
+            pass.extend(self.ins.iter().cloned());
+            pass.push(Arc::new(Base::Tag(continue_tag.clone())));
+            pass.push(Arc::new(Base::LoopNext(entry_tag.clone())));
+            if let Some(inc) = &self.inc { pass.push(inc.clone()); }
+
+            let mut instructions: Vec<Arc<dyn Instruction>> = Vec::with_capacity(pass.len() + 8);
+            instructions.push(Arc::new(Base::EnterLoop(entry_tag.clone(), break_tag.clone(), continue_tag)));
+            if let Some(declare) = &self.declare { instructions.push(declare.clone()); }
+            instructions.push(Arc::new(Base::Tag(top_tag.clone())));
+            instructions.extend(pass.iter().cloned());
+            instructions.push(Arc::new(Base::CtrlLoopBack(top_tag, Arc::new(pass))));
+            instructions.push(Arc::new(Base::Tag(break_tag)));
+            instructions.push(Arc::new(Base::Tag(end_tag)));
+            instructions.push(Arc::new(Base::LoopExit(entry_tag)));
+            Arc::new(instructions)
+        })
     }
 }
 
@@ -118,11 +101,11 @@ mod tests {
     fn for_range_loop() {
         let mut outer_block = Block::default();
         outer_block.ins.push_back(Arc::new(Base::Literal(Val::Num(Num::Int(0)))));
-        outer_block.ins.push_back(Arc::new(Base::DeclareVar(literal!("total"), Type::Void)));
+        outer_block.ins.push_back(Arc::new(Base::DeclareVar(literal!("total"), Type::Void.into())));
 
         let mut declare = Block::default();
         declare.ins.push_back(Arc::new(Base::Literal(Val::Num(Num::Int(0)))));
-        declare.ins.push_back(Arc::new(Base::DeclareVar(literal!("i"), Type::Void)));
+        declare.ins.push_back(Arc::new(Base::DeclareVar(literal!("i"), Type::Void.into())));
 
         let mut test_block = Block::default();
         test_block.ins.push_back(Arc::new(OpIns {
@@ -146,6 +129,7 @@ mod tests {
             ins: Default::default(),
             declare: Some(Arc::new(declare)),
             inc: Some(Arc::new(inc_block)),
+            expanded: Default::default(),
         };
         //while_loop.ins.push_back(Arc::new(Base::CtrlForwardTo(literal!("continue"))));
         while_loop.ins.push_back(Arc::new(OpIns {
@@ -167,8 +151,8 @@ mod tests {
 
 
     #[test]
-    /// Looping must not wipe the process's execution history: the first executed
-    /// instruction is how the test/main reporters identify which function finished.
+    /// Looping must not lose the process's entry: the first instruction it ran is how the test/main reporters
+    /// identify which function finished.
     fn loop_keeps_execution_history() {
         use crate::runtime::{instruction::Instructions, proc::{ProcEnv, ProcRes}};
 
@@ -180,7 +164,7 @@ mod tests {
         }));
         let mut declare = Block::default();
         declare.ins.push_back(Arc::new(Base::Literal(Val::Num(Num::Int(0)))));
-        declare.ins.push_back(Arc::new(Base::DeclareVar(literal!("i"), Type::Void)));
+        declare.ins.push_back(Arc::new(Base::DeclareVar(literal!("i"), Type::Void.into())));
         let mut inc_block = Block::default();
         inc_block.ins.push_back(Arc::new(OpIns {
             lhs: Arc::new(Base::LoadVariable(literal!("i"), false, false)),
@@ -194,6 +178,7 @@ mod tests {
             ins: Default::default(),
             declare: Some(Arc::new(declare)),
             inc: Some(Arc::new(inc_block)),
+            expanded: Default::default(),
         };
 
         let marker = literal!("history_start");
@@ -210,9 +195,9 @@ mod tests {
                 _ => break,
             }
         }
-        match instructions.executed.front().and_then(|ins| ins.as_dyn_any().downcast_ref::<Base>().cloned()) {
+        match instructions.entry.as_ref().and_then(|ins| ins.as_dyn_any().downcast_ref::<Base>().cloned()) {
             Some(Base::Tag(tag)) => assert_eq!(tag, marker),
-            other => panic!("execution history lost its start after a loop: {:?}", other),
+            other => panic!("the process lost its entry after a loop: {:?}", other),
         }
     }
 }

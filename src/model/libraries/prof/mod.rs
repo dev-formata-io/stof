@@ -61,7 +61,7 @@ impl Instruction for ProfIns {
         match self {
             Self::NameCheck(prof_name) => {
                 if let Some(name_var) = env.stack.pop() {
-                    match name_var.val.read().deref() {
+                    match name_var.read().deref() {
                         Val::Str(name) => {
                             env.stack.push(Variable::val(Val::Bool(name == prof_name)));
                             return Ok(None);

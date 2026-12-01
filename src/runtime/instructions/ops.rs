@@ -18,7 +18,7 @@ use std::sync::Arc;
 use arcstr::ArcStr;
 use serde::{Deserialize, Serialize};
 use crate::runtime::instructions::unique_tag;
-use crate::{model::Graph, runtime::{instruction::{Instruction, Instructions}, instructions::{Base, ConsumeStack, TRUTHY, BINARY_ADD, BINARY_BIT_AND, BINARY_BIT_OR, BINARY_BIT_SHIFT_LEFT, BINARY_BIT_SHIFT_RIGHT, BINARY_BIT_XOR, BINARY_DIVIDE, BINARY_EQUAL, BINARY_GREATER_THAN, BINARY_GREATER_THAN_OR_EQ, BINARY_LESS_THAN, BINARY_LESS_THAN_OR_EQ, BINARY_MODULUS, BINARY_MULTIPLY, BINARY_NOT_EQUAL, BINARY_SUBTRACT}, proc::ProcEnv, Error}};
+use crate::{model::{Graph, SELF_STR_KEYWORD, SUPER_STR_KEYWORD}, runtime::{instruction::{Instruction, Instructions}, instructions::{Base, ConsumeStack, TRUTHY, BINARY_ADD, BINARY_BIT_AND, BINARY_BIT_OR, BINARY_BIT_SHIFT_LEFT, BINARY_BIT_SHIFT_RIGHT, BINARY_BIT_XOR, BINARY_DIVIDE, BINARY_EQUAL, BINARY_GREATER_THAN, BINARY_GREATER_THAN_OR_EQ, BINARY_LESS_THAN, BINARY_LESS_THAN_OR_EQ, BINARY_MODULUS, BINARY_MULTIPLY, BINARY_NOT_EQUAL, BINARY_SUBTRACT}, proc::ProcEnv, Error}};
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +57,17 @@ pub struct OpIns {
 #[typetag::serde(name = "OpIns")]
 impl Instruction for OpIns {
     fn exec(&self, _env: &mut ProcEnv, _graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        Ok(Some(self.expansion()))
+    }
+
+    fn expand_static(&self) -> Option<Vec<Arc<dyn Instruction>>> {
+        Some(self.expansion().instructions.into())
+    }
+}
+impl OpIns {
+    /// What this always expands into, whatever the process and graph: a frame holds these in its place
+    /// (see `Instruction::expand_static`).
+    fn expansion(&self) -> Instructions {
         let mut instructions = Instructions::with_capacity(6);
         match self.op {
             Op::And => {
@@ -81,18 +92,59 @@ impl Instruction for OpIns {
             },
             _ => {
                 // left to right, so the right value ends up on top of the stack
-                instructions.push(self.lhs.clone());
-                instructions.push(self.rhs.clone());
-                if let Some(binary) = self.op.binary_instruction() {
-                    instructions.push(binary);
+                if let Some(fused) = self.fused_rhs() {
+                    // a comparison only reads its left value: a local variable goes on the stack as it is (Ex. i < n)
+                    match self.local_lhs() {
+                        Some(name) if !self.op.changes_left() => instructions.push(Arc::new(Base::LoadShared(name))),
+                        _ => instructions.push(self.lhs.clone()),
+                    }
+                    instructions.push(fused); // the right value and the op in one (Ex. i * 2)
+                } else {
+                    instructions.push(self.lhs.clone());
+                    instructions.push(self.rhs.clone());
+                    if let Some(binary) = self.op.binary_instruction() {
+                        instructions.push(binary);
+                    }
                 }
             },
         }
-        Ok(Some(instructions))
+        instructions
+    }
+}
+
+impl OpIns {
+    /// The right value and the op as one instruction, when the right value is a literal or a local variable's name:
+    /// what the two would do, without the right value going onto the stack (Base::BinaryLit, Base::BinaryVar).
+    fn fused_rhs(&self) -> Option<Arc<dyn Instruction>> {
+        self.op.binary_instruction()?; // only ops with a binary instruction (not && or ||)
+        if let Some(Base::Literal(val)) = self.rhs.as_dyn_any().downcast_ref::<Base>() {
+            return Some(Arc::new(Base::BinaryLit(self.op.clone(), val.clone())));
+        }
+        local_name(&self.rhs).map(|name| Arc::new(Base::BinaryVar(self.op.clone(), name)) as Arc<dyn Instruction>)
+    }
+
+    /// The left value's name, when it's a plain local variable load.
+    fn local_lhs(&self) -> Option<ArcStr> {
+        local_name(&self.lhs)
+    }
+}
+
+/// The name an instruction loads, when it loads a plain name (a local variable, if one has it): not a path, `self`,
+/// `super`, or a type.
+fn local_name(ins: &Arc<dyn Instruction>) -> Option<ArcStr> {
+    match ins.as_dyn_any().downcast_ref::<Base>()? {
+        Base::LoadVariable(name, false, false) if !name.contains('.') && !name.starts_with('<')
+            && name.as_str() != SELF_STR_KEYWORD.as_str() && name.as_str() != SUPER_STR_KEYWORD.as_str() => Some(name.clone()),
+        _ => None,
     }
 }
 
 impl Op {
+    /// Does this op change its left value to make its result (arithmetic), rather than making a new one (a comparison)?
+    pub(crate) fn changes_left(&self) -> bool {
+        matches!(self, Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod | Op::BAND | Op::BOR | Op::BXOR | Op::BSHL | Op::BSHR)
+    }
+
     /// The error when an op's values are missing from the stack (the same as the original op instructions).
     pub(crate) fn stack_error(&self) -> Error {
         match self {

@@ -17,7 +17,8 @@
 use std::sync::Arc;
 use arcstr::ArcStr;
 use imbl::{vector, Vector};
-use nom::{branch::alt, bytes::complete::tag, character::complete::{char, multispace0}, combinator::opt, sequence::{delimited, preceded}, IResult, Parser};
+use nom::{branch::alt, character::complete::{char, multispace0}, combinator::opt, sequence::{delimited, preceded}, IResult, Parser};
+use crate::parser::ident::keyword;
 use crate::{parser::statement::declare::note_declared, model::{Param, SId}, parser::{doc::StofParseError, ident::ident, statement::{block, statement}, types::parse_type, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{trycatch::TryCatchIns, Base, POP_STACK}, Type}};
 
 
@@ -26,7 +27,7 @@ pub fn try_catch_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruct
     let (input, _) = whitespace(input)?;
 
     // Try instructions
-    let (input, _) = tag("try").parse(input)?;
+    let (input, _) = keyword("try").parse(input)?;
     let (input, try_ins) = alt((
         block,
         statement
@@ -36,7 +37,7 @@ pub fn try_catch_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruct
     let (input, _) = whitespace(input)?;
 
     // Catch instructions
-    let (input, _) = delimited(multispace0, tag("catch"), multispace0).parse(input)?;
+    let (input, _) = delimited(multispace0, keyword("catch"), multispace0).parse(input)?;
     let (input, error_param) = opt(delimited(char('('), (error_parameter, opt(preceded(char(','), error_parameter))), char(')'))).parse(input)?;
     let (input, catch_ins) = alt((
         block,
@@ -49,12 +50,12 @@ pub fn try_catch_statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruct
         note_declared(error_param.name.as_ref());
         // declare const variable that is the error (type irrelivant)
         err_ins.push_back(Arc::new(Base::Cast(error_param.param_type.clone())) as Arc<dyn Instruction>);
-        err_ins.push_back(Arc::new(Base::DeclareConstVar(ArcStr::from(error_param.name.as_ref()), error_param.param_type)));
+        err_ins.push_back(Arc::new(Base::DeclareConstVar(ArcStr::from(error_param.name.as_ref()), error_param.param_type.into())));
         if let Some(message_param) = message_param {
             // catch (e, message): the readable message (Ex. "nanoid length must be from 1 to 4096 (got 0)")
             note_declared(message_param.name.as_ref());
             err_ins.push_back(Arc::new(Base::Cast(message_param.param_type.clone())) as Arc<dyn Instruction>);
-            err_ins.push_back(Arc::new(Base::DeclareConstVar(ArcStr::from(message_param.name.as_ref()), message_param.param_type)));
+            err_ins.push_back(Arc::new(Base::DeclareConstVar(ArcStr::from(message_param.name.as_ref()), message_param.param_type.into())));
         }
     } else {
         // pop error from stack
