@@ -17,14 +17,15 @@
 use std::sync::Arc;
 use arcstr::ArcStr;
 use imbl::{vector, Vector};
-use nom::{bytes::complete::tag, branch::alt, character::complete::{char, multispace0}, combinator::{not, recognize}, multi::separated_list1, sequence::{delimited, preceded, terminated}, IResult, Parser};
-use crate::{parser::statement::declare::{note_declared, note_assigned, note_used}, parser::{doc::StofParseError, expr::expr, ident::ident, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{assign::SetFieldIns, block::Block, call::FuncCall, empty::{value_of, EmptyIns}, ops::Op, Base}}};
+use nom::{bytes::complete::tag, branch::alt, character::complete::{char, multispace0}, combinator::{map, not, recognize}, multi::separated_list1, sequence::{delimited, preceded, terminated}, IResult, Parser};
+use crate::{parser::statement::declare::{note_declared, note_assigned, note_used}, parser::{doc::StofParseError, expr::expr, ident::ident, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{assign::{CompoundAssignIns, CompoundTarget, SetFieldIns}, destructure::{DestructureAssignIns, Pattern}, block::Block, call::FuncCall, empty::{value_of, EmptyIns}, ops::Op, Base}}};
 
 
 /// Assign statement.
 pub fn assign(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
     let (input, _) = whitespace(input)?;
     alt((
+        assign_pattern,
         assign_variable,
         add_assign_variable,
         sub_assign_variable,
@@ -54,6 +55,20 @@ pub(crate) fn computed_target_assign<'a>(target: &Arc<dyn Instruction>, rest: &'
         return None;
     };
     let path = path.clone();
+    if let Some((rest, op)) = compound_op(rest) {
+        // Ex. self.customer(id).count += 1: the object, then its field's value, `v`, and the op, then the field is set
+        return Some((|| {
+            let (rest, value) = expr(rest)?;
+            let (rest, _) = preceded(multispace0, char(';')).parse(rest)?;
+            let mut object = Block::default();
+            object.ins = block.ins.clone();
+            object.ins.pop_back();
+            let mut instructions = Vector::default();
+            instructions.push_back(Arc::new(object) as Arc<dyn Instruction>);
+            instructions.push_back(Arc::new(CompoundAssignIns { target: CompoundTarget::Field(path), op, value: value_of(value) }) as Arc<dyn Instruction>);
+            Ok((rest, instructions))
+        })());
+    }
     let parsed: IResult<&str, &str, StofParseError> = delimited(multispace0, recognize(terminated(char('='), not(char('=')))), multispace0).parse(rest);
     let Ok((rest, _)) = parsed else { return None };
 
@@ -92,6 +107,18 @@ fn index_assign<'a>(target: &Arc<dyn Instruction>, rest: &'a str) -> Option<IRes
         call
     };
     if index_call.as_ref || index_call.cnull || index_call.args.len() != 1 { return None; }
+    if let Some((rest, op)) = compound_op(rest) {
+        // `x[k] op= v`: the collection and the key once, then `x.set(k, x.get(k) op v)`
+        let index = index_call.args[0].clone();
+        return Some((|| {
+            let (rest, value) = expr(rest)?;
+            let (rest, _) = preceded(multispace0, char(';')).parse(rest)?;
+            let mut instructions = collection;
+            instructions.push_back(value_of(index));
+            instructions.push_back(Arc::new(CompoundAssignIns { target: CompoundTarget::Index, op, value: value_of(value) }));
+            Ok((rest, instructions))
+        })());
+    }
     let parsed: IResult<&str, &str, StofParseError> = delimited(multispace0, recognize(terminated(char('='), not(char('=')))), multispace0).parse(rest);
     let Ok((rest, _)) = parsed else { return None };
     let index = index_call.args[0].clone();
@@ -113,6 +140,66 @@ fn index_assign<'a>(target: &Arc<dyn Instruction>, rest: &'a str) -> Option<IRes
         // what `set` returns isn't kept
         Ok((rest, vector![Arc::new(EmptyIns { ins: Arc::new(call) }) as Arc<dyn Instruction>]))
     })())
+}
+
+
+/// Destructuring assignment: `[a, b] = [b, a];`, `(key, value) = pair;`, `[self.first, _] = list;`. Items by position,
+/// into variables or fields that exist (a nested `[..]` or `(..)` takes an item apart too). The whole value is taken
+/// first, so `[a, b] = [b, a]` swaps.
+pub(self) fn assign_pattern(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
+    let (input, pattern) = preceded(multispace0, |i| items_pattern(i, 0)).parse(input)?;
+    let (input, _) = delimited(multispace0, terminated(char('='), not(char('='))), multispace0).parse(input)?;
+    let (input, expr) = expr(input)?;
+    Ok((input, vector![value_of(expr), Arc::new(DestructureAssignIns { pattern }) as Arc<dyn Instruction>]))
+}
+
+/// `[target, ..]` or `(target, ..)`, where a target is a name or path (`_` skips an item) or another of these. Fails
+/// without committing, so an expression statement that starts with `[` or `(` still parses as one. Nested patterns go
+/// a few levels deep at most (deeper input is an expression: Ex. `((((x))))`, which the expression parser limits).
+fn items_pattern(input: &str, depth: usize) -> IResult<&str, Pattern, StofParseError> {
+    if depth > 8 { return Err(nom::Err::Error(StofParseError::from("a pattern nested too deeply"))); }
+    let (mut input, open) = alt((char('['), char('('))).parse(input)?;
+    let close = if open == '[' { ']' } else { ')' };
+    let mut items = Vec::new();
+    loop {
+        let (rest, _) = multispace0(input)?;
+        if items.len() > 0 || !rest.starts_with(close) {
+            let (rest, target) = alt((|i| items_pattern(i, depth + 1), map(recognize(separated_list1(char('.'), ident)), |name: &str| {
+                if name != "_" {
+                    let first = name.split('.').next().unwrap_or_default();
+                    note_assigned(first);
+                    note_used(first);
+                }
+                Pattern::Name(name.into())
+            }))).parse(rest)?;
+            items.push((target, None));
+            let (rest, _) = multispace0(rest)?;
+            if let Some(rest) = rest.strip_prefix(',') { input = rest; continue; }
+            let (rest, _) = char(close)(rest)?;
+            input = rest;
+            break;
+        }
+        let (rest, _) = char(close)(rest)?;
+        input = rest;
+        break;
+    }
+    if items.is_empty() { return Err(nom::Err::Error(StofParseError::from("an empty pattern assigns nothing"))); }
+    Ok((input, Pattern::Items(items)))
+}
+
+
+/// A compound assignment's operator (`+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`), and what follows it.
+fn compound_op(input: &str) -> Option<(&str, Op)> {
+    let parsed: IResult<&str, &str, StofParseError> = preceded(multispace0, alt((
+        tag("+="), tag("-="), tag("*="), tag("/="), tag("%="), tag("&="), tag("|="), tag("^="), tag("<<="), tag(">>="),
+    ))).parse(input);
+    let (rest, op) = parsed.ok()?;
+    let op = match op {
+        "+=" => Op::Add, "-=" => Op::Sub, "*=" => Op::Mul, "/=" => Op::Div, "%=" => Op::Mod,
+        "&=" => Op::BAND, "|=" => Op::BOR, "^=" => Op::BXOR, "<<=" => Op::BSHL, _ => Op::BSHR,
+    };
+    let (rest, _) = multispace0::<&str, StofParseError>(rest).ok()?;
+    Some((rest, op))
 }
 
 

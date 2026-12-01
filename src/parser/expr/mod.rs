@@ -17,9 +17,9 @@
 use std::sync::Arc;
 use arcstr::literal;
 use imbl::vector;
-use nom::{branch::alt, bytes::complete::tag, character::complete::{char, multispace0, one_of}, combinator::{opt, peek, recognize}, multi::{many1, separated_list0, separated_list1}, sequence::{delimited, preceded, separated_pair, terminated}, IResult, Parser};
+use nom::{branch::alt, bytes::complete::tag, character::complete::{char, multispace0, one_of}, combinator::{not, opt, peek, recognize}, multi::{many1, separated_list0, separated_list1}, sequence::{delimited, preceded, separated_pair, terminated}, IResult, Parser};
 use crate::parser::ident::keyword;
-use crate::{model::SId, parser::{doc::StofParseError, expr::{fmt_str::{formatted_string_expr, triple_string_expr}, func::func_expr, graph::{call_expr, chained_var_func, graph_expr}, literal::literal_expr, math::math_expr, new_obj::new_obj_expr}, statement::{block, switch::switch_statement}, types::parse_type, whitespace::whitespace}, runtime::{instruction::{Instruction, Instructions}, instructions::{block::Block, call::FuncCall, empty::value_of, ifs::IfIns, list::{ListIns, NEW_LIST}, map::{MapIns, NEW_MAP}, nullcheck::NullcheckIns, set::{SetIns, NEW_SET}, tup::{TupIns, NEW_TUP}, Base, AWAIT, NOOP, NOT_TRUTHY, POP_RETURN, PUSH_RETURN, SUSPEND, TYPE_NAME, TYPE_OF}, Type, Val}};
+use crate::{model::SId, parser::{doc::StofParseError, expr::{fmt_str::{formatted_string_expr, triple_string_expr}, func::func_expr, graph::{call_expr, chained_var_func, graph_expr}, literal::literal_expr, math::math_expr, new_obj::new_obj_expr}, statement::{block, switch::switch_statement}, types::parse_type, whitespace::whitespace}, runtime::{instruction::{Instruction, Instructions}, instructions::{block::Block, call::FuncCall, empty::value_of, ifs::IfIns, list::{ListIns, NEW_LIST}, map::{MapIns, NEW_MAP}, nullcheck::NullcheckIns, step::NullAssignIns, set::{SetIns, NEW_SET}, tup::{TupIns, NEW_TUP}, Base, AWAIT, NOOP, NOT_TRUTHY, POP_RETURN, PUSH_RETURN, SUSPEND, TYPE_NAME, TYPE_OF}, Type, Val}};
 
 pub mod literal;
 pub mod math;
@@ -71,8 +71,19 @@ fn expr_inner(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofParseError
         }
     }
 
+    // Null assignment "??=": the rest of the expression is its value
+    let (rest, null_assign) = opt(preceded(multispace0, tag("??="))).parse(input)?;
+    if null_assign.is_some() {
+        let Some((mut block, target)) = crate::parser::expr::math::place_of(&ins) else {
+            return Err(nom::Err::Failure(StofParseError::from("'??=' changes a variable, field, or item")));
+        };
+        let (rest, value) = preceded(multispace0, expr).parse(rest)?;
+        block.ins.push_back(Arc::new(NullAssignIns { target, value: value_of(value) }));
+        return Ok((rest, Arc::new(block)));
+    }
+
     // Nullcheck operator "??"
-    let (input, nullcheck) = opt(preceded(delimited(multispace0, tag("??"), multispace0), expr)).parse(input)?;
+    let (input, nullcheck) = opt(preceded(delimited(multispace0, terminated(tag("??"), not(char('='))), multispace0), expr)).parse(input)?;
     if let Some(nullcheck) = nullcheck {
         ins = Arc::new(NullcheckIns::new(value_of(ins), nullcheck));
     }

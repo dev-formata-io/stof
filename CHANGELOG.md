@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+### Assignment gaps closed, `++`, `--`, and `??=`
+
+- **Compound assignment on an item or a computed field:** `l[i] += 1`, `m['k'] *= 2`, `t[0] -= 1`, `nested[0][1] <<= 2`,
+  `self.customer(id).count += 1`, and `objs[0].inner.n -= 1` work as `x op= v` does on a variable. What's before
+  the place is evaluated once (`f()[i()] += 1` calls `f` and `i` once), then the current value (an object's own
+  `get`, or its library's), then `v`, then the place is set (`set`). Binary operators no longer take the start of a
+  compound assignment (`m['b'] <<= 2` was a parse error).
+- **Destructuring assignment:** `[a, b] = [b, a];` swaps (the whole value is taken first), `(key, value) = pair;`,
+  `[self.first, _] = list;`, and nested `[a, [b, c]] = ...` assign variables or fields that exist, as `a = v` does
+  (a list taken apart is copied, and a constant can't be assigned). A missing item is null.
+- **`Tup.set`:** `t[i] = v` sets a tuple's item, as a reference to it (`&t[i]`) already could. Its length never changes.
+- **Increment and decrement:** `x++` and `x--` add or subtract 1 and give the value before; `++x` and `--x` give the
+  value after. On a variable, a field, an item (`l[i]++`, `m['k']--`), or a field of a computed object
+  (`self.customer(id).count++`), with what's before the place evaluated once, as in a compound assignment. A number
+  only (anything else, null included, is an error), and a constant can't change. `++` on anything else (`5++`,
+  `self.f()++`) is a parse error that says so; `--5` is still `-(-5)`.
+- **Null assignment:** `x ??= v` assigns `v` when `x` is null, and only then evaluates it (null only: `0` and `''`
+  stay). In the same places as `++`; a field that isn't there is created, as `=` does. It gives the place's value
+  after, so `(groups[k] ??= []).push_back(x)` adds to the list in the map (assigning stores a copy of a collection).
+  The rest of the expression is the value (`x ??= a ?? b`). `5 ??= 1` is a parse error that says so.
+- **A hyphen in a name needs a letter, digit, `_`, or `@` after it:** `my-field` and `api-key-2` are names as before,
+  but `i--` is now `i` then `--` (it was a name, `i--`), and `a--b` is `a--` then `b`. A name can't end in a hyphen.
+- **A `for` loop's third part can be any expression** (`for (let i = 0; i < n; i++)`), not only an assignment. Its
+  value isn't kept.
+- Tested in `lang/assignment.stof` (`compound_assignment_on_items`, `compound_assignment_on_computed_fields`,
+  `destructuring_assignment`, `tuple_items`, `increment_and_decrement`, `increment_fields`, `increment_errors`, `null_assignment`,
+  `null_assignment_errors`), which
+  fail on 0.13.0, and `parser::ident` (`hyphens`).
+- **Rust:** new instructions `CompoundAssignIns` (with `CompoundTarget::Index` or `Field`), `DestructureAssignIns`,
+  `StepIns` (with `StepTarget::Variable`, `Index`, or `Field`), and `NullAssignIns`.
+
 ## 0.13.0
 
 ### Performance: instructions run in frames

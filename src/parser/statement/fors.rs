@@ -17,9 +17,9 @@
 use std::sync::Arc;
 use arcstr::ArcStr;
 use imbl::{vector, Vector};
-use nom::{branch::alt, character::complete::{char, multispace0}, combinator::opt, sequence::{delimited, preceded, terminated}, IResult, Parser};
+use nom::{branch::alt, character::complete::{char, multispace0}, combinator::{map, opt}, sequence::{delimited, preceded, terminated}, IResult, Parser};
 use crate::parser::ident::keyword;
-use crate::{parser::{doc::StofParseError, expr::expr, ident::ident, statement::{assign::assign, declare::declare_statement, noscope_block, statement}, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{block::Block, whiles::WhileIns, Base}, Val}};
+use crate::{parser::{doc::StofParseError, expr::expr, ident::ident, statement::{assign::assign, declare::declare_statement, noscope_block, statement}, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{block::Block, empty::EmptyIns, whiles::WhileIns, Base}, Val}};
 
 
 /// For loop statement.
@@ -70,7 +70,8 @@ fn declare_test_inc(input: &str) -> IResult<&str, (Option<Vector<Arc<dyn Instruc
     let (input, _) = delimited(multispace0, char(';'), multispace0).parse(input)?;
     let (input, test_expr) = opt(expr).parse(input)?;
     let (input, _) = delimited(multispace0, char(';'), multispace0).parse(input)?;
-    let (input, increment) = opt(assign).parse(input)?;
+    // an assignment, or any expression (Ex. `i++`), whose value isn't kept
+    let (input, increment) = opt(alt((assign, map(expr, |ins| vector![Arc::new(EmptyIns { ins }) as Arc<dyn Instruction>])))).parse(input)?;
     let (input, _) = multispace0(input)?;
     Ok((input, (declaration, test_expr, increment)))
 }

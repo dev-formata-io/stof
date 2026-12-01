@@ -134,6 +134,317 @@ fn assigning_takes_a_copy() {
     assert_eq(l, [1, 6]);
 }
 
+// each test counts its own calls (tests run at the same time)
+fn pick(lists: list, counter: obj) -> list { counter.n += 1; lists[0] }
+fn index(counter: obj) -> int { counter.n += 1; 0 }
+fn obj(o: obj, counter: obj) -> obj { counter.n += 1; o }
+
+#[test]
+fn compound_assignment_on_items() {
+    const l = [1, 2, 3];
+    l[0] += 10;
+    l[1] -= 1;
+    l[2] *= 3;
+    assert_eq(l, [11, 1, 9]);
+
+    const m = {'a': 1, 'b': 2};
+    m['a'] += 4;
+    m['b'] <<= 2;
+    assert_eq(m, {'a': 5, 'b': 8});
+
+    const nested = [[1, 2]];
+    nested[0][1] += 5;
+    assert_eq(nested, [[1, 7]]);
+
+    const words = ['a'];
+    words[0] += 'b';
+    assert_eq(words, ['ab']);
+    const lists = [[1]];
+    lists[0] += [2];
+    assert_eq(lists, [[1, 2]]);
+
+    // a reference to the item sees it
+    let r = &l[0];
+    l[0] += 1;
+    assert_eq(r, 12);
+
+    // what's before the place is evaluated once
+    using counter = new { n: 0 };
+    const picked = [[0]];
+    self.pick(picked, counter)[self.index(counter)] += 1;
+    assert_eq(picked, [[1]]);
+    assert_eq(counter.n, 2);
+
+    // a missing key is null, and arithmetic with null is an error
+    let failed = false;
+    try { m['c'] += 1; } catch { failed = true; }
+    assert(failed);
+}
+
+#[test]
+fn compound_assignment_on_computed_fields() {
+    using o = new { count: 1, inner: new { n: 2 } };
+    using counter = new { n: 0 };
+    self.obj(o, counter).count += 4;
+    assert_eq(o.count, 5);
+    assert_eq(counter.n, 1);
+
+    const objs = [o];
+    objs[0].count *= 2;
+    assert_eq(o.count, 10);
+    objs[0].inner.n -= 1;
+    assert_eq(o.inner.n, 1);
+    objs[0]['count'] += 1; // by name, with the object's library
+    assert_eq(o.count, 11);
+}
+
+#[test]
+/// `x++` and `x--` give the value before, `++x` and `--x` the value after; each is `x += 1` (or `x -= 1`).
+fn increment_and_decrement() {
+    let i = 5;
+    assert_eq(i++, 5);
+    assert_eq(i, 6);
+    assert_eq(++i, 7);
+    assert_eq(i--, 7);
+    assert_eq(--i, 5);
+    i++;
+    ++i;
+    assert_eq(i, 7);
+
+    let f = 1.5;
+    f++;
+    assert_eq(f, 2.5);
+    let d = 2m;
+    d--;
+    assert_eq(d, 1m); // the units stay
+
+    const l = [1, 2];
+    assert_eq(l[0]++, 1);
+    assert_eq(++l[1], 3);
+    assert_eq(l, [2, 3]);
+    const m = {'a': 1};
+    m['a']--;
+    assert_eq(m['a'], 0);
+    const nested = [[1, 2]];
+    nested[0][1]++;
+    assert_eq(nested, [[1, 3]]);
+    let r = &l[0];
+    l[0]++;
+    assert_eq(r, 3); // a reference to the item sees it
+
+    // an index: `l[i++]` reads one item and moves on
+    let at = 0;
+    const seen = [];
+    while (at < l.len()) seen.push_back(l[at++]);
+    assert_eq(seen, [3, 3]);
+    assert_eq(at, 2);
+
+    // a for loop's third part can be any expression
+    let total = 0;
+    for (let k = 0; k < 4; k++) total += k;
+    assert_eq(total, 6);
+
+    // operators next to each other read as in C
+    let a = 1; let b = 10;
+    assert_eq(a+++b, 11);
+    assert_eq(a, 2);
+    assert_eq(a - -1, 3);
+    assert_eq(--5, 5); // not a place: still `-(-5)`
+    assert_eq(-a++, -2);
+    assert_eq(a, 3);
+}
+
+counted: { n: 0 }
+
+#[test]
+fn increment_fields() {
+    self.counted.n++;
+    ++self.counted.n;
+    assert_eq(self.counted.n, 2);
+
+    // what's before the place is evaluated once
+    using o = new { count: 1 };
+    using counter = new { n: 0 };
+    assert_eq(self.obj(o, counter).count++, 1);
+    assert_eq(o.count, 2);
+    assert_eq(counter.n, 1);
+    const picked = [[0]];
+    self.pick(picked, counter)[self.index(counter)]--;
+    assert_eq(picked, [[-1]]);
+    assert_eq(counter.n, 3);
+
+    const objs = [o];
+    objs[0].count++;
+    assert_eq(o.count, 3);
+}
+
+#[test]
+fn increment_errors() {
+    let failed = 0;
+    let s = 'a';
+    try { s++; } catch { failed += 1; }      // a number only
+    assert_eq(s, 'a');
+    let n = null;
+    try { n--; } catch { failed += 1; }
+    const c = 1;
+    try { c++; } catch { failed += 1; }      // a constant can't change
+    assert_eq(c, 1);
+    const m = {'a': 1};
+    try { m['b']++; } catch { failed += 1; } // no item there
+    assert_eq(failed, 4);
+
+    // only a variable, field, or item changes
+    for (const src in ["fn a() { 5++; }", "fn a() { ++5; }", "fn a() { self.f()++; }", "fn a() { ++[1]; }"]) {
+        let message = '';
+        try parse(src, new {});
+        catch (e, msg) message = msg;
+        assert(message.contains("'++' changes a variable, field, or item"), src + ': ' + message);
+    }
+}
+
+
+fn value(v: unknown, counter: obj) -> unknown { counter.n += 1; v }
+
+#[test]
+/// `x ??= v` assigns `v` when `x` is null (and only then evaluates it), and gives `x`'s value after.
+fn null_assignment() {
+    using counter = new { n: 0 };
+    let a = null;
+    a ??= self.value(5, counter);
+    assert_eq(a, 5);
+    a ??= self.value(9, counter);       // not null: `v` isn't evaluated
+    assert_eq(a, 5);
+    assert_eq(counter.n, 1);
+    assert_eq(a ??= 1, 5);
+    let b = null;
+    assert_eq(b ??= 'x', 'x');
+    let falsy = 0;
+    falsy ??= 3;                        // null only, not falsy
+    assert_eq(falsy, 0);
+
+    // a field (created if it isn't there), an item, a field of a computed object
+    using o = new { set: 1 };
+    o.cache ??= [1];
+    o.set ??= 2;
+    assert_eq(o.cache, [1]);
+    assert_eq(o.set, 1);
+    const m = {'a': 1};
+    m['b'] ??= 2;
+    m['a'] ??= 3;
+    assert_eq(m, {'a': 1, 'b': 2});
+    const l = [null, 4];
+    l[0] ??= 3;
+    l[1] ??= 5;
+    assert_eq(l, [3, 4]);
+    using holder = new {};
+    const objs = [holder];
+    objs[0].count ??= 0;
+    objs[0].count++;
+    assert_eq(holder.count, 1);
+
+    // what it gives is what's in the place: grouping adds to the list in the map
+    const groups = map();
+    for (const word in ['apple', 'avocado', 'banana']) (groups[word[0]] ??= []).push_back(word);
+    assert_eq(groups, {'a': ['apple', 'avocado'], 'b': ['banana']});
+    using cached = new {};
+    (cached.items ??= []).push_back(1);
+    (cached.items ??= []).push_back(2);
+    assert_eq(cached.items, [1, 2]);
+
+    // what's before the place is evaluated once
+    counter.n = 0;
+    const picked = [[null]];
+    self.pick(picked, counter)[self.index(counter)] ??= 7;
+    assert_eq(picked, [[7]]);
+    assert_eq(counter.n, 2);
+
+    // the rest of the expression is the value
+    let c = null;
+    c ??= null ?? 4;
+    assert_eq(c, 4);
+    let d = null;
+    d ??= falsy > 0 ? 'yes' : 'no';
+    assert_eq(d, 'no');
+    assert_eq(null ?? 8, 8);            // `??` as before
+}
+
+#[test]
+fn null_assignment_errors() {
+    const set = 1;
+    set ??= 2;                          // not null: nothing to assign
+    assert_eq(set, 1);
+    let failed = false;
+    const unset = null;
+    try { unset ??= 2; } catch { failed = true; }  // a constant can't change
+    assert(failed);
+
+    for (const src in ["fn a() { 5 ??= 1; }", "fn a() { self.f() ??= 1; }", "fn a() { [1] ??= 2; }"]) {
+        let message = '';
+        try parse(src, new {});
+        catch (e, msg) message = msg;
+        assert(message.contains("'??=' changes a variable, field, or item"), src + ': ' + message);
+    }
+}
+
+
+swapped: { first: 1, second: 2 }
+
+#[test]
+fn destructuring_assignment() {
+    let a = 1;
+    let b = 2;
+    [a, b] = [b, a];            // the whole value first, so this swaps
+    assert_eq([a, b], [2, 1]);
+    (a, b) = (10, 20);
+    assert_eq(a, 10);
+    assert_eq(b, 20);
+
+    let c = 0;
+    [a, _, c] = [1, 2, 3];      // `_` skips an item
+    assert_eq([a, c], [1, 3]);
+    [a, [b, c]] = [4, [5, 6]];  // nested
+    assert_eq([a, b, c], [4, 5, 6]);
+    [a, b] = [7];               // a missing item is null
+    assert_eq(a, 7);
+    assert_null(b);
+
+    // fields too
+    [self.swapped.first, self.swapped.second] = [self.swapped.second, self.swapped.first];
+    assert_eq(self.swapped.first, 2);
+    assert_eq(self.swapped.second, 1);
+
+    // assigning gives each a new value: a list taken apart is copied, as `a = l` copies
+    const inner = [1];
+    let held = null;
+    [held] = [inner];
+    held.push_back(2);
+    assert_eq(inner, [1]);
+
+    // a value of the wrong kind is an error, and a constant can't be assigned
+    let failed = 0;
+    try { [a, b] = 5; } catch { failed += 1; }
+    const fixed = 1;
+    try { [fixed] = [2]; } catch { failed += 1; }
+    assert_eq(failed, 2);
+    assert_eq(fixed, 1);
+
+    // an expression statement that starts with `(` or `[` is still one
+    ([1, 2]).len();
+    [1, 2].len();
+}
+
+#[test]
+fn tuple_items() {
+    const t = ('beta', 1);
+    t[1] = 2;
+    assert_eq(t, ('beta', 2));
+    t[1] += 1;
+    assert_eq(t[1], 3);
+    let failed = false;
+    try { t[2] = 0; } catch { failed = true; } // a tuple's length never changes
+    assert(failed);
+}
+
 fn reassign(l: list) { l = [0]; }
 fn append(l: list) { l += [3]; }
 fn push(l: list) { l.push_back(4); }

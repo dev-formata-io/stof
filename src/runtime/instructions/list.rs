@@ -683,10 +683,11 @@ impl Instruction for ListIns {
                 if var.would_hold(&item) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
                 let Val::Num(index) = index_var.read().deref().clone() else { return Err(Error::ListReplace); };
                 match var.write().deref_mut() {
-                    Val::List(list) => {
+                    // a tuple's items are set the same way (Tup.set): its length never changes
+                    Val::List(list) | Val::Tup(list) => {
                         let at = index.int();
                         if at < 0 || at as usize >= list.len() {
-                            return Err(Error::Custom(format!("index {at} isn't in this list (length {})", list.len()).into()));
+                            return Err(Error::Custom(format!("index {at} isn't in this collection (length {})", list.len()).into()));
                         }
                         list.set(at as usize, item);
                         Ok(None)

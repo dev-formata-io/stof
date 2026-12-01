@@ -97,7 +97,8 @@ Read these before writing Stof. Each one is a real mistake that produces wrong r
 - Destructuring: `const { name, age: years, role = 'member', address: { city } } = user;` takes fields of an object
   (or string keys of a map); `const [first, _, third] = list;` and `const (key, value) = pair;` take items of a list
   or tuple by position (`_` skips one). A missing field or item is null, or its default; destructuring anything else
-  (null included) throws. `let` declares them mutable.
+  (null included) throws. `let` declares them mutable. Assigning destructures too, by position:
+  `[a, b] = [b, a];` swaps, and `(key, value) = pair;` or `[self.first, _] = list;` assign what exists.
 - `new { ... }` inside a function creates a child of `self` that lives until dropped: declare temporaries with
   `using` (see 15), or `drop(o)` them.
 - `obj.fields()` is a list of `(name, value)` tuples (no functions).
@@ -105,7 +106,11 @@ Read these before writing Stof. Each one is a real mistake that produces wrong r
   name (`obj['name']`), and a list, tuple, string, blob, prompt, or set by position (`l[1]`). For an entry by
   position, use `at`: `m.at(0)` is the first `(key, value)`, `obj.at(0)` the first `(name, value)`. A `for` loop
   uses `len` and `at`, so an object can define its own indexing (`fn get(k)`, `fn set(k, v)`) and looping
-  (`fn len()`, `fn at(i)`) separately. You can't index a literal directly (`'abc'[1]` is a parse error; use a
+  (`fn len()`, `fn at(i)`) separately. Compound assignment works on an item or a computed field
+  (`l[i] += 1`, `m['k'] *= 2`, `self.find(id).count += 1`). `x++`/`x--` give the value before and `++x`/`--x` the
+  value after, on a number in any of those places (`l[i++]`, `self.hits++`, `for (let i = 0; i < n; i++)`). `x ??= v` assigns `v` only when `x` is null
+  and gives the value after (`(groups[k] ??= []).push_back(x)`, `self.cache ??= self.load()`). Write `++`/`--`
+  next to the name: a hyphen followed by a letter or digit is part of a name (`api-key`), so `a-b` is one name; write `a - b`. You can't index a literal directly (`'abc'[1]` is a parse error; use a
   variable).
 - A function value keeps its own `self`: `handler(x)` runs with `self` = the object the handler is defined on.
 - `pln(a, b)` prints its arguments concatenated with no separator.
