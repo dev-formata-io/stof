@@ -763,6 +763,7 @@ impl Instruction for ListIns {
                                     
                                     let mut cloned_env = env.clone();
                                     cloned_env.yield_enabled = false;
+                                    cloned_env.yield_by = None; // compared in one go: a nested run can't hand back
                                     let env_cell = std::cell::RefCell::new(cloned_env);
                                     let graph_cell = std::cell::RefCell::new(graph);
                                     // the first error from the compare function fails the sort (instead of reading as "equal")

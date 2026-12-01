@@ -349,6 +349,12 @@ Functions for working with HTTP calls over a system network connection (async fe
 
 ## Thread Pool
 This library adds a thread pool in the background for processing HTTP requests, allowing Stof to keep running while requests are executed separately. Asyncronous fetch requests will create a new Stof process, which will wait for the thread pool to execute the request before returning a map with the response data. You can then await this response map when you need it, which significantly increases performance by enabling parallel HTTP requests.
+
+## Streams
+`Http::stream` returns as soon as the response's status and headers are in, and `Http::next` reads the body as it arrives: chunks of bytes, or server-sent events (Ex. a model's answer). A slow reader slows the download instead of filling memory, and a stream closes when it ends, with `Http::close`, or once the call that opened it is over.
+
+## Keys
+The host can give a document keys (Ex. API keys) that its code uses but never reads: `Http::secret(name)` is a placeholder, and the host puts the key in its place in a request's headers or `bearer`, only for the hosts it gave that key for (`secret(name, key, hosts)` in every host).
 "#.into());
 }
 

@@ -103,6 +103,16 @@ pub struct Graph {
     #[serde(skip)]
     pub http_private: bool,
 
+    /// Keys the host gave for HTTP requests, by name, with the hosts each may go to (see `http_secret`). Document code
+    /// only sees a placeholder (`Http::secret(name)`); the key is put into a request's headers when it's sent.
+    #[serde(skip)]
+    pub http_secrets: Option<Arc<FxHashMap<String, HttpSecret>>>,
+
+    #[cfg(feature = "http")]
+    /// Streamed response bodies open in this graph (`Http::stream`), each closed once the call that opened it is over.
+    #[serde(skip)]
+    pub http_streams: crate::model::http::stream::HttpStreams,
+
     /// The parts of this graph the host sealed (see `model::seal`). Never stored in documents, so a document can't
     /// arrive sealed (or unsealed): the host seals after loading.
     #[serde(skip)]
@@ -178,6 +188,9 @@ impl Default for Graph {
             max_memory: default_max_memory(),
             http_hosts: None,
             http_private: false,
+            http_secrets: None,
+            #[cfg(feature = "http")]
+            http_streams: Default::default(),
             seals: Default::default(),
             confined: Vec::new(),
             loading: Default::default(),
@@ -523,6 +536,28 @@ impl Graph {
         }
         self.http_hosts = Some(Arc::new(allowed));
         true
+    }
+
+    /// Give documents a key for HTTP requests (Ex. an API key), usable but not readable: `Http::secret(name)` in
+    /// Stof gives a placeholder, which the request puts the key in place of when it's sent, in header values and
+    /// `bearer` only, and only to these hosts (a host name, any port, or a host and port). A request that carries a
+    /// key to any other host fails, and it follows redirects only on the same host. Calling it again with the same
+    /// name replaces the key and its hosts.
+    pub fn http_secret(&mut self, name: &str, key: &str, hosts: impl IntoIterator<Item = impl AsRef<str>>) {
+        let mut secrets = self.http_secrets.as_deref().cloned().unwrap_or_default();
+        let hosts = hosts.into_iter().map(|host| host.as_ref().trim().to_lowercase()).collect();
+        secrets.insert(name.to_string(), HttpSecret { key: key.to_string(), hosts });
+        self.http_secrets = Some(Arc::new(secrets));
+    }
+
+    /// Remove a key given with `http_secret`: requests that use its placeholder fail from now on. Returns whether
+    /// there was one.
+    pub fn remove_http_secret(&mut self, name: &str) -> bool {
+        let Some(current) = &self.http_secrets else { return false };
+        let mut secrets = current.as_ref().clone();
+        let removed = secrets.remove(name).is_some();
+        self.http_secrets = Some(Arc::new(secrets));
+        removed
     }
 
     /// Insert library documentation.
@@ -2611,5 +2646,19 @@ mod tests {
         graph.set_field(Variable::val("reset".into()), "msg", Some(sub.clone()));
         let msg = graph.field_value("msg", Some(sub)).unwrap();
         assert_eq!(msg, "reset".into());
+    }
+}
+
+
+#[derive(Clone)]
+/// A key the host gave for HTTP requests (see `Graph::http_secret`): the key, and the hosts it may go to.
+pub struct HttpSecret {
+    pub key: String,
+    pub hosts: FxHashSet<String>,
+}
+impl std::fmt::Debug for HttpSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // never the key, even in a debug print of the graph
+        f.debug_struct("HttpSecret").field("hosts", &self.hosts).finish_non_exhaustive()
     }
 }

@@ -87,6 +87,10 @@ pub struct ProcEnv {
     /// What each call started by CallIns has to put back when it ends (see CallRecord).
     pub call_records: Vec<CallRecord>,
     pub yield_enabled: bool,
+    /// When this step hands control back to the runtime (between instructions), however busy the process is: set for
+    /// each step by a runtime with a time slice (`Runtime::slice`, the JavaScript host's), so a host can stop a busy
+    /// loop. None: the process runs until it's done or waits.
+    pub yield_by: Option<web_time::Instant>,
 
     /// Confined sealed parts this process is running in: the call stack depth each was entered at, its rule, and
     /// what it reaches (see `model::seal::Confine`). Empty unless sealed parts were confined.
@@ -109,6 +113,9 @@ pub struct ProcEnv {
     /// (Ex. a package it's importing, a #[load] function it's running) keeps a weak reference to it, so it's known
     /// to be abandoned once the runtime is gone, even when the process never finished (Ex. a call that timed out).
     pub alive: std::sync::Arc<()>,
+
+    /// Stops the host call this process is part of (see `CallToken`), checked with the clock.
+    pub stop: Option<crate::runtime::CallToken>,
 }
 impl ProcEnv {
     /// The environment for a process this one spawns: its variables (the parent's `using` values stay the parent's
@@ -137,6 +144,7 @@ impl ProcEnv {
             try_stack: Vec::new(),
             call_records: Vec::new(),
             yield_enabled: self.yield_enabled,
+            yield_by: None,
             confines: self.confines.clone(),
             suspended: self.suspended.clone(),
             confined_steps: self.confined_steps,
@@ -144,6 +152,7 @@ impl ProcEnv {
             #[cfg(feature = "tokio")]
             tokio_runtime: self.tokio_runtime.clone(),
             alive: self.alive.clone(),
+            stop: self.stop.clone(),
         }
     }
 }
@@ -169,6 +178,7 @@ impl Default for ProcEnv {
             call_records: Vec::new(),
             spawn: None,
             yield_enabled: true,
+            yield_by: None,
             confines: Vec::new(),
             suspended: Vec::new(),
             confined_steps: 0,
@@ -176,6 +186,7 @@ impl Default for ProcEnv {
             #[cfg(feature = "tokio")]
             tokio_runtime: None,
             alive: Default::default(),
+            stop: None,
         }
     }
 }

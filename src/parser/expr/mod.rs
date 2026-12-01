@@ -38,7 +38,6 @@ fn expr_inner(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofParseError
         using_expr,
         new_obj_expr,
         func_expr,
-        await_expr,
         async_expr,
         list_expr,
         blob_expr,
@@ -311,9 +310,11 @@ pub fn map_expr(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofParseErr
 
 
 /// Await expression.
+/// `await` binds to the value right after it, like `typeof` and `!`: `await x == null` is `(await x) == null`, and
+/// `await self.open().next()` awaits the whole call chain. `await async { .. }` awaits a block it starts.
 pub fn await_expr(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofParseError> {
     let (input, _) = whitespace(input)?;
-    let (input, ins) = preceded(keyword("await"), expr).parse(input)?;
+    let (input, ins) = preceded(keyword("await"), preceded(whitespace, alt((async_expr, crate::parser::expr::math::primary)))).parse(input)?;
     
     let mut block = Block::default();
     block.ins.push_back(ins); // a promise (maybe)

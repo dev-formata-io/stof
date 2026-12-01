@@ -44,6 +44,21 @@ fn params() {
     assert_eq(func.params(), [('a', 'int'), ('b', 'int')]);
 }
 
+fn described_params(order: int, amount: float = null, note: str | null = 'none') {}
+
+#[test]
+/// Detailed: each parameter as a map, with whether a call can leave it out (it has a default).
+fn params_detailed() {
+    assert_eq(self.described_params.params(true), [
+        {'name': 'order', 'type': 'int', 'default': false},
+        {'name': 'amount', 'type': 'float', 'default': true},
+        {'name': 'note', 'type': 'str | null', 'default': true},
+    ]);
+    assert_eq(self.described_params.params(false), self.described_params.params());
+    const arrow = (x: int, y: int = 2): int => x + y;
+    assert_eq(arrow.params(true)[1]['default'], true);
+}
+
 #[test]
 fn return_type() {
     const func = self.test_function;

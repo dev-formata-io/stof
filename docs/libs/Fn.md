@@ -93,11 +93,12 @@ const func: fn = self.hi;
 assert_eq(func.objs(), [self]);
 ```
 
-# Fn::params(func: fn) -> list
-Get a list of expected parameters for this function (tuple containing the name and type).
+# Fn::params(func: fn, detailed: bool = false) -> list
+Get a list of expected parameters for this function (tuple containing the name and type). With `detailed`, each is a map instead: `name`, `type`, and `default` (whether the parameter has a default value, so a call can leave it out), Ex. to describe a function as a tool.
 ```rust
-const func: fn = self.hi; // fn hi(a: int) {}
-assert_eq(func.params(), [("a", "int")]);
+const func: fn = self.hi; // fn hi(a: int, b: str = 'x') {}
+assert_eq(func.params(), [("a", "int"), ("b", "str")]);
+assert_eq(func.params(true), [{'name': 'a', 'type': 'int', 'default': false}, {'name': 'b', 'type': 'str', 'default': true}]);
 ```
 
 # Fn::remove_attribute(func: fn, name: str) -> bool

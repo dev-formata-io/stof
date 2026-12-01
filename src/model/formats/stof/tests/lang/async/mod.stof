@@ -103,3 +103,32 @@ fn await_void_handles() {
     });
     await handles;
 }
+
+
+async fn later(v: unknown) -> unknown { v }
+async fn holder() -> obj { new { n: 5 } }
+
+#[test]
+/// `await` binds to the value right after it, like `typeof` and `!`.
+fn await_binds_tightly() {
+    assert(await self.later(null) == null);              // (await ..) == null, not await (.. == null)
+    assert_eq(await self.later(2) + await self.later(3), 5);
+    assert_eq(await self.later(2) * 10, 20);
+    assert(!(await self.later(false)));
+    assert_eq(await self.later(1) > 0 ? 'yes' : 'no', 'yes');
+    assert_eq(await self.later(null) ?? 'default', 'default');
+    assert_eq(-await self.later(4), -4);
+
+    // a call chain is one value, awaited whole (as in JavaScript): parentheses to use what a promise gives
+    using made = await self.holder();
+    assert_eq(made.n, 5);
+    using again = await self.holder();
+    assert_eq((await self.holder()).n + again.n, 10);
+
+    // await on a block it starts, a plain value, and nested
+    assert_eq(await async { const x = 3; x + 4 }, 7);
+    assert_eq(await 9, 9);
+    assert_eq(await await self.later(1), 1);
+    const list = [await self.later('a'), await self.later('b')];
+    assert_eq(list, ['a', 'b']);
+}

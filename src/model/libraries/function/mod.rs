@@ -141,16 +141,23 @@ impl Instruction for FuncIns {
                 Err(Error::FnName)
             },
             Self::Params => {
+                let detailed = env.stack.pop().is_some_and(|var| matches!(var.get(), Val::Bool(true)));
                 if let Some(var) = env.stack.pop() {
                     if let Some(dref) = var.try_func() {
                         if let Some(func) = graph.get_stof_data::<Func>(&dref) {
                             let mut params = vector![];
                             for param in func.params.iter() {
-                                let tup = vector![
-                                    Item::new(Val::Str(param.name.as_ref().into())),
-                                    Item::new(Val::Str(param.param_type.rt_type_of(&graph)))
-                                ];
-                                params.push_back(Item::new(Val::Tup(Box::new(tup))));
+                                let name = Item::new(Val::Str(param.name.as_ref().into()));
+                                let ptype = Item::new(Val::Str(param.param_type.rt_type_of(&graph)));
+                                if detailed {
+                                    let mut map = imbl::OrdMap::default();
+                                    map.insert(Item::new(Val::Str("name".into())), name);
+                                    map.insert(Item::new(Val::Str("type".into())), ptype);
+                                    map.insert(Item::new(Val::Str("default".into())), Item::new(Val::Bool(param.default.is_some())));
+                                    params.push_back(Item::new(Val::Map(map)));
+                                } else {
+                                    params.push_back(Item::new(Val::Tup(Box::new(vector![name, ptype]))));
+                                }
                             }
                             env.stack.push(Variable::val(Val::List(Box::new(params))));
                             return Ok(None);

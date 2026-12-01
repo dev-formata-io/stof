@@ -2,6 +2,58 @@
 
 ## Unreleased
 
+### AI layer foundations: streaming HTTP, keys, and stopping calls
+
+The runtime pieces the AI package (`official/ai`) and Limitr's routing build on. Spec: "Stof AI Layer — Design Spec".
+
+- **`Http::stream`, `Http::next`, `Http::close`:** `await Http::stream(url, ...)` takes `Http::fetch`'s arguments plus
+  `idle` (the most time between chunks) and returns once the status and headers are in (the same map, with no
+  `bytes`). `await Http::next(resp)` gives the next chunk as a blob, or with `'sse'` the next server-sent event as a
+  map (`event`, `data`, `id`), and null at the end; an error (too large for `max`, `idle` passed, the connection
+  dropped) is thrown once. `Http::close(resp)` stops the download. A stream belongs to its document and to the host
+  call that opened it: any process in that call can read it, and it closes once the call is over. Natively a
+  background task reads into a 64-chunk buffer, so a slow reader slows the download instead of filling memory;
+  without tokio, `next` reads from the connection. Server-sent events are parsed in Rust, by the same parser in every
+  host (the JS host uses it through `StofSse`).
+- **`Http::secret(name)`, keys code can use but not read:** the host gives `secret(name, key, hosts)` (Rust
+  `Graph::http_secret`, Python `doc.secret`, JS `doc.secret`; and `remove_secret` / `removeSecret`). `Http::secret`
+  gives a placeholder (`{{stof.secret:name}}`); the host puts the key in its place in header values and `bearer`
+  only, and only for that key's hosts. A request carrying it anywhere else, or naming a key that isn't there, fails.
+  A request with a key follows redirects only on the same host natively and in Node (reqwest strips `Authorization`
+  on other hosts, but not custom headers like `x-api-key`), and none in browsers.
+- **Stopping a call from the host:** `CallToken` (Rust): `Runtime::call_stoppable` / `call_source_stoppable` /
+  `eval_stoppable` take one, and `token.stop()` from any thread ends the call's processes at their next step (busy
+  loops included, checked with the clock every 256 instructions), closing its streams; the result is void. Python:
+  `doc.call(.., id='run-1')` and `doc.exit('run-1')` from another thread (it returns None). JS: `doc.call` is unchanged;
+  `doc.procCall(path, args, options)` gives `{ id, result }`, and `doc.exit(id)` stops it, even before its first step
+  (its result is undefined).
+- **A call's own time limit:** a long run (Ex. an agent's loop) gets its own limit in place of the document's max
+  execution time (2 minutes by default), and every other call keeps the document's. Rust: `CallToken::with_limit(..)`
+  (`None` for no limit). Python: `doc.call(.., timeout=1800)` and `call_source(.., timeout=..)`, in seconds
+  (`math.inf` for none). JS: `doc.procCall(path, args, { timeout: 30 * 60_000 })`, in milliseconds (`null` for none).
+  Async processes the call starts share its limit.
+- **JavaScript: a busy loop no longer freezes the page.** A step ran a process until it finished or waited, so a loop
+  with nothing to wait on held the event loop until the max execution time (2 minutes by default). The JavaScript
+  host's calls now hand back control every 20ms (`Runtime::slice`, between instructions), so timers, other work, and
+  `doc.exit(id)` get their turn. Native calls are unchanged.
+- **`await` binds to the value right after it**, like `typeof`, `!`, and `-`: `await x == null` is
+  `(await x) == null`, and `await a() + await b()` adds the two results. Before, it took the whole rest of the
+  expression, so `await x == null` awaited the comparison (`false`). A call chain is still one value, awaited whole
+  (`await self.open().next()`, as in JavaScript), and `await async { .. }` awaits the block it starts. Code that meant
+  to await a larger expression needs parentheses: `await (a ?? b)`. Tested in `lang/async` (`await_binds_tightly`).
+- **`Fn::params(func, true)`:** each parameter as a map: `name`, `type`, `default` (whether it has one).
+- **JS: request times and sizes keep their units:** `Http.fetch(url, timeout = 500ms)` waited 500 seconds in JS
+  (a JS number has no units); `timeout` and `idle` now arrive in seconds and `max` in bytes, as natively.
+- **Error messages from requests** include their cause (Ex. why a redirect wasn't followed), not only reqwest's
+  outer message.
+- Measured for the AI package: parsing a streamed event's JSON into a `using` object and dropping it costs about
+  11 us, so the package uses `parse` and `stringify` (no new JSON functions).
+- The Http import test that reads a PNG only reads it with the "image" feature (`served::any_format` runs without it).
+- Tests: `http::tests` (keys, streams, SSE split anywhere, limits, closing, hand-off between processes, stopping),
+  `http::sse` (the parser), `runtime::stop_tests`, `libs/fn.stof` (`params_detailed`), `tests/python/smoke.py`
+  (AI primitives), and `tests/js/check.mjs` (the same for the JS host).
+- **Rust:** `HttpIns::SendRequest` takes a bool (streamed); `ProcEnv::stop`, `Runtime::stop` / `set_stop`.
+
 ### Assignment gaps closed, `++`, `--`, and `??=`
 
 - **Compound assignment on an item or a computed field:** `l[i] += 1`, `m['k'] *= 2`, `t[0] -= 1`, `nested[0][1] <<= 2`,

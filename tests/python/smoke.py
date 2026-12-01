@@ -255,6 +255,76 @@ def network_checks(port):
     doc.seal('tool', hosts=['127.0.0.1'])
     assert doc.call('tool.f') == 'hi'
 
+def ai_primitives():
+    # a key (Http.secret) reaches the server but never the code; a streamed body reads as server-sent events; a call
+    # with an id stops from another thread, closing its stream
+    import http.server, threading
+    seen = []
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.0'
+        def do_GET(self):
+            seen.append(self.headers.get('x-api-key'))
+            self.send_response(200); self.send_header('content-type', 'text/event-stream'); self.end_headers()
+            if self.path == '/forever':
+                try:
+                    while True: self.wfile.write(b'data: tick\n\n'); self.wfile.flush(); time.sleep(0.05)
+                except OSError: return
+            self.wfile.write(b'event: a\ndata: one\n\n'); self.wfile.flush(); time.sleep(0.05)
+            self.wfile.write(b'data: two\n\n')
+        def log_message(self, *args): pass
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    try:
+        doc = Doc(); doc.allow_http_hosts(['127.0.0.1'])
+        doc.secret('api', 'sk-123', ['127.0.0.1'])
+        doc.parse('''
+            fn events(url: str) -> str {
+                const resp = await Http::stream(url, headers = { 'x-api-key': Http::secret('api') });
+                const out = [Http::secret('api')];
+                loop { const ev = await Http::next(resp, 'sse'); if (ev == null) break; out.push_back(ev['event'] + '=' + ev['data']); }
+                out.join(' ')
+            }
+            fn forever(url: str) -> int {
+                const resp = await Http::stream(url);
+                let n = 0;
+                loop { if (await Http::next(resp, 'sse') == null) break; n += 1; }
+                n
+            }
+        ''')
+        assert doc.call('events', [f'http://127.0.0.1:{port}/']) == '{{stof.secret:api}} a=one message=two'
+        assert seen == ['sk-123'], seen
+        assert doc.remove_secret('api') and not doc.remove_secret('api')
+
+        stopper = threading.Timer(0.3, lambda: doc.exit('run-1'))
+        stopper.start(); start = time.time()
+        assert doc.call('forever', [f'http://127.0.0.1:{port}/forever'], id='run-1') is None
+        assert time.time() - start < 3
+        assert not doc.exit('run-1'), 'the id is gone once the call ends'
+        assert doc.call('forever', [f'http://127.0.0.1:{port}/'], id='run-1') == 2, 'the id can be used again'
+    finally:
+        server.shutdown()
+
+def call_timeouts():
+    # a call's own time limit in place of the document's: longer, none, or shorter; the document's stays as it was
+    import math
+    doc = Doc(); doc.quiet()
+    doc.parse('fn nap() -> int { sleep(150ms); 1 } fn add(a: int, b: int) -> int { a + b }')
+    doc.set_max_execution_time(0.05)
+    try: doc.call('nap'); raise AssertionError('the document limit should end it')
+    except ValueError: pass
+    assert doc.call('nap', timeout=10) == 1
+    assert doc.call('nap', timeout=math.inf, id='run-1') == 1
+    assert doc.call_source('fn later() -> int { sleep(150ms); 3 }', timeout=10) == 3
+    try: doc.call('nap'); raise AssertionError('the document limit is unchanged')
+    except ValueError: pass
+    doc.set_max_execution_time(None)
+    try: doc.call('nap', timeout=0.05); raise AssertionError('a shorter limit should end it')
+    except ValueError: pass
+    assert doc.call('add', [1, 2], timeout=0.05) == 3
+    try: doc.call('add', [1, 2], timeout=-1); raise AssertionError('a negative timeout is refused')
+    except ValueError: pass
+
 def html():
     doc = Doc()
     doc.parse("#[tag('p')] view: { #[attr] style: 'position:fixed'; #[attr] title: 'x'; }")
@@ -364,7 +434,7 @@ def keys():
     assert doc.call('check', [order, public, signature]) is True
 
 for name, fn in [('empty document', empty_document), ('calls', calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('values', values), ('memory limit', memory_limit),
-                 ('sandbox', sandbox), ('network', network), ('html', html)]:
+                 ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts)]:
     check(name, fn)
 print(f'{failed} failed' if failed else 'all ok')
 raise SystemExit(1 if failed else 0)

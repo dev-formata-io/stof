@@ -382,6 +382,158 @@ await check('keys: sign on the host, verify in the document, and the other way a
 });
 
 // last: a crash (no memory limit, so the engine runs out of memory and traps)
+// streamed bodies, keys, and stopping calls (the AI layer's primitives), the same as the native runtime
+const seenKeys = [];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const streamServer = http.createServer(async (req, res) => {
+    seenKeys.push(req.headers['x-api-key'] ?? null);
+    if (req.url === '/sse') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        for (const [chunk, pause] of [['event: start\ndata: {"n":', 0], ['1}\n\n: ping\n\nda', 30], ['ta: two\r\ndata: lines\r\n\r\n', 30], ['event: stop\ndata: end\n\n', 30]]) {
+            await sleep(pause); res.write(chunk);
+        }
+        res.end(); return;
+    }
+    if (req.url === '/forever') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const timer = setInterval(() => res.write('data: tick\n\n'), 30);
+        req.on('close', () => clearInterval(timer)); res.on('close', () => clearInterval(timer));
+        return;
+    }
+    if (req.url === '/slow') { res.writeHead(200); res.write('a'); await sleep(800); res.end('b'); return; }
+    if (req.url === '/big') { res.writeHead(200); res.write('x'.repeat(64)); await sleep(20); res.end('y'.repeat(64)); return; }
+    if (req.url === '/away') { res.writeHead(302, { location: `http://localhost:${streamServer.address().port}/landed` }); res.end(); return; }
+    if (req.url === '/here') { res.writeHead(302, { location: '/landed' }); res.end(); return; }
+    if (req.url === '/missing') { res.writeHead(404); res.end('no such thing'); return; }
+    res.writeHead(200); res.end('landed');
+}).listen(0, '127.0.0.1');
+await new Promise((resolve) => streamServer.once('listening', resolve));
+const streamUrl = `http://127.0.0.1:${streamServer.address().port}`;
+await check('ai: Http.stream reads server-sent events split anywhere, and bytes', async () => {
+    const doc = await StofDoc.new(`
+        fn events() -> str {
+            const resp = await Http::stream('${streamUrl}/sse');
+            const seen = [];
+            loop { const ev = await Http::next(resp, 'sse'); if (ev == null) break; seen.push_back(\`\${ev['event']}=\${ev['data']}\`); }
+            \`\${resp['status']} \${resp['ok']} \${resp.contains('bytes')} \${seen.join('|')}\`
+        }
+        fn bytes() -> str {
+            const resp = await Http::stream('${streamUrl}/missing');
+            let body = '';
+            loop { const chunk = await Http::next(resp); if (chunk == null) break; body += chunk as str; }
+            \`\${resp['status']} \${resp['ok']} \${body} \${(await Http::next(resp)) == null}\`
+        }`);
+    doc.allowHttp(['127.0.0.1']);
+    assert(await doc.call('events') === '200 true false start={"n":1}|message=two\nlines|stop=end', await doc.call('events'));
+    assert(await doc.call('bytes') === '404 false no such thing true', 'an error status keeps its body');
+});
+await check('ai: Http.close stops a stream; idle and max are errors; a call\'s streams close with it', async () => {
+    const doc = await StofDoc.new(`
+        fn first() -> str {
+            const resp = await Http::stream('${streamUrl}/forever');
+            const ev = await Http::next(resp, 'sse');
+            \`\${ev['data']} \${Http::close(resp)} \${Http::close(resp)} \${(await Http::next(resp)) == null}\`
+        }
+        fn limits() -> str {
+            let idle = '';
+            try { const slow = await Http::stream('${streamUrl}/slow', idle = 150ms); loop { if ((await Http::next(slow)) == null) break; } } catch (e, message) { idle = message; }
+            let max = '';
+            try { const big = await Http::stream('${streamUrl}/big', max = 100bytes); loop { if ((await Http::next(big)) == null) break; } } catch (e, message) { max = message; }
+            \`\${idle} || \${max}\`
+        }
+        fn leave_open() -> map { await Http::stream('${streamUrl}/forever') }`);
+    doc.allowHttp(['127.0.0.1']);
+    const start = Date.now();
+    assert(await doc.call('first') === 'tick true false true', 'closed');
+    assert(Date.now() - start < 2000, 'didn\'t wait');
+    const [idle, max] = String(await doc.call('limits')).split(' || ');
+    assert(idle.includes('idle'), idle);
+    assert(max.includes('larger than 100 bytes'), max);
+    await doc.call('leave_open');
+    assert(doc.streams.size === 0, 'closed when its call ended');
+});
+await check('ai: Http.secret keys go in headers for their hosts only, never to the code', async () => {
+    const doc = await StofDoc.new(`
+        fn keyed(path: str) -> str {
+            const placeholder = Http::secret('api');
+            const res = await Http::fetch('${streamUrl}' + path, headers = { 'x-api-key': placeholder });
+            \`\${placeholder} \${res.get('error') ?? Http::text(res)}\`
+        }
+        fn bearer() -> str { Http::text(await Http::fetch('${streamUrl}/', bearer = Http::secret('api'))) }
+        fn refused(name: str) -> str {
+            try { await Http::fetch('${streamUrl}/', headers = { 'x-api-key': Http::secret(name) }); 'sent' } catch (e, message) { message }
+        }`);
+    doc.allowHttp(['127.0.0.1', 'localhost']);
+    doc.secret('api', 'sk-123', [`127.0.0.1:${streamServer.address().port}`]);
+    doc.secret('other', 'sk-999', ['api.example.com']);
+    seenKeys.length = 0;
+    assert(await doc.call('keyed', '/') === '{{stof.secret:api}} landed', 'filled in, code sees the placeholder');
+    assert(seenKeys[0] === 'sk-123', `sent ${seenKeys[0]}`);
+    assert(await doc.call('keyed', '/here') === '{{stof.secret:api}} landed', 'same-host redirect followed');
+    seenKeys.length = 0;
+    const away = await doc.call('keyed', '/away').catch((e) => String(e?.message ?? e));
+    assert(String(away).includes('another host, with a key from Http::secret'), String(away));
+    assert(!seenKeys.slice(1).includes('sk-123'), 'the key never went to the other host');
+    assert(await doc.call('bearer') === 'landed', 'bearer');
+    assert(String(await doc.call('refused', 'other')).includes("the key 'other' may not go to"), 'other host');
+    assert(String(await doc.call('refused', 'nope')).includes("no key named 'nope'"), 'unknown');
+    assert(doc.removeSecret('api') && !doc.removeSecret('api'), 'removeSecret');
+    let bad = ''; try { doc.secret('a b', 'x', []); } catch (e) { bad = String(e?.message ?? e); }
+    assert(bad.includes("isn't a key name"), bad);
+});
+await check('ai: doc.procCall gives an id, doc.exit(id) stops it (even before it starts), and its stream closes', async () => {
+    const doc = await StofDoc.new(`
+        fn forever() -> int {
+            const resp = await Http::stream('${streamUrl}/forever');
+            let n = 0;
+            loop { if (await Http::next(resp, 'sse') == null) break; n += 1; }
+            n
+        }
+        fn spin() -> int { let i = 0; loop { i += 1; } i }
+        fn add(a: int, b: int) -> int { a + b }`);
+    doc.allowHttp(['127.0.0.1']);
+    const proc = doc.procCall('forever');
+    assert(typeof proc.id === 'string' && proc.result instanceof Promise, 'an id and a result');
+    setTimeout(() => assert(doc.exit(proc.id), 'running'), 200);
+    const start = Date.now();
+    assert(await proc.result === undefined, 'stopped: undefined');
+    assert(Date.now() - start < 2000, 'promptly');
+    assert(!doc.exit(proc.id), 'the id is gone once it ends');
+    assert(doc.streams.size === 0, 'its stream closed');
+    const spin = doc.procCall('spin');
+    setTimeout(() => doc.exit(spin.id), 100);
+    assert(await spin.result === undefined, 'a busy loop stops too');
+    const early = doc.procCall('add', [1, 2]);
+    assert(doc.exit(early.id), 'stopped before its first step');
+    assert(await early.result === undefined, 'never ran');
+    assert(await doc.procCall('add', [1, 2]).result === 3, 'a result');
+    assert(await doc.call('add', 1, 2) === 3, 'call is unchanged: the value');
+    assert(!doc.exit('nope'), 'unknown id');
+});
+await check('ai: doc.procCall takes its own time limit in place of the document\'s', async () => {
+    const doc = await StofDoc.new(`fn nap() -> int { sleep(150ms); 1 } fn add(a: int, b: int) -> int { a + b }`);
+    doc.quiet(true);
+    doc.setMaxExecutionTime(50);
+    assert(await doc.call('nap').then(() => false, () => true), 'the document limit ends it');
+    assert(await doc.procCall('nap', [], { timeout: 10_000 }).result === 1, 'a longer limit');
+    assert(await doc.procCall('nap', [], { timeout: null }).result === 1, 'no limit');
+    assert(await doc.procCall('nap').result.then(() => false, () => true), 'no options: the document limit');
+    assert(await doc.call('nap').then(() => false, () => true), 'the document limit is unchanged');
+    doc.setMaxExecutionTime(null);
+    assert(await doc.procCall('nap', [], { timeout: 50 }).result.then(() => false, () => true), 'a shorter limit');
+    assert(await doc.procCall('add', [1, 2], { timeout: 50 }).result === 3, 'in time');
+    let bad = ''; try { await doc.procCall('add', [1, 2], { timeout: -1 }).result; } catch (e) { bad = String(e?.message ?? e); }
+    assert(bad.includes('timeout must be'), bad);
+});
+await check('ai: request timeouts and idle keep their units (500ms is half a second)', async () => {
+    const doc = await StofDoc.new(`fn f() -> str { try { await Http::fetch('${streamUrl}/slow', timeout = 300ms); 'waited' } catch (e, message) { 'timed out' } }`);
+    doc.allowHttp(['127.0.0.1']);
+    const start = Date.now();
+    const res = await doc.call('f');
+    assert(res === 'timed out' && Date.now() - start < 700, `${res} after ${Date.now() - start}ms`);
+});
+streamServer.close();
+
 await check('crash: the call fails, the process lives, the document says it crashed, others work', async () => {
     const doc = await StofDoc.new(doubling);
     doc.setMaxMemory(null);

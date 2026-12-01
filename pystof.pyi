@@ -46,17 +46,25 @@ class Doc:
 
     # Running
 
-    def call(self, path: str, args: Any = None) -> Any:
+    def call(self, path: str, args: Any = None, id: Optional[str] = None, timeout: Optional[float] = None) -> Any:
         """
         Call a function in the document by path. Arguments are a list (Ex. `doc.call('total', [21])`), a single
-        value, or None for no arguments. Raises ValueError with the error when the call fails.
+        value, or None for no arguments. Raises ValueError with the error when the call fails. Give it an `id` to be
+        able to stop it from another thread with `exit(id)` (it returns None then). A `timeout` (seconds, math.inf for
+        none) is this call's time limit in place of the document's (set_max_execution_time), Ex. for an agent's loop.
         """
 
-    def call_source(self, src: str, args: Any = None, node: Optional[str] = None) -> Any:
+    def exit(self, id: str) -> bool:
+        """
+        Stop a running call by the id it was given (`call(.., id=...)`), from any thread: its processes end at their
+        next step, the streams it opened close, and the call returns None. Returns whether that call was running.
+        """
+
+    def call_source(self, src: str, args: Any = None, node: Optional[str] = None, id: Optional[str] = None, timeout: Optional[float] = None) -> Any:
         """
         Call a function from Stof source without adding it to the document (Ex. a one-off script or check). The
         source's first function runs as if it were defined on node (an object path or ID, the root by default), and
-        everything the source declares is removed after the call.
+        everything the source declares is removed after the call. `id` and `timeout` are as in `call`.
         """
 
     def load(self, node: Optional[str] = None) -> int:
@@ -93,6 +101,17 @@ class Doc:
         Give this document network access to these hosts only: requests (and redirects) to any other host fail. An
         entry is a host name (any port, Ex. 'api.example.com') or a host and port ('localhost:8080').
         """
+
+    def secret(self, name: str, key: str, hosts: List[str]) -> None:
+        """
+        Give this document a key for HTTP requests (Ex. an API key) that its code can use but not read:
+        `Http::secret(name)` in Stof gives a placeholder, and the key goes in its place in a request's headers (or
+        bearer), only for these hosts. A request carrying it anywhere else fails.
+        Ex. `doc.secret('anthropic', os.environ['ANTHROPIC_API_KEY'], ['api.anthropic.com'])`
+        """
+
+    def remove_secret(self, name: str) -> bool:
+        """Remove a key given with secret. Returns whether there was one."""
 
     def disallow_http_hosts(self, hosts: List[str]) -> bool:
         """

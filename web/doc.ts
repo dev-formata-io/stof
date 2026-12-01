@@ -15,7 +15,7 @@
 //
 
 // @deno-types="./pkg/stof.d.ts"
-import init, { Stof, StofFunc, StofTask, stofOutline, stofEdit, stofSign, stofVerify, stofPublicKey, stofGenerateKey } from './pkg/stof.js';
+import init, { Stof, StofFunc, StofTask, StofSse, stofOutline, stofEdit, stofSign, stofVerify, stofPublicKey, stofGenerateKey } from './pkg/stof.js';
 // @deno-types="./pkg/stof.d.ts"
 export * from './pkg/stof.js';
 
@@ -280,28 +280,71 @@ function checkHost(url: URL, allowed: Set<string> | null, privateNetwork: boolea
     }
 }
 
+/** A key the host gave for HTTP requests (StofDoc.secret): the key, and the hosts it may go to. */
+interface HostKey { key: string; hosts: Set<string>; }
+
+/** The start and end of a key's placeholder (what Http.secret(name) gives document code). */
+const SECRET_OPEN = '{{stof.secret:';
+const SECRET_CLOSE = '}}';
+const KEY_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
+
 /**
- * Http.fetch for JavaScript hosts (added by StofDoc.allowHttp()).
- * Same signature and response map as the native runtime's Http.fetch, so documents behave the same everywhere:
- * Http.fetch(url, method = 'get', body = null, headers = null, timeout (seconds) = null, query = null, bearer = null,
- * max (bytes) = null) -> map { status, ok, headers, content_type, bytes }. A response larger than max (by default the
- * call's memory limit) isn't read: the map is { error } instead.
- * From a confined sealed part, Stof adds the host lists it may reach (`scopes`): each must allow every hop.
+ * Put the host's keys in place of their placeholders (Http.secret) in a header value or bearer token, for a request
+ * to `url`. Returns the value and whether it carries a key. A key that isn't there, or isn't for this URL's host,
+ * is an error (the same as the native runtime).
  */
-async function stofFetch(
-    allowed: () => Set<string> | null,
-    privateNetwork: () => boolean,
+function fillSecrets(value: string, url: URL, keys: Map<string, HostKey>): [string, boolean] {
+    if (!value.includes(SECRET_OPEN)) return [value, false];
+    let out = '';
+    let rest = value;
+    for (;;) {
+        const start = rest.indexOf(SECRET_OPEN);
+        if (start < 0) break;
+        out += rest.slice(0, start);
+        const after = rest.slice(start + SECRET_OPEN.length);
+        const end = after.indexOf(SECRET_CLOSE);
+        if (end < 0) { out += rest.slice(start); rest = ''; break; }
+        const name = after.slice(0, end);
+        const key = keys.get(name);
+        if (!key) throw new Error(`no key named '${name}' for Http::secret (the host gives keys with secret(..))`);
+        if (!hostAllowed(url, key.hosts)) throw new Error(`the key '${name}' may not go to ${url.href} (the host gave it for other hosts)`);
+        out += key.key;
+        rest = after.slice(end + SECRET_CLOSE.length);
+    }
+    return [out + rest, true];
+}
+
+/** A URL's host and port, to tell whether a redirect stays on the same host. */
+function hostAndPort(url: URL): string {
+    const port = url.port || (url.protocol === 'https:' ? '443' : url.protocol === 'http:' ? '80' : '');
+    return `${url.hostname.toLowerCase()}:${port}`;
+}
+
+/** What the host gives a document's requests: its allowed hosts, the private network setting, and its keys. */
+interface HostNetwork {
+    allowed: () => Set<string> | null;
+    privateNetwork: () => boolean;
+    keys: () => Map<string, HostKey>;
+}
+
+/**
+ * Send a request for Http.fetch and Http.stream: the host checks (allowed hosts, the private network, a confined
+ * part's hosts, on every redirect), the host's keys filled into headers and bearer for their hosts only, and
+ * redirects followed on the same host only when a key is carried. Gives the response with its body unread.
+ */
+async function sendRequest(
+    network: HostNetwork,
     url: string,
-    method: string = 'get',
-    body: string | Uint8Array | null = null,
-    headers: StofHeaders = null,
-    timeout: number | null = null,
-    query: StofHeaders = null,
-    bearer: string | null = null,
-    max: number | null = null,
-    scopes: string[][] | null = null,
-): Promise<Map<string, unknown>> {
-    const hosts = allowed();
+    method: string,
+    body: string | Uint8Array | null,
+    headers: StofHeaders,
+    timeout: number | null,
+    query: StofHeaders,
+    bearer: string | null,
+    scopes: string[][] | null,
+): Promise<Response> {
+    const hosts = network.allowed();
+    const keys = network.keys();
     const confined = (scopes ?? []).map((list) => new Set(list.map((host) => host.toLowerCase())));
     const entries = (values: StofHeaders): [string, string][] => {
         if (!values) return [];
@@ -311,14 +354,25 @@ async function stofFetch(
     // @ts-ignore - location only exists in browsers (resolves relative URLs there)
     const target = new URL(url, typeof location !== 'undefined' ? location.href : undefined);
     for (const [key, value] of entries(query)) target.searchParams.append(key, value);
-    const privateOk = privateNetwork();
+    const privateOk = network.privateNetwork();
     checkHost(target, hosts, privateOk, false, confined);
 
-    const requestHeaders = new Headers(entries(headers));
-    if (bearer) requestHeaders.set('Authorization', `Bearer ${bearer}`);
+    let keyed = false;
+    const requestHeaders = new Headers();
+    for (const [key, value] of entries(headers)) {
+        const [filled, hasKey] = fillSecrets(value, target, keys);
+        keyed ||= hasKey;
+        requestHeaders.set(key, filled);
+    }
+    if (bearer) {
+        const [filled, hasKey] = fillSecrets(String(bearer), target, keys);
+        keyed ||= hasKey;
+        requestHeaders.set('Authorization', `Bearer ${filled}`);
+    }
 
     // On servers (no window), follow redirects here so every hop is checked before it's sent. Browsers keep their
-    // own redirects (a manual redirect is opaque there) and the final URL is checked.
+    // own redirects (a manual redirect is opaque there) and the final URL is checked; a request carrying a key
+    // doesn't follow redirects there at all, since a browser would send its headers to another host.
     // @ts-ignore - window only exists in browsers
     const manual = typeof window === 'undefined';
     let init: RequestInit = {
@@ -326,7 +380,7 @@ async function stofFetch(
         headers: requestHeaders,
         body: (body ?? undefined) as BodyInit | undefined,
         signal: timeout ? AbortSignal.timeout(timeout * 1000) : undefined,
-        redirect: manual ? 'manual' : 'follow',
+        redirect: manual ? 'manual' : (keyed ? 'error' : 'follow'),
     };
     let current = target;
     let response: Response;
@@ -338,6 +392,9 @@ async function stofFetch(
         const next = new URL(location, current);
         checkHost(next, hosts, privateOk, true, confined);
         await response.body?.cancel();
+        if (keyed && hostAndPort(next) !== hostAndPort(target)) {
+            throw new Error(`redirected to ${next.href}, another host, with a key from Http::secret (not followed)`);
+        }
         const method = init.method ?? 'GET';
         if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === 'POST')) {
             init = { ...init, method: 'GET', body: undefined }; // as fetch does
@@ -351,9 +408,11 @@ async function stofFetch(
         current = next;
     }
     if (!manual && response.url) checkHost(new URL(response.url), hosts, privateOk, true, confined);
+    return response;
+}
 
-    const bytes = await readBody(response, max);
-    if (typeof bytes === 'string') return new Map<string, unknown>([['error', bytes]]); // too large: not read
+/** A response's status and headers, as a response map (Http.fetch and Http.stream). */
+function responseHead(response: Response): Map<string, unknown> {
     const responseHeaders = new Map<string, string>();
     response.headers.forEach((value, key) => responseHeaders.set(key, value));
     const result = new Map<string, unknown>();
@@ -361,8 +420,190 @@ async function stofFetch(
     result.set('ok', response.ok);
     result.set('headers', responseHeaders);
     result.set('content_type', response.headers.get('content-type') ?? 'text/plain');
+    return result;
+}
+
+/**
+ * Http.fetch for JavaScript hosts (added by StofDoc.allowHttp()).
+ * Same signature and response map as the native runtime's Http.fetch, so documents behave the same everywhere:
+ * Http.fetch(url, method = 'get', body = null, headers = null, timeout (seconds) = null, query = null, bearer = null,
+ * max (bytes) = null) -> map { status, ok, headers, content_type, bytes }. A response larger than max (by default the
+ * call's memory limit) isn't read: the map is { error } instead.
+ * From a confined sealed part, Stof adds the host lists it may reach (`scopes`): each must allow every hop.
+ */
+async function stofFetch(
+    network: HostNetwork,
+    url: string,
+    method: string = 'get',
+    body: string | Uint8Array | null = null,
+    headers: StofHeaders = null,
+    timeout: number | null = null,
+    query: StofHeaders = null,
+    bearer: string | null = null,
+    max: number | null = null,
+    scopes: string[][] | null = null,
+): Promise<Map<string, unknown>> {
+    const response = await sendRequest(network, url, method, body, headers, timeout, query, bearer, scopes);
+    const bytes = await readBody(response, max);
+    if (typeof bytes === 'string') return new Map<string, unknown>([['error', bytes]]); // too large: not read
+    const result = responseHead(response);
     result.set('bytes', bytes);
     return result;
+}
+
+
+/** A streamed response body (Http.stream), read by Http.next. */
+interface HostStream {
+    reader: ReadableStreamDefaultReader<Uint8Array> | null;
+    /** The event parser (the engine's own), made on the first Http.next(resp, 'sse'). */
+    sse: StofSse | null;
+    /** Bytes read but not given out yet. */
+    pending: Uint8Array[];
+    read: number;
+    max: number | null;
+    idle: number | null;
+    ended: boolean;
+    /** The call that opened it (closed when that call is over). */
+    owner: number | null;
+}
+
+/** A document's open streams. */
+class HostStreams {
+    private next = 0;
+    private open = new Map<number, HostStream>();
+
+    add(stream: HostStream): number {
+        this.next += 1;
+        this.open.set(this.next, stream);
+        return this.next;
+    }
+
+    get(id: number): HostStream | undefined {
+        return this.open.get(id);
+    }
+
+    /** Close a stream (the download stops). Returns whether it was open. */
+    close(id: number): boolean {
+        const stream = this.open.get(id);
+        if (!stream) return false;
+        this.open.delete(id);
+        stream.reader?.cancel().catch(() => {});
+        try { stream.sse?.free(); } catch { /* engine gone */ }
+        return true;
+    }
+
+    /** Close the streams a call opened, once it's over. */
+    closeOwned(owner: number): void {
+        for (const [id, stream] of this.open) {
+            if (stream.owner === owner) this.close(id);
+        }
+    }
+
+    get size(): number {
+        return this.open.size;
+    }
+}
+
+/** The stream id in a response map (Http.stream's), or null. */
+function streamId(response: unknown): number | null {
+    const id = response instanceof Map ? response.get('stream') : (response as Record<string, unknown> | null)?.['stream'];
+    return typeof id === 'number' ? id : null;
+}
+
+/**
+ * Http.stream for JavaScript hosts: Http.fetch's arguments plus idle (seconds), returning once the status and
+ * headers are in, with the body left for Http.next (the map has `stream`, its id, instead of `bytes`).
+ */
+async function stofStream(
+    network: HostNetwork,
+    streams: HostStreams,
+    owner: number | null,
+    url: string,
+    method: string = 'get',
+    body: string | Uint8Array | null = null,
+    headers: StofHeaders = null,
+    timeout: number | null = null,
+    query: StofHeaders = null,
+    bearer: string | null = null,
+    max: number | null = null,
+    idle: number | null = null,
+    scopes: string[][] | null = null,
+): Promise<Map<string, unknown>> {
+    const response = await sendRequest(network, url, method, body, headers, timeout, query, bearer, scopes);
+    const id = streams.add({
+        reader: response.body ? response.body.getReader() : null,
+        sse: null,
+        pending: [],
+        read: 0,
+        max: max != null && max >= 0 ? max : null,
+        idle: idle != null && idle > 0 ? idle : null,
+        ended: false,
+        owner,
+    });
+    const result = responseHead(response);
+    result.set('stream', id);
+    return result;
+}
+
+/** Read one more chunk into a stream (or mark it ended); a limit passed is an error. */
+async function pullStream(stream: HostStream): Promise<void> {
+    if (!stream.reader) { stream.ended = true; return; }
+    let result: ReadableStreamReadResult<Uint8Array>;
+    if (stream.idle) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const idle = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`nothing arrived for ${stream.idle}s (Http.stream's idle)`)), stream.idle! * 1000);
+        });
+        try { result = await Promise.race([stream.reader.read(), idle]); } finally { clearTimeout(timer); }
+    } else {
+        result = await stream.reader.read();
+    }
+    if (result.done) { stream.ended = true; return; }
+    stream.read += result.value.length;
+    if (stream.max != null && stream.read > stream.max) {
+        throw new Error(`the streamed response is larger than ${stream.max} bytes (Http.stream's max, by default the call's memory limit)`);
+    }
+    stream.pending.push(result.value);
+}
+
+/** Join chunks into one. */
+function joinChunks(chunks: Uint8Array[]): Uint8Array {
+    if (chunks.length === 1) return chunks[0];
+    const out = new Uint8Array(chunks.reduce((size, chunk) => size + chunk.length, 0));
+    let at = 0;
+    for (const chunk of chunks) { out.set(chunk, at); at += chunk.length; }
+    return out;
+}
+
+/**
+ * Http.next for JavaScript hosts: the next chunk of a streamed body (bytes), or with mode 'sse' the next
+ * server-sent event (a map: event, data, id), once it arrives. Null once the body has ended (or the stream was
+ * closed); an error the download hit is thrown once, and the stream closes.
+ */
+async function stofNext(streams: HostStreams, response: unknown, mode: string | null = null): Promise<unknown> {
+    const id = streamId(response);
+    if (id === null) throw new Error('Http::next needs a response from Http::stream');
+    if (mode != null && mode !== 'sse' && mode !== 'bytes') throw new Error("Http::next's mode is 'sse', or null for bytes");
+    const stream = streams.get(id);
+    if (!stream) return null;
+    const sse = mode === 'sse';
+    try {
+        for (;;) {
+            if (sse) {
+                stream.sse ??= new StofSse();
+                for (const chunk of stream.pending.splice(0)) stream.sse.push(chunk);
+                const event = stream.sse.next(stream.ended);
+                if (event !== null && event !== undefined) return event;
+            } else if (stream.pending.length) {
+                return joinChunks(stream.pending.splice(0));
+            }
+            if (stream.ended) { streams.close(id); return null; }
+            await pullStream(stream);
+        }
+    } catch (error) {
+        streams.close(id);
+        throw error;
+    }
 }
 
 /** A response's body, up to `max` bytes; a larger one isn't read past the limit (the error, as text). */
@@ -439,6 +680,23 @@ export interface SealInfo {
 }
 
 
+/** A call running as a process you can stop (`doc.procCall`): its id (for `doc.exit(id)`) and its result. */
+export interface StofProc {
+    readonly id: string;
+    readonly result: Promise<unknown>;
+}
+
+
+/** Options for `doc.procCall`. */
+export interface StofProcOptions {
+    /**
+     * The call's own time limit in milliseconds, in place of the document's (setMaxExecutionTime): null for no limit,
+     * left out for the document's. Ex. { timeout: 30 * 60_000 } for an agent's loop.
+     */
+    timeout?: number | null;
+}
+
+
 /**
  * Stof document.
  */
@@ -452,6 +710,15 @@ export class StofDoc {
     private privateNetwork = false;
     /** Hosts Http.fetch may reach (null: any public host). */
     private httpHosts: Set<string> | null = null;
+    /** Keys for HTTP requests (secret()), by name: document code only sees their placeholders. */
+    private keys = new Map<string, HostKey>();
+    /** Streamed bodies open in this document (Http.stream). */
+    private streams = new HostStreams();
+    /** The call whose step is running (a stream it opens closes when it's over). */
+    private activeCall: number | null = null;
+    private static callCount = 0;
+    /** Calls started with call()/callSource() and not done, by id; true once exit() asked to stop one not started yet. */
+    private pendingCalls = new Map<string, boolean>();
 
 
     /**
@@ -509,6 +776,7 @@ export class StofDoc {
      * Each step is a synchronous call into the engine, so a trap fails this call (guardStof) instead of escaping.
      */
     private async drive<T>(task: StofTask, finish: (task: StofTask) => T): Promise<T> {
+        const owner = ++StofDoc.callCount;
         try {
             for (;;) {
                 try {
@@ -519,8 +787,10 @@ export class StofDoc {
                 }
                 let status: number;
                 try {
+                    this.activeCall = owner;
                     status = this.stof.step(task);
                 } finally {
+                    this.activeCall = null;
                     StofDoc.wasmMutex.release();
                 }
                 if (status === 0) break;
@@ -528,6 +798,7 @@ export class StofDoc {
             }
             return finish(task);
         } finally {
+            this.streams.closeOwned(owner); // a call's streams close when it's over
             try { task.free(); } catch { /* already gone with a crashed engine */ }
         }
     }
@@ -620,10 +891,37 @@ export class StofDoc {
         } else {
             this.httpHosts = null;
         }
-        const allowed = () => this.httpHosts;
-        const privateNetwork = () => this.privateNetwork;
-        const hostFetch = (...args: unknown[]) => (stofFetch as Function)(allowed, privateNetwork, ...args);
+        const network: HostNetwork = {
+            allowed: () => this.httpHosts,
+            privateNetwork: () => this.privateNetwork,
+            keys: () => this.keys,
+        };
+        const hostFetch = (...args: unknown[]) => (stofFetch as Function)(network, ...args);
         this.lib('Http', 'fetch', hostFetch, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max']);
+        // the call opening a stream is the one whose step is running now (this runs before any await)
+        const hostStream = (...args: unknown[]) => (stofStream as Function)(network, this.streams, this.activeCall, ...args);
+        this.lib('Http', 'stream', hostStream, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max', 'idle']);
+        this.lib('Http', 'next', (response: unknown, mode: string | null = null) => stofNext(this.streams, response, mode), true, ['response', 'mode']);
+        this.lib('Http', 'close', (response: unknown) => { const id = streamId(response); return id !== null && this.streams.close(id); }, false, ['response']);
+    }
+
+
+    /**
+     * Give this document a key for HTTP requests (Ex. an API key) that its code can use but not read:
+     * Http.secret(name) in Stof gives a placeholder, and the key goes in its place in a request's headers (or bearer),
+     * only for these hosts. A request carrying it to any other host fails, and on servers it follows redirects only on
+     * the same host (in browsers, not at all). Calling it again with the same name replaces it.
+     * Ex. doc.secret('anthropic', process.env.ANTHROPIC_API_KEY, ['api.anthropic.com'])
+     */
+    secret(name: string, key: string, hosts: string[]): void {
+        if (!KEY_NAME.test(name)) throw new Error(`'${name}' isn't a key name (letters, digits, '_', '-', and '.')`);
+        this.keys.set(name, { key, hosts: new Set(hosts.map((host) => host.trim().toLowerCase())) });
+    }
+
+
+    /** Remove a key given with secret(): requests that use it fail from now on. Returns whether there was one. */
+    removeSecret(name: string): boolean {
+        return this.keys.delete(name);
     }
 
 
@@ -824,8 +1122,50 @@ export class StofDoc {
     async call(path: string, ...args: unknown[]): Promise<unknown> {
         if (!path.includes('.')) path = 'root.' + path; // assume root node if not specified
         await Promise.resolve(); // start after the current step, like before (a library function can call back)
-        const task = this.stof.start_call(path, args);
+        const task = this.stof.start_call(path, args, null, undefined);
         return await this.drive(task, (task) => this.stof.result(task));
+    }
+
+
+    /**
+     * Call a Stof function by path/name as a process you can stop: gives its `id` right away and its `result` (a
+     * promise). `doc.exit(id)` stops it; its result is then undefined. For long-running calls (Ex. an agent's loop),
+     * so it takes its own time limit (`options.timeout`) in place of the document's max execution time.
+     * Ex. const proc = doc.procCall('agent.run', [request], { timeout: null }); stop.onclick = () => doc.exit(proc.id);
+     */
+    procCall(path: string, args: unknown[] = [], options: StofProcOptions = {}): StofProc {
+        if (!path.includes('.')) path = 'root.' + path; // assume root node if not specified
+        const timeout = 'timeout' in options ? options.timeout : undefined;
+        return this.startCall((id) => this.stof.start_call(path, args, id, timeout));
+    }
+
+
+    /**
+     * Stop a running process by its id (`doc.procCall(..).id`): its processes end at their next step, the streams it
+     * opened close, and its result is undefined. Returns whether it was running.
+     */
+    exit(id: string): boolean {
+        if (!this.pendingCalls.has(id)) return false;
+        if (!this.stof.exit(id)) this.pendingCalls.set(id, true); // not started yet: stopped as it starts
+        return true;
+    }
+
+
+    /** Start a call with a new id (exit(id) stops it), after the current step (a library function can call back). */
+    private startCall(start: (id: string) => StofTask): StofProc {
+        const id = `call-${++StofDoc.callCount}`;
+        this.pendingCalls.set(id, false);
+        const run = async () => {
+            try {
+                await Promise.resolve();
+                const task = start(id);
+                if (this.pendingCalls.get(id)) this.stof.exit(id);
+                return await this.drive(task, (task) => this.stof.result(task));
+            } finally {
+                this.pendingCalls.delete(id);
+            }
+        };
+        return { id, result: run() };
     }
 
 

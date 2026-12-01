@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::ops::{Deref, DerefMut};
 use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*};
-use rustc_hash::FxHashSet;
-use crate::{model::{Graph, Profile}, py::{func::set_py_lib_func, value::{py_any_to_val, val_to_py}}, runtime::{Runtime, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
+use rustc_hash::{FxHashMap, FxHashSet};
+use crate::{model::{Graph, Profile}, py::{func::set_py_lib_func, value::{py_any_to_val, val_to_py}}, runtime::{CallToken, Runtime, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
 
 
 #[pyclass(frozen)]
@@ -32,6 +32,22 @@ pub struct Doc {
     /// The thread running a call on this document (0 when none): a call back into it from that thread (Ex. from a
     /// library function the call ran) is an error instead of a deadlock.
     owner: AtomicU64,
+    /// The calls running with an id (call(.., id=...)), so exit(id) can stop one from another thread. Outside the
+    /// document's lock, which the running call holds.
+    calls: Mutex<FxHashMap<String, CallToken>>,
+}
+
+/// A call's id while it runs: removed when the call ends, however it ends.
+struct CallEntry<'a> {
+    calls: &'a Mutex<FxHashMap<String, CallToken>>,
+    id: Option<String>,
+}
+impl Drop for CallEntry<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = &self.id {
+            if let Ok(mut calls) = self.calls.lock() { calls.remove(id); }
+        }
+    }
 }
 
 
@@ -69,6 +85,26 @@ impl Drop for DocGuard<'_> {
 
 
 impl Doc {
+    /// Register a call's id (if it has one) with a token exit(id) can stop it with, and give the token the call's own
+    /// time limit (if it has one: seconds, inf for none).
+    fn begin_call(&self, id: Option<String>, timeout: Option<f64>) -> PyResult<(Option<CallToken>, CallEntry<'_>)> {
+        let token = match timeout {
+            None => CallToken::default(),
+            Some(secs) if secs.is_nan() || secs < 0. => return Err(PyValueError::new_err("timeout must be a number of seconds (0 or more, or math.inf for no limit)")),
+            Some(secs) if secs.is_infinite() => CallToken::with_limit(None),
+            Some(secs) => CallToken::with_limit(Some(std::time::Duration::from_secs_f64(secs))),
+        };
+        let Some(id) = id else {
+            return Ok((timeout.map(|_| token), CallEntry { calls: &self.calls, id: None }));
+        };
+        let mut calls = self.calls.lock().map_err(|_| PyRuntimeError::new_err("the document's calls are unavailable"))?;
+        if calls.contains_key(&id) {
+            return Err(PyValueError::new_err(format!("a call with the id '{id}' is already running")));
+        }
+        calls.insert(id.clone(), token.clone());
+        Ok((Some(token), CallEntry { calls: &self.calls, id: Some(id) }))
+    }
+
     /// Lock the document for a method. Another thread's call is waited for without the GIL (so the running call can
     /// take it back for a library function); a call back into the document from the thread already running one fails.
     fn lock<'a>(&'a self, py: Python<'_>) -> PyResult<DocGuard<'a>> {
@@ -105,7 +141,7 @@ impl Doc {
         // a new document is an empty object: host paths (get, set, call) start at its main root
         let mut graph = Graph::default();
         graph.ensure_main_root();
-        Self { inner: Mutex::new(DocInner { graph }), owner: AtomicU64::new(0) }
+        Self { inner: Mutex::new(DocInner { graph }), owner: AtomicU64::new(0), calls: Default::default() }
     }
 
     #[pyo3(signature = (path, start = None))]
@@ -199,10 +235,13 @@ impl Doc {
         }
     }
 
-    #[pyo3(signature = (path, args = None))]
+    #[pyo3(signature = (path, args = None, id = None, timeout = None))]
     /// Call a singular function in the document by path.
     /// Arguments are a list (Ex. `doc.call('total', [21])`), a single value, or omitted/None for no arguments.
-    pub fn call<'py>(&self, py: Python<'py>, path: &str, args: Option<&Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyAny>> {
+    /// Give the call an `id` to be able to stop it from another thread with `exit(id)` (its result is None then).
+    /// A `timeout` (seconds, math.inf for none) is this call's time limit in place of set_max_execution_time's.
+    pub fn call<'py>(&self, py: Python<'py>, path: &str, args: Option<&Bound<'py, PyAny>>, id: Option<String>, timeout: Option<f64>) -> PyResult<Bound<'py, PyAny>> {
+        let (stop, _entry) = self.begin_call(id, timeout)?;
         let mut doc = self.lock(py)?;
         let mut arguments = vec![];
         match args.map(|args| py_any_to_val(args, &doc.graph)).unwrap_or(Val::Null) {
@@ -220,7 +259,7 @@ impl Doc {
         // without the GIL while it runs: other Python threads go on (Ex. a server answering this call's Http::fetch, or
         // a thread receiving on a socket); a library function takes it back while it runs
         let graph = &mut doc.graph;
-        let res = py.detach(move || Runtime::call(graph, path, arguments));
+        let res = py.detach(move || Runtime::call_stoppable(graph, path, arguments, stop));
         match res {
             Ok(res) => Ok(val_to_py(py, res)),
             Err(err) => Err(PyValueError::new_err(err.to_string()))
@@ -252,12 +291,14 @@ impl Doc {
         }
     }
 
-    #[pyo3(signature = (src, args = None, node = None))]
+    #[pyo3(signature = (src, args = None, node = None, id = None, timeout = None))]
     /// Call a function from Stof source without adding it to the document (Ex. a one-off script or check).
     /// The source's first function runs as if it were defined on node (an object path or ID, the root by
     /// default), and everything the source declares is removed after the call.
+    /// Give the call an `id` to be able to stop it from another thread with `exit(id)`, and a `timeout` like `call`.
     /// Ex. `doc.call_source('fn total(qty: int) -> float { self.price * qty }', [3])`
-    pub fn call_source<'py>(&self, py: Python<'py>, src: &str, args: Option<&Bound<'py, PyAny>>, node: Option<&Bound<'py, PyAny>>) -> PyResult<Bound<'py, PyAny>> {
+    pub fn call_source<'py>(&self, py: Python<'py>, src: &str, args: Option<&Bound<'py, PyAny>>, node: Option<&Bound<'py, PyAny>>, id: Option<String>, timeout: Option<f64>) -> PyResult<Bound<'py, PyAny>> {
+        let (stop, _entry) = self.begin_call(id, timeout)?;
         let mut doc = self.lock(py)?;
         let mut arguments = vec![];
         match args.map(|args| py_any_to_val(args, &doc.graph)).unwrap_or(Val::Null) {
@@ -283,7 +324,7 @@ impl Doc {
         };
         // without the GIL while it runs (see call)
         let graph = &mut doc.graph;
-        let res = py.detach(move || Runtime::call_source(graph, src, context, arguments));
+        let res = py.detach(move || Runtime::call_source_stoppable(graph, src, context, arguments, stop));
         match res {
             Ok(res) => Ok(val_to_py(py, res)),
             Err(err) => Err(PyValueError::new_err(err.to_string()))
@@ -339,6 +380,33 @@ impl Doc {
     pub fn disallow_http_hosts(&self, py: Python<'_>, hosts: Vec<String>) -> PyResult<bool> {
         let mut doc = self.lock(py)?;
         Ok(doc.graph.disallow_http_hosts(hosts))
+    }
+
+    /// Give this document a key for HTTP requests (Ex. an API key) that its code can use but not read: Http::secret(name)
+    /// in Stof gives a placeholder, and the key goes in its place in a request's headers (or bearer), only for these
+    /// hosts. A request carrying it anywhere else fails. Calling it again with the same name replaces it.
+    /// Ex. `doc.secret('anthropic', os.environ['ANTHROPIC_API_KEY'], ['api.anthropic.com'])`
+    pub fn secret(&self, py: Python<'_>, name: &str, key: &str, hosts: Vec<String>) -> PyResult<()> {
+        if !crate::model::http::secret_name(name) {
+            return Err(PyValueError::new_err(format!("'{name}' isn't a key name (letters, digits, '_', '-', and '.')")));
+        }
+        let mut doc = self.lock(py)?;
+        doc.graph.http_secret(name, key, hosts);
+        Ok(())
+    }
+
+    /// Stop a running call by the id it was given (call(.., id=...)), from any thread: its processes end at their next
+    /// step, the streams it opened close, and the call returns None. Returns whether a call with that id was running.
+    /// Doesn't wait for the document's lock, so it works while that call holds it.
+    pub fn exit(&self, id: &str) -> PyResult<bool> {
+        let calls = self.calls.lock().map_err(|_| PyRuntimeError::new_err("the document's calls are unavailable"))?;
+        Ok(calls.get(id).is_some_and(|token| { token.stop(); true }))
+    }
+
+    /// Remove a key given with secret: requests that use it fail from now on. Returns whether there was one.
+    pub fn remove_secret(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        let mut doc = self.lock(py)?;
+        Ok(doc.graph.remove_http_secret(name))
     }
 
     /// Elements the html format may write (Ex. the components your page renders): only these, instead of the

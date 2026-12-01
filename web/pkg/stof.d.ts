@@ -41,6 +41,11 @@ export class Stof {
      */
     docid(): string;
     /**
+     * Stop a running call by the id it was started with: its processes end at their next step (the streams it
+     * opened close), and its result is undefined. Returns whether a call with that id was running.
+     */
+    exit(id: string): boolean;
+    /**
      * End a task with this error (Ex. the host's call gate failed): `result` or `report` returns it.
      */
     fail(task: StofTask, message: string): void;
@@ -121,8 +126,10 @@ export class Stof {
     /**
      * Start a call to a function in the document (by path), as a task the host runs with `step` and then
      * `result` (doc.ts `call`). Pass an array of arguments, or undefined for none.
+     * With an id (doc.ts `procCall`), `exit(id)` stops it. A timeout is the call's own time limit in place of the
+     * document's (setMaxExecutionTime): undefined for the document's, null for none, or milliseconds.
      */
-    start_call(path: string, args: any): StofTask;
+    start_call(path: string, args: any, id: string | null | undefined, timeout: any): StofTask;
     /**
      * Start a call to a function from Stof source without adding it to the document, as a task the host runs
      * with `step` and then `result` (doc.ts `callSource`). The source's first function runs with self as the node
@@ -193,6 +200,24 @@ export class StofFunc {
 }
 
 /**
+ * Server-sent events from a streamed body (doc.ts Http.next(resp, 'sse')): the same parser the native runtime uses,
+ * so a stream reads the same in every host. Push the bytes as they arrive, then take whole events.
+ */
+export class StofSse {
+    free(): void;
+    [Symbol.dispose](): void;
+    constructor();
+    /**
+     * The next whole event as a Map (event, data, id), or null. `ended`: no more bytes are coming.
+     */
+    next(ended: boolean): any;
+    /**
+     * Add bytes that arrived.
+     */
+    push(bytes: Uint8Array): void;
+}
+
+/**
  * A call in progress (see `Stof::step`): the host runs it one step at a time, so a trap in the engine ends the
  * call with an error the host can catch.
  */
@@ -240,6 +265,7 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_stof_free: (a: number, b: number) => void;
     readonly __wbg_stoffunc_free: (a: number, b: number) => void;
+    readonly __wbg_stofsse_free: (a: number, b: number) => void;
     readonly __wbg_stoftask_free: (a: number, b: number) => void;
     readonly start: () => void;
     readonly stofEdit: (a: number, b: number, c: number, d: number) => [number, number, number, number];
@@ -255,6 +281,7 @@ export interface InitOutput {
     readonly stof_binaryImport: (a: number, b: any, c: number, d: number, e: any, f: number, g: number) => [number, number, number];
     readonly stof_digest: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly stof_docid: (a: number) => [number, number];
+    readonly stof_exit: (a: number, b: number, c: number) => number;
     readonly stof_fail: (a: number, b: number, c: number, d: number) => void;
     readonly stof_get: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly stof_js_library_function: (a: number, b: number) => [number, number];
@@ -271,7 +298,7 @@ export interface InitOutput {
     readonly stof_set: (a: number, b: number, c: number, d: any, e: any) => [number, number, number];
     readonly stof_setMaxExecutionTime: (a: number, b: number, c: number) => [number, number];
     readonly stof_setMaxMemory: (a: number, b: number, c: number) => [number, number];
-    readonly stof_start_call: (a: number, b: number, c: number, d: any) => [number, number, number];
+    readonly stof_start_call: (a: number, b: number, c: number, d: any, e: number, f: number, g: any) => [number, number, number];
     readonly stof_start_call_source: (a: number, b: number, c: number, d: any, e: any) => [number, number, number];
     readonly stof_start_run: (a: number, b: any) => [number, number, number];
     readonly stof_step: (a: number, b: number) => number;
@@ -284,6 +311,9 @@ export interface InitOutput {
     readonly stoffunc_docid: (a: number) => [number, number];
     readonly stoffunc_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: any, h: number) => number;
     readonly stoffunc_setParams: (a: number, b: number, c: number) => void;
+    readonly stofsse_new: () => number;
+    readonly stofsse_next: (a: number, b: number) => any;
+    readonly stofsse_push: (a: number, b: number, c: number) => void;
     readonly wasm_bindgen_3b9afeaa82ee37f3___convert__closures_____invoke___wasm_bindgen_3b9afeaa82ee37f3___JsValue__core_608f92abc48d28da___result__Result_____wasm_bindgen_3b9afeaa82ee37f3___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;

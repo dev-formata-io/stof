@@ -1836,6 +1836,8 @@ mod tests {
                 source.parse_stof_src("fn hi() -> str 'hi from bstf'\nn: 7", None, Profile::default()).unwrap();
                 source.binary_export("bstf", None).unwrap().to_vec()
             };
+            // the image needs the "image" feature (the png format); everything else imports in any build
+            let image = cfg!(feature = "image");
             let files: Vec<(&str, &str, Vec<u8>)> = vec![
                 ("/data.json", "application/octet-stream", br#"{"n": 1}"#.to_vec()),
                 ("/data.toml", "text/plain", b"n = 2\n".to_vec()),
@@ -1859,14 +1861,16 @@ mod tests {
                 lines.push_str(&format!("fn f{i}() -> bool await import('{{base}}{path}', '{}', 'root.f{i}')\n", sha(body)));
             }
             let server = Server::start_with(move |_| routes);
+            let width = if image { "Image.width(root.f8.image)" } else { "2" };
             let mut graph = doc(&server, &format!(r#"
                 {lines}
                 fn check() -> str [
                     root.f0.n, root.f1.n, root.f2.n, root.f3.text, root.f4.md, typeof root.f5, root.f6.text, root.f7.bytes.len(),
-                    Image.width(root.f8.image), root.f9.hi(), root.f10.n, root.f11.text, root.f12.bytes.len(), root.f13.s()
+                    {width}, root.f9.hi(), root.f10.n, root.f11.text, root.f12.bytes.len(), root.f13.s()
                 ].join('|')
             "#));
             for i in 0..files.len() {
+                if i == 8 && !image { continue; } // the png
                 assert_eq!(call(&mut graph, &format!("f{i}")), Val::from(true), "{}", files[i].0);
             }
             let check = call(&mut graph, "check").to_string();

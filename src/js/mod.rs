@@ -21,9 +21,9 @@ use std::{cell::RefCell, ops::Deref, sync::Arc};
 use bytes::Bytes;
 use js_sys::Uint8Array;
 use nanoid::nanoid;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use wasm_bindgen::prelude::*;
-use crate::{js::{func::StofFunc, value::to_graph_value}, model::{Graph, NodeRef, Profile, import::parse_json_object_value, seal::SealOptions}, runtime::{JsTask, Runtime, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
+use crate::{js::{func::StofFunc, value::to_graph_value}, model::{Graph, NodeRef, Profile, http::sse::SseState, import::parse_json_object_value, seal::SealOptions}, runtime::{CallToken, JsTask, Runtime, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
 
 
 // Workaround for Wasm-Pack Error
@@ -92,17 +92,56 @@ pub fn stof_edit(text: &str, edits: &str) -> Result<String, String> {
 
 
 #[wasm_bindgen]
+/// Server-sent events from a streamed body (doc.ts Http.next(resp, 'sse')): the same parser the native runtime uses,
+/// so a stream reads the same in every host. Push the bytes as they arrive, then take whole events.
+pub struct StofSse {
+    state: SseState,
+    buffer: bytes::BytesMut,
+}
+#[wasm_bindgen]
+impl StofSse {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self { state: SseState::default(), buffer: bytes::BytesMut::new() }
+    }
+
+    /// Add bytes that arrived.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    /// The next whole event as a Map (event, data, id), or null. `ended`: no more bytes are coming.
+    pub fn next(&mut self, ended: bool) -> JsValue {
+        match self.state.next_event(&mut self.buffer, ended) {
+            Some(event) => {
+                let map = js_sys::Map::new();
+                map.set(&"event".into(), &event.event.into());
+                map.set(&"data".into(), &event.data.into());
+                map.set(&"id".into(), &event.id.map(JsValue::from).unwrap_or(JsValue::NULL));
+                map.into()
+            },
+            None => JsValue::NULL,
+        }
+    }
+}
+
+
+#[wasm_bindgen]
 /// Stof Document.
 /// This is the entire interface for wasm/js (Runtime + Graph).
 pub struct Stof {
     docid: String,
     graph: RefCell<Graph>,
+    /// The calls running with an id, so exit(id) can stop one (outside the graph, which a running step borrows).
+    calls: RefCell<FxHashMap<String, CallToken>>,
 }
 #[wasm_bindgen]
 /// A call in progress (see `Stof::step`): the host runs it one step at a time, so a trap in the engine ends the
 /// call with an error the host can catch.
 pub struct StofTask {
     task: JsTask,
+    /// Its id, when it was started with one (exit(id) stops it).
+    id: Option<String>,
 }
 
 impl From<Graph> for Stof {
@@ -110,6 +149,7 @@ impl From<Graph> for Stof {
         Self {
             docid: nanoid!(10),
             graph: RefCell::new(graph),
+            calls: Default::default(),
         }
     }
 }
@@ -128,6 +168,31 @@ impl Stof {
     fn graph_ref(&self) -> Result<std::cell::Ref<'_, Graph>, String> {
         self.graph.try_borrow().map_err(|_| BUSY.to_string())
     }
+
+    /// A task, registered under its id (if any) with a token `exit` can stop it with, and given its own time limit (if
+    /// any: undefined for the document's, null for none, or milliseconds).
+    fn with_id(&self, mut task: JsTask, id: Option<String>, timeout: JsValue) -> Result<StofTask, String> {
+        let token = if timeout.is_undefined() {
+            CallToken::default()
+        } else if timeout.is_null() {
+            CallToken::with_limit(None)
+        } else {
+            match timeout.as_f64() {
+                Some(ms) if ms >= 0. && ms.is_finite() => CallToken::with_limit(Some(std::time::Duration::from_secs_f64(ms / 1000.))),
+                _ => return Err("timeout must be a number of milliseconds (0 or more), or null for no limit".into()),
+            }
+        };
+        if id.is_some() || !timeout.is_undefined() { task.set_stop(token.clone()); }
+        if let Some(id) = &id { self.calls.borrow_mut().insert(id.clone(), token); }
+        Ok(StofTask { task, id })
+    }
+
+    /// A task is done: its id is free again.
+    fn end_call(&self, task: &mut StofTask) {
+        if let Some(id) = task.id.take() {
+            self.calls.borrow_mut().remove(&id);
+        }
+    }
 }
 #[wasm_bindgen]
 impl Stof {
@@ -140,6 +205,7 @@ impl Stof {
         Self {
             docid: nanoid!(10),
             graph: RefCell::new(graph),
+            calls: Default::default(),
         }
     }
 
@@ -232,7 +298,7 @@ impl Stof {
             }
         }
         let mut graph = self.graph_mut()?;
-        Ok(StofTask { task: JsTask::run(&mut *graph, &Some(attrs), true) })
+        Ok(StofTask { task: JsTask::run(&mut *graph, &Some(attrs), true), id: None })
     }
 
     /// Synchronous run functions with the given attribute(s) in this document.
@@ -270,10 +336,14 @@ impl Stof {
 
     /// Start a call to a function in the document (by path), as a task the host runs with `step` and then
     /// `result` (doc.ts `call`). Pass an array of arguments, or undefined for none.
-    pub fn start_call(&self, path: &str, args: JsValue) -> Result<StofTask, String> {
+    /// With an id (doc.ts `procCall`), `exit(id)` stops it. A timeout is the call's own time limit in place of the
+    /// document's (setMaxExecutionTime): undefined for the document's, null for none, or milliseconds.
+    pub fn start_call(&self, path: &str, args: JsValue, id: Option<String>, timeout: JsValue) -> Result<StofTask, String> {
         let mut graph = self.graph_mut()?;
         let arguments = call_arguments(args, &graph);
-        Ok(StofTask { task: JsTask::call(&mut *graph, path, arguments) })
+        let task = JsTask::call(&mut *graph, path, arguments);
+        drop(graph);
+        self.with_id(task, id, timeout)
     }
 
     /// Synchronous call a singular function in the document (by path).
@@ -309,8 +379,14 @@ impl Stof {
         let arguments = call_arguments(args, &graph);
         let context = context_node(node, &graph)?;
         JsTask::call_source(&mut *graph, src, context, arguments)
-            .map(|task| StofTask { task })
+            .map(|task| StofTask { task, id: None })
             .map_err(|err| err.to_string())
+    }
+
+    /// Stop a running call by the id it was started with: its processes end at their next step (the streams it
+    /// opened close), and its result is undefined. Returns whether a call with that id was running.
+    pub fn exit(&self, id: &str) -> bool {
+        self.calls.borrow().get(id).is_some_and(|token| { token.stop(); true })
     }
 
     /// Run one step of a task: 0 when it's finished, 1 for more, 2 for more after yielding to the event loop.
@@ -332,6 +408,7 @@ impl Stof {
 
     /// A finished call's result (`start_call`, `start_call_source`).
     pub fn result(&self, task: &mut StofTask) -> Result<JsValue, String> {
+        self.end_call(task);
         let mut graph = self.graph_mut()?;
         match task.task.result(&mut *graph) {
             Ok(res) => Ok(JsValue::from(res)),
@@ -341,6 +418,7 @@ impl Stof {
 
     /// A finished run's report (`start_run`).
     pub fn report(&self, task: &mut StofTask) -> Result<String, String> {
+        self.end_call(task);
         let graph = self.graph_ref()?;
         task.task.report(&graph)
     }

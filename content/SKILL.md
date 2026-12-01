@@ -565,6 +565,15 @@ Calling it again adds hosts; `graph.disallow_http_hosts([...])` (Rust), `doc.dis
 `doc.disallowHttp([...])` (JS) removes them (removing every listed host leaves none, not any host).
 `Http::fetch(url, ..., timeout = 5s, max = 10MB)`: a response larger than `max` (by default the call's memory limit)
 isn't read; the response map has `error` instead of a status.
+`await Http::stream(url, ..., idle = 30s)` returns at the status and headers (no `bytes`); read the body with
+`await Http::next(resp)` (a blob) or `await Http::next(resp, 'sse')` (a map: `event`, `data`, `id`), null at the end;
+`Http::close(resp)` stops it. A stream closes once the call that opened it is over. Read maps with `resp['ok']`, not
+`resp.ok`. `await` binds to the value after it, like `typeof`: `await Http::next(resp) == null` compares the result.
+Keys a document uses but can't read: the host gives `secret(name, key, hosts)` (`graph.http_secret`, `doc.secret`),
+and code puts `Http::secret(name)` in a header or `bearer`; the key goes only to its hosts (anything else fails).
+Stopping a call from the host: `const p = doc.procCall(path, [args])` then `doc.exit(p.id)`, `await p.result` (JS), `doc.call(.., id='run-1')` then
+`doc.exit('run-1')` from another thread (Python), `Runtime::call_stoppable(.., Some(token))` + `token.stop()` (Rust).
+A long call's own time limit in place of the document's: `doc.procCall(path, [args], { timeout: ms | null })` (JS), `doc.call(.., timeout=secs)` (Python, `math.inf` for none), `CallToken::with_limit(..)` (Rust).
 With no list, any public host: this machine and private networks (localhost, 10.x, 192.168.x, 169.254.x metadata,
 `*.internal`, ...) fail unless listed or allowed with `allow_private_network()` (Rust, Python) / `doc.allowPrivateNetwork()` (JS).
 A call fails with an execution timeout after 2 minutes by default: `graph.max_execution_time = Some(duration)` (Rust),
@@ -743,7 +752,7 @@ Read `references/libs/<file>` for full signatures and examples.
 | Data | `Data.md` | Opaque data components (PDFs, images, custom host data) |
 | Prompt | `Prompt.md` | Prompt trees for AI workflows |
 | Md | `Md.md` | Markdown to HTML |
-| Http | `Http.md` | HTTP fetch (`http` feature) |
+| Http | `Http.md` | HTTP fetch, streams (SSE), keys (`http` feature) |
 | fs | `fs.md` | File system (`system` feature; hosts can remove it) |
 | Key | `Key.md` | Keys and signatures: `generate`, `public`, `sign`, `verify` (see Trust) |
 | Age | `Age.md` | Encryption to a recipient or passphrase (`age_encrypt` feature; in the JS build) |
