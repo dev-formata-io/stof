@@ -111,6 +111,16 @@ Ai AnthropicTests: {
     }
 
     #[test]
+    fn numbers_from_a_javascript_host() {
+        // a JavaScript number is a float in Stof: 300 arrives as 300.0, and the API wants an integer
+        using request = new { model: 'an-js/m', messages: [{'role': 'user', 'content': 'hi'}], max_tokens: 300.0, options: {'thinking': {'type': 'enabled', 'budget_tokens': 2048.0}} };
+        using ctx = self.context('an-js', request);
+        const body = <Ai>.adapters.anthropic.request(ctx, false).get('body');
+        assert(body.contains('"max_tokens":300,'), body);
+        assert(body.contains('"budget_tokens":2048,'), body);
+    }
+
+    #[test]
     fn request_body() {
         using request = new {
             model: 'an-body/claude-sonnet-5-5',

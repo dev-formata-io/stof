@@ -632,7 +632,7 @@ impl Error {
             Self::Thrown(val) => match val {
                 Val::Str(message) => message.to_string(),
                 Val::Null | Val::Void => "error thrown (null)".into(),
-                other => format!("error thrown: {other:?}"),
+                other => format!("error thrown: {}", readable(other)),
             },
             Self::AssertFailed(msg) |
             Self::AssertNotFailed(msg) |
@@ -780,6 +780,17 @@ mod tests {
     }
 
     #[test]
+    /// A thrown map or list reads as data in the message a host sees (Ex. the AI package's error maps).
+    fn thrown_values_read_as_data() {
+        use crate::{model::Graph, runtime::Runtime};
+        let mut graph = Graph::default();
+        graph.parse_stof_src(r#"fn fail() { throw({'kind': 'auth', 'retry': false, 'status': 401, 'tags': ['key', 2]}); }"#, None, Default::default()).unwrap();
+        graph.quiet = true;
+        let error = Runtime::call(&mut graph, "fail", vec![]).unwrap_err();
+        assert_eq!(error.inner().to_string(), r#"error thrown: {kind: "auth", retry: false, status: 401, tags: ["key", 2]}"#);
+    }
+
+    #[test]
     /// Argument errors say what's wrong, and catch blocks still see 'FuncArgs'.
     fn argument_errors() {
         use crate::{model::Graph, runtime::Runtime};
@@ -799,5 +810,28 @@ mod tests {
         let report = Runtime::run(&mut graph, None, true).unwrap_err();
         assert!(report.contains("needs_arg"), "{report}");
         assert!(report.contains("missing argument 'v' for needs_arg(v: int)"), "{report}");
+    }
+}
+
+
+/// A thrown value as readable text without the graph (a host shows it in an error's message): maps and lists of
+/// values as `{kind: "auth", status: 401}` and `["a", 1]`, strings in them quoted, anything else as its text.
+fn readable(val: &Val) -> String {
+    let item = |val: &Val| match val {
+        Val::Str(text) => format!("{text:?}"),
+        other => readable(other),
+    };
+    match val {
+        Val::Map(map) => {
+            let pairs: Vec<String> = map.iter().map(|(key, value)| {
+                let key = match &*key.read() { Val::Str(text) => text.to_string(), other => item(other) };
+                format!("{key}: {}", item(&value.read()))
+            }).collect();
+            format!("{{{}}}", pairs.join(", "))
+        },
+        Val::List(vals) => format!("[{}]", vals.iter().map(|val| item(&val.read())).collect::<Vec<_>>().join(", ")),
+        Val::Tup(vals) => format!("({})", vals.iter().map(|val| item(&val.read())).collect::<Vec<_>>().join(", ")),
+        Val::Set(set) => format!("{{{}}}", set.iter().map(|val| item(&val.read())).collect::<Vec<_>>().join(", ")),
+        other => other.to_string(),
     }
 }

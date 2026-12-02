@@ -532,9 +532,31 @@ Ai: {
      * A value as JSON text (objects and maps as JSON objects, lists as arrays).
      */
     fn json(value: unknown) -> str {
-        using wrapper = Obj::from_map({'v': <Ai>.plain(value)});
+        using wrapper = Obj::from_map({'v': <Ai>.whole(<Ai>.plain(value))});
         const text = stringify('json', wrapper);
         text.substring(5, text.len() - 1)
+    }
+
+    #[static]
+    /**
+     * A plain value with its whole floats as integers, all the way down: JSON has one kind of number, and APIs read a
+     * whole number as an integer (Ex. a JavaScript host's `max_tokens: 100` arrives as the float 100.0, which an API
+     * that wants an integer refuses as "100.0").
+     */
+    fn whole(value: unknown) -> unknown {
+        const type = typeof value;
+        if (type == 'float') return value == Num::floor(value) && Num::abs(value) < 9007199254740992 ? value as int : value;
+        if (type == 'map') {
+            const out = map();
+            for (const (key, item) in value) out.insert(key, <Ai>.whole(item));
+            return out;
+        }
+        if (type == 'list') {
+            const out = [];
+            for (const item in value) out.push_back(<Ai>.whole(item));
+            return out;
+        }
+        value
     }
 
     #[static]

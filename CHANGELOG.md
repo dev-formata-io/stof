@@ -71,6 +71,9 @@ repository's `pkg.stof` imports it, so `stof test` here runs their tests with St
   generator. Any adapter can stream a call's events itself the same way: `send` gives true, then `next(ctx)` gives
   events and `close(ctx)` stops it. `official/ai/live/anthropic.ts` checks the package against Anthropic's API from a
   TypeScript host with a real key.
+- **Numbers from JavaScript hosts:** a JavaScript number is a float in Stof, so `max_tokens: 100` from a TypeScript
+  host went out as `100.0`, which Anthropic refuses ("Input should be a valid integer"). Request bodies (`<Ai>.json`)
+  now write whole floats as integers, all the way down (`<Ai>.whole`): JSON has one kind of number.
 - **Parts and events for every adapter:** thinking parts keep a `signature` (event `thinking_signature`), an
   adapter can give a whole part (event `part`), Ex. a `native` one, text parts keep a message's `phase` (a new phase
   starts a new part), and tool call parts the provider's `item_id`.
@@ -85,6 +88,8 @@ await or sleep ran out of time, even when the code caught the error: retries, fa
 `await` printed noise. Nothing is printed there now. An error nobody catches is reported as before, and its report
 now says where it started: an awaited process's frames follow the caller's, under "in the awaited call:".
 
+- **A thrown map or list reads as data** in the message a host sees: `error thrown: {kind: "auth", status: 401}`,
+  not Rust's debug form (`Map({Inline(Str("kind")): ..})`). Test: `error::tests` (`thrown_values_read_as_data`).
 - **Rust:** `Error::AwaitError` carries the awaited process's frames: `AwaitError(Box<Error>, Vec<String>)`.
 - Test: `runtime::stop_tests` (`an_awaited_error_says_where_it_started`).
 

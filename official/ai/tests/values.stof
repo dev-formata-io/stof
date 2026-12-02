@@ -56,6 +56,7 @@ Ai ValuesTests: {
         assert_eq(<Ai>.json({'a': [1, 'two', null, true], 'b': {'c': 'q"uote'}}), '{"a":[1,"two",null,true],"b":{"c":"q\\"uote"}}');
         assert_eq(<Ai>.json('text'), '"text"');
         assert_eq(<Ai>.json([1, 2]), '[1,2]');
+        assert_eq(<Ai>.json({'max_tokens': 100.0, 'temperature': 0.5, 'n': [2.0, {'budget': 1024.0}], 'big': 1e300}), '{"big":1e+300,"max_tokens":100,"n":[2,{"budget":1024}],"temperature":0.5}', "whole floats as integers (a JavaScript host's numbers are all floats)");
         const back = <Ai>.parse_json('{"a": {"b": [1, {"c": 2}]}, "n": null}');
         assert_eq(typeof back.get('a'), 'map');
         assert_eq(back.get('a').get('b')[1].get('c'), 2);
