@@ -1,0 +1,6 @@
+data: {"id":"chatcmpl-CdQ1yRRbC7ztQNcbRrHnGr7eNmCZp","object":"chat.completion.chunk","created":1764600000,"model":"gpt-4o-2024-08-06","system_fingerprint":"fp_6b1a2a8c4e","choices":[{"index":0,"delta":{"role":"assistant","content":"","refusal":null},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-CdQ1yRRbC7ztQNcbRrHnGr7eNmCZp","object":"chat.completion.chunk","created":1764600000,"model":"gpt-4o-2024-08-06","system_fingerprint":"fp_6b1a2a8c4e","choices":[{"index":0,"delta":{"content":"Your"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-CdQ1yRRbC7ztQNcbRrHnGr7eNmCZp","object":"chat.completion.chunk","created":1764600000,"model":"gpt-4o-2024-08-06","system_fingerprint":"fp_6b1a2a8c4e","choices":[{"index":0,"delta":{"content":" refund for order"},"logprobs":null,"finish_reason":null}],"usage":null}
+

@@ -64,8 +64,9 @@ Read these before writing Stof. Each one is a real mistake that produces wrong r
 10. **Template strings are always `str`.** `` `${a}${b}` `` concatenates text even for numbers; null prints
     `null`. `\$` escapes a dollar sign.
 11. **Catch values are error codes.** `catch (e: str)` receives `'AssignConst'`, `FuncDne("Num.split")`, or the
-    value passed to `throw(...)`. Match on the code; for the human-readable message (to log or show), name a
-    second variable: `catch (e, message) { err(message); }`.
+    value passed to `throw(...)` (through `await` too: a value an async function throws reaches the awaiting
+    catch). Match on the code; for the human-readable message (to log or show), name a second variable:
+    `catch (e, message) { err(message); }`.
 12. **Arguments are cast to the parameter type.** `fn f(v: int)` called with `'5'` receives `5`; an impossible
     cast throws (`CastVal(...)`).
 13. **`int / int` is integer division.** `7 / 2 == 3`. Use a float operand (`7 / 2.0`, `(n as float) / 2`) for
@@ -740,7 +741,7 @@ Read `references/libs/<file>` for full signatures and examples.
 
 | Library | File | For |
 |---|---|---|
-| Std | `Std.md` | Called bare: `pln`, `assert*`, `throw`, `parse`, `stringify`, `blobify`, `copy`, `drop`, `swap`, `funcs`, `sleep`, `env`, `format`, `nanoid`, `min`/`max`, `seal`/`digest`/`sealed` |
+| Std | `Std.md` | Called bare: `pln`, `assert*`, `throw`, `parse`, `stringify`, `blobify`, `copy`, `drop`, `swap`, `funcs`, `sleep`, `env`, `format`, `nanoid`, `random`, `min`/`max`, `seal`/`digest`/`sealed` |
 | Obj | `Obj.md` | Objects: `fields`, `insert`, `get`, `set`/`unset` (by name, not path), `contains`, `parent`, `children`, `schemafy`, `instance_of`, `run`, `to_map`, `move`, `attributes`/`set_attribute`/`remove_attribute` |
 | Str | `Str.md` | Strings: `len`, `split`, `lower`, `upper`, `trim`, `replace`, `contains`, `starts_with`, `substring`; by character (not byte): `char_len`, `chars`, `char_at`, `char_index_of`, `char_substring` |
 | Num | `Num.md` | Numbers and units: `abs`, `round`, `floor`, `sqrt`, `pow`, `min`, `max`, `to_units`, `has_units` |

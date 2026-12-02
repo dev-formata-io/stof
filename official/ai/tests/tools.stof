@@ -1,0 +1,210 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+// Tests of tools: definitions from #[tool] functions (schemas from types), and running calls (arguments, async
+// functions, errors, results).
+
+Ai ToolsTests: {
+    kit: {
+        #[tool({'description': 'Look up an order', 'params': {'id': 'the order number', 'timeout': 'how long to wait'}})]
+        fn order(id: int, detail: bool = false, timeout: ms = 2s) -> map { {'id': id, 'detail': detail, 'timeout': timeout as int} }
+
+        #[tool({'name': 'search_docs', 'description': 'Search the docs'})]
+        async fn search(query: str, limit?: int) -> list { sleep(5ms); [query, limit ?? 10] }
+
+        #[tool({'description': 'Every kind of parameter'})]
+        fn kinds(a: str, b: bool, c: int, d: float, e: list, f: map, g: obj, h: int | str, i: unknown, j: KiB, k: str!, l: (int, str), m: ver) {}
+
+        #[tool({'description': 'Hand-written', 'schema': {'type': 'object', 'properties': {'q': {'type': 'string', 'enum': ['a', 'b']}}}})]
+        fn custom(q: str) -> str { q }
+
+        #[tool]
+        fn fails(why: str) -> str { throw(why); }
+
+        #[tool]
+        async fn fails_later(why: str) -> str { sleep(1ms); throw(why); }
+
+        #[tool]
+        fn huge() -> str { 'x' * 60000 }
+
+        #[tool]
+        fn nothing() {}
+
+        fn not_a_tool() -> int { 1 }
+    }
+
+    #[test]
+    fn tools_come_from_tool_functions() {
+        const tools = <Ai>.tools(self.kit);
+        const names = [];
+        for (const tool in tools) names.push_back(tool.get('name'));
+        assert_eq(names, ['order', 'search_docs', 'kinds', 'custom', 'fails', 'fails_later', 'huge', 'nothing']);
+        assert_eq(tools[0].get('fn'), self.kit.order, 'the function the call runs');
+        assert_eq(tools[1].get('description'), 'Search the docs');
+        assert_eq(tools[4].get('description'), '', 'a #[tool] without a value');
+    }
+
+    #[test]
+    fn schemas_from_signatures() {
+        const order = <Ai>.tool(self.kit.order);
+        assert_eq(order.get('schema'), {
+            'type': 'object',
+            'properties': {
+                'id': {'type': 'integer', 'description': 'the order number'},
+                'detail': {'type': 'boolean'},
+                'timeout': {'type': 'number', 'description': 'how long to wait (in ms)'},
+            },
+            'required': ['id'],
+        });
+        const search = <Ai>.tool(self.kit.search);
+        assert_eq(search.get('schema').get('required'), ['query'], 'an optional parameter is not required');
+
+        const props = <Ai>.tool(self.kit.kinds).get('schema').get('properties');
+        assert_eq(props.get('a'), {'type': 'string'});
+        assert_eq(props.get('b'), {'type': 'boolean'});
+        assert_eq(props.get('c'), {'type': 'integer'});
+        assert_eq(props.get('d'), {'type': 'number'});
+        assert_eq(props.get('e'), {'type': 'array'});
+        assert_eq(props.get('f'), {'type': 'object'});
+        assert_eq(props.get('g'), {'type': 'object'});
+        assert_eq(props.get('h'), {'anyOf': [{'type': 'integer'}, {'type': 'string'}]});
+        assert_eq(props.get('i'), map());
+        assert_eq(props.get('j'), {'type': 'number', 'description': 'in KiB'});
+        assert_eq(props.get('k'), {'type': 'string'}, 'not null is still a string');
+        assert_eq(props.get('l'), {'type': 'array'}, 'a tuple');
+        assert_eq(props.get('m').get('type'), 'string');
+
+        assert_eq(<Ai>.tool(self.kit.custom).get('schema').get('properties').get('q').get('enum'), ['a', 'b'], 'a whole schema, as written');
+        assert_eq(<Ai>.schema_of('Rect'), {'type': 'object', 'description': 'a Rect'}, 'a type by name');
+    }
+
+    #[test]
+    fn a_tool_from_any_function_with_config() {
+        const tool = <Ai>.tool((city: str): str => city, {'name': 'echo', 'description': 'Say it back'});
+        assert_eq(tool.get('name'), 'echo');
+        assert_eq(tool.get('schema').get('required'), ['city']);
+    }
+
+    #[test]
+    fn invoke_by_name() {
+        const order = <Ai>.tool(self.kit.order);
+        assert_eq(<Ai>.invoke(order, {'id': 7}), {'id': 7, 'detail': false, 'timeout': 2000}, 'defaults for the rest');
+        assert_eq(<Ai>.invoke(order, {'id': '8', 'detail': true}), {'id': 8, 'detail': true, 'timeout': 2000}, 'cast to the parameter types');
+        assert_eq(<Ai>.invoke(order, {'timeout': 5, 'id': 9}).get('timeout'), 5, 'any order');
+        assert_eq(await <Ai>.invoke(<Ai>.tool(self.kit.search), {'query': 'q'}), ['q', 10], 'an async function, awaited');
+
+        let error = null;
+        try { <Ai>.invoke(order, {'detail': true}); } catch (e) { error = e; }
+        assert_eq(error, "missing the argument 'id'");
+        try { <Ai>.invoke(order, {'id': 'seven'}); } catch (e, message) { error = message; }
+        assert(error.contains('cast'), error);
+    }
+
+    /// A call to run tools on, as a model's response would ask (mock provider: no network).
+    fn call_with(provider: str, calls: list, handlers: unknown = null, parallel: bool = true) -> obj {
+        self.provider(provider, {'adapter': 'mock', 'script': [{'tool_calls': calls}]});
+        const request = new { model: provider + '/m', messages: [new { role: 'user', content: 'go' }], parallel } on self;
+        const response = await self.chat(request, handlers ?? self.kit);
+        response
+    }
+
+    #[test]
+    fn running_calls_gives_a_tool_message() {
+        using scratch = new {};
+        const response = self.call_with('tools-run', [
+            {'id': 'a', 'name': 'order', 'args': {'id': 1}},
+            {'id': 'b', 'name': 'search_docs', 'args': {'query': 'refunds', 'limit': 3}},
+            {'id': 'c', 'name': 'nothing'},
+        ]);
+        const message = await self.run_tools(response);
+        assert_eq(message.role, 'tool');
+        assert_eq(message.content.len(), 3);
+        const [a, b, c] = message.content;
+        assert_eq([a.type, a.id, a.name, a.error], ['tool_result', 'a', 'order', false]);
+        assert_eq(a.content, '{"detail":false,"id":1,"timeout":2000}', 'anything but a string is JSON');
+        assert_eq(b.content, '["refunds",3]');
+        assert_eq(c.content, '', 'no result is empty');
+        assert(a.time >= 0ms);
+        drop(response.parent().parent());
+    }
+
+    #[test]
+    fn bad_calls_are_error_results_not_failures() {
+        const response = self.call_with('tools-bad', [
+            {'id': 'a', 'name': 'missing_tool'},
+            {'id': 'b', 'name': 'order', 'args': map()},
+            {'id': 'c', 'name': 'fails', 'args': {'why': 'out of stock'}},
+            {'id': 'd', 'name': 'fails_later', 'args': {'why': 'backordered'}},
+            {'id': 'f', 'name': 'order', 'args': ['not', 'a', 'map']},
+            {'id': 'e', 'name': 'not_a_tool'},
+        ]);
+        const content = (await self.run_tools(response)).content;
+        for (const part in content) assert(part.error, part.id);
+        assert_eq(content[0].content, "there's no tool named 'missing_tool'");
+        assert_eq(content[1].content, "missing the argument 'id'");
+        assert_eq(content[2].content, 'out of stock', 'a thrown error, its message only');
+        assert_eq(content[3].content, 'backordered', 'from an async function too');
+        assert_eq(content[4].content, "the arguments must be an object, not a list");
+        assert_eq(content[5].content, "there's no tool named 'not_a_tool'", 'only #[tool] functions are tools');
+        drop(response.parent().parent());
+    }
+
+    #[test]
+    fn arguments_that_arent_json_are_an_error_result() {
+        using ctx = new { hooks: <Ai>.hooks(self.kit), data: map() };
+        ctx.request = new { tools: <Ai>.tools(self.kit), parallel: true } on ctx;
+        ctx.response = new { tool_calls: [] } on ctx;
+        const call = new { type: 'tool_call', id: 'x', name: 'order', args: null, invalid: '{"id": 1' } on ctx.response;
+        ctx.response.tool_calls.push_back(call);
+        const part = (await self.run_calls(ctx)).content[0];
+        assert(part.error);
+        assert_eq(part.content, `the arguments weren't valid JSON: {"id": 1`);
+    }
+
+    #[test]
+    fn big_results_are_cut() {
+        const response = self.call_with('tools-big', [{'id': 'a', 'name': 'huge'}]);
+        const part = (await self.run_tools(response)).content[0];
+        assert_eq(part.content.len(), 50000 + '\n[cut: 10000 more characters]'.len());
+        assert(part.content.ends_with('[cut: 10000 more characters]'));
+        drop(response.parent().parent());
+    }
+
+    slow: {
+        #[tool]
+        async fn wait(ms: int, name: str) -> str { sleep(ms * 1ms); name }
+
+        #[ai-result]
+        fn record(ctx: obj, call: obj) { ctx.data.insert(call.content, Time::now()); }
+    }
+
+    #[test]
+    fn calls_run_at_the_same_time_unless_not_parallel() {
+        const calls = [{'id': 'a', 'name': 'wait', 'args': {'ms': 60, 'name': 'slow'}}, {'id': 'b', 'name': 'wait', 'args': {'ms': 1, 'name': 'fast'}}];
+        let response = self.call_with('tools-parallel', calls, self.slow);
+        await self.run_tools(response);
+        let done = response.parent().data;
+        assert(done.get('fast') < done.get('slow'), 'the fast call finished first');
+        drop(response.parent().parent());
+
+        response = self.call_with('tools-serial', calls, self.slow, false);
+        await self.run_tools(response);
+        done = response.parent().data;
+        assert(done.get('slow') <= done.get('fast'), 'one at a time, in order');
+        drop(response.parent().parent());
+    }
+}

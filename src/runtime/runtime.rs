@@ -224,6 +224,19 @@ impl Runtime {
         self.sleeping.insert(id.clone(), proc);
     }
 
+    /// Waiting processes whose promise can't resolve: its process isn't running, waiting, sleeping, or finished (Ex.
+    /// it was awaited already, or it's from another call). Checked only when nothing is running, so busy steps pay
+    /// nothing; a lost await is found as soon as the rest of the call is waiting too (when it would hang).
+    fn lost_waits(&self) -> Vec<SId> {
+        if !self.running.is_empty() || self.waiting.is_empty() { return Vec::new(); }
+        self.waiting.iter()
+            .filter(|(_, proc)| proc.waiting.as_ref().is_some_and(|wait_id| {
+                !self.done.contains_key(wait_id) && !self.errored.contains_key(wait_id) && !self.waiting.contains_key(wait_id) && !self.sleeping.contains_key(wait_id)
+            }))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Stop this runtime's processes from outside with this token (the ones running now too), and give them its time
     /// limit if it has one.
     pub fn set_stop(&mut self, stop: CallToken) {
@@ -380,9 +393,14 @@ impl Runtime {
                 }
             }
 
+            let lost = self.lost_waits();
             for (id, waiting_proc) in &mut self.waiting {
                 if let Some(wait_id) = &waiting_proc.waiting {
-                    if let Some(done_proc) = self.done.remove(wait_id) {
+                    if lost.contains(id) {
+                        // it would wait forever: fail the await instead, so the process can handle it
+                        waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::PromiseLost)))]);
+                        to_run.push(id.clone());
+                    } else if let Some(done_proc) = self.done.remove(wait_id) {
                         // If the completed process has a result, push that to the waiting processes stack
                         if let Some(res) = done_proc.result {
                             waiting_proc.env.stack.push(res);
@@ -612,9 +630,14 @@ impl Runtime {
                 }
             }
 
+            let lost = self.lost_waits();
             for (id, waiting_proc) in &mut self.waiting {
                 if let Some(wait_id) = &waiting_proc.waiting {
-                    if let Some(done_proc) = self.done.remove(wait_id) {
+                    if lost.contains(id) {
+                        // it would wait forever: fail the await instead, so the process can handle it
+                        waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::PromiseLost)))]);
+                        to_run.push(id.clone());
+                    } else if let Some(done_proc) = self.done.remove(wait_id) {
                         // If the completed process has a result, push that to the waiting processes stack
                         if let Some(res) = done_proc.result {
                             waiting_proc.env.stack.push(res);
@@ -1097,7 +1120,7 @@ impl Runtime {
         let mut queued: Vec<(Process, DataRef)> = Vec::new();
 
         // Load all processes for all test functions
-        let mut count = 0;
+        let mut count: usize = 0;
         for func_ref in Func::test_functions(&graph) {
             if let Some(context) = &context {
                 for node in func_ref.data_nodes(&graph) {
@@ -1316,8 +1339,28 @@ impl Runtime {
             output.push('\n');
         }
 
-        let failed = rt.errored.len() + leak_failures;
-        let passed = count - failed;
+        // a test whose process never finished (Ex. it waits on something that can't happen) didn't pass
+        let mut unfinished: Vec<&DataRef> = entry_funcs.iter()
+            .filter(|(pid, _)| !rt.done.contains_key(*pid) && !rt.errored.contains_key(*pid))
+            .map(|(_, func_ref)| func_ref)
+            .collect();
+        unfinished.sort();
+        if !unfinished.is_empty() {
+            result = "failed".bold().red();
+            output.push_str(&format!("{} unfinished tests:\n", unfinished.len()));
+            for func_ref in &unfinished {
+                let name = func_ref.data_name(graph).map(|name| name.to_string()).unwrap_or_default();
+                let mut func_path = String::from("<unknown>");
+                for node in func_ref.data_nodes(graph) {
+                    func_path = node.node_path(graph, true).map(|path| path.join(".")).unwrap_or_default();
+                }
+                output.push_str(&format!("\n{}: {}{}{} ... never finished (it waits on something that can't happen)\n", "unfinished".bold().red(), func_path.italic().purple(), " @ ".dimmed(), name.italic().blue()));
+            }
+            output.push('\n');
+        }
+
+        let failed = rt.errored.len() + leak_failures + unfinished.len();
+        let passed = count.saturating_sub(failed);
         let dur = (duration.as_secs_f32() * 100.0).round() / 100.0;
         output.push_str(&format!("\ntest result: {}. {} passed; {} failed; finished in {}s\n", result, passed, failed, dur));
 
@@ -1853,6 +1896,35 @@ mod stop_tests {
         assert_eq!(res, None, "stopped");
         assert_eq!(steps, 20);
         assert!(longest < Duration::from_millis(500), "{longest:?}");
+    }
+
+    #[test]
+    /// A promise from an earlier call can't resolve in this one: awaiting it is an error, not a wait forever.
+    fn a_promise_from_another_call() {
+        let mut graph = Graph::default();
+        graph.parse_stof_src("async fn later() -> int { 1 } fn keep() { self.kept = self.later(); } fn use_it() -> str { try { await self.kept; 'resolved' } catch (e) { e } }", None, Profile::default()).unwrap();
+        graph.quiet = true;
+        Runtime::call(&mut graph, "keep", vec![]).unwrap();
+        assert_eq!(Runtime::call(&mut graph, "use_it", vec![]).unwrap(), Val::from("PromiseLost"));
+    }
+
+    #[test]
+    /// A test that never finishes fails (before, it counted as passed): here two processes await each other.
+    fn an_unfinished_test_fails() {
+        let mut graph = Graph::default();
+        graph.parse_stof_src(r#"
+            #[test] fn stuck() {
+                self.a = async { sleep(1ms); return await self.b; };
+                self.b = async { sleep(1ms); return await self.a; };
+                await self.a;
+            }
+            #[test] fn fine() {}
+        "#, None, Profile::test()).unwrap();
+        graph.quiet = true;
+        let report = Runtime::test(&mut graph, None, false).unwrap();
+        assert!(report.contains("1 passed; 1 failed"), "{report}");
+        assert!(report.contains("unfinished") && report.contains("stuck"), "{report}");
+        assert!(Runtime::test(&mut graph, None, true).is_err(), "an error when it should throw");
     }
 
     #[test]

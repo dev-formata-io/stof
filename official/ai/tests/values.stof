@@ -1,0 +1,159 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+// Tests of Ai's value helpers: plain data, JSON both ways, usage, errors, model names, and estimates.
+
+#[type]
+#[extends('Ai')]
+/// An Ai with house rules: every provider it configures gets a header, and agents stop after 2 turns.
+HouseAi: {
+    int turns: 2
+
+    fn provider(name: str, config: unknown = null) -> obj {
+        const provider = self.provider<Ai>(name, config);
+        provider.headers = {'x-team': 'support'};
+        provider
+    }
+}
+
+#[type]
+#[extends('AiAdapter')]
+/// An adapter that can count a request's tokens (Ex. with a provider's counting endpoint).
+CountingAdapter: {
+    async fn count(ctx: obj) -> unknown { 1000 + ctx.request.messages.len() }
+}
+
+Ai ValuesTests: {
+    #[test]
+    fn plain_turns_objects_into_maps_all_the_way_down() {
+        using o = new { a: 1, nested: new { b: [new { c: 2 }, 'd'], f: (x: int): int => x } };
+        const plain = <Ai>.plain(o);
+        assert_eq(typeof plain, 'map');
+        assert_eq(typeof plain.get('nested'), 'map');
+        assert_eq(plain.get('nested').get('b')[0].get('c'), 2);
+        assert_eq(plain.get('nested').get('b')[1], 'd');
+        assert_not(plain.get('nested').contains('f'), 'functions are left out');
+        drop(o);
+        assert_eq(plain.get('nested').get('b')[0].get('c'), 2, 'nothing depends on the object');
+    }
+
+    #[test]
+    fn json_both_ways() {
+        assert_eq(<Ai>.json({'a': [1, 'two', null, true], 'b': {'c': 'q"uote'}}), '{"a":[1,"two",null,true],"b":{"c":"q\\"uote"}}');
+        assert_eq(<Ai>.json('text'), '"text"');
+        assert_eq(<Ai>.json([1, 2]), '[1,2]');
+        const back = <Ai>.parse_json('{"a": {"b": [1, {"c": 2}]}, "n": null}');
+        assert_eq(typeof back.get('a'), 'map');
+        assert_eq(back.get('a').get('b')[1].get('c'), 2);
+        assert_eq(<Ai>.parse_json(''), map(), 'no arguments is an empty map');
+        assert_null(<Ai>.parse_json('{"a": '), 'not JSON');
+        assert_null(<Ai>.parse_json('[1, 2]'), 'not a JSON object');
+    }
+
+    #[test]
+    fn usage_always_has_every_count() {
+        assert_eq(<Ai>.usage(), {'input': 0, 'output': 0, 'cache_read': 0, 'cache_write': 0, 'reasoning': 0});
+        assert_eq(<Ai>.usage({'input': 5, 'output': 2}), {'input': 5, 'output': 2, 'cache_read': 0, 'cache_write': 0, 'reasoning': 0});
+        const total = <Ai>.usage({'input': 1});
+        <Ai>.add_usage(total, <Ai>.usage({'input': 2, 'output': 3, 'cache_read': 4}));
+        assert_eq(total, {'input': 3, 'output': 3, 'cache_read': 4, 'cache_write': 0, 'reasoning': 0});
+    }
+
+    #[test]
+    fn models_are_named_by_provider() {
+        const provider = self.provider('values-models', {'adapter': 'mock', 'url': 'http://unused'});
+        const (found, model) = self.resolve('values-models/meta/llama-4');
+        assert_eq(found, provider);
+        assert_eq(model, 'meta/llama-4', 'the rest of the name is the model, slashes and all');
+        assert_eq(found.url, 'http://unused');
+
+        let error = null;
+        try { self.resolve('no-slash'); } catch (e: map) { error = e; }
+        assert_eq(error.get('kind'), 'bad_request');
+        try { self.resolve('values-missing/x'); } catch (e: map) { error = e; }
+        assert(error.get('message').contains("no provider named 'values-missing'"), error.get('message'));
+        try { self.provider('a/b'); } catch (e: map) { error = e; }
+        assert(error.get('message').contains("can't be empty or have a '/'"), error.get('message'));
+    }
+
+    #[test]
+    fn a_provider_is_replaced_by_name() {
+        self.provider('values-replace', {'adapter': 'mock', 'url': 'one'});
+        self.provider('values-replace', {'adapter': 'mock'});
+        assert_null(self.providers.get('values-replace').url, 'nothing is left of the old one');
+        assert_eq(self.providers.get('values-replace').name, 'values-replace');
+        assert_eq(self.provider('values-default').adapter, 'openai_chat', 'openai_chat by default');
+    }
+
+    #[test]
+    fn errors_are_maps() {
+        assert_eq(<Ai>.failure('auth', 'no key'), {'kind': 'auth', 'message': 'no key', 'retry': false, 'status': null});
+        assert_eq(<Ai>.failure('server', 'down', true, 502).get('status'), 502);
+        assert_eq(<Ai>.reason('plain'), 'plain');
+        assert_eq(<Ai>.reason('awaited process failed: awaited process failed: out of stock'), 'out of stock');
+    }
+
+    #[test]
+    fn text_of_values_and_parts() {
+        assert_eq(<Ai>.text_of(null), '');
+        assert_eq(<Ai>.text_of('hi'), 'hi');
+        assert_eq(<Ai>.text_of([{'type': 'text', 'text': 'a'}, 'b', {'type': 'tool_result', 'content': 'c'}]), 'abc');
+        assert_eq(<Ai>.text_of({'ok': true}), '{"ok":true}');
+        assert_eq(<Ai>.text_of(42), '42');
+    }
+
+    #[test]
+    fn estimates_and_counts() {
+        using request = new { model: 'values-count/m', system: 'abcd', messages: [new { role: 'user', content: 'efghijkl' }] };
+        assert_eq(<Ai>.estimate(request), 3, '12 characters is 3 tokens');
+        self.provider('values-count', {'adapter': 'mock'});
+        assert_eq(await self.count(request), 3, 'an adapter without count estimates');
+        const counting = new CountingAdapter {} on self;
+        self.provider('values-counted', {'adapter': counting});
+        request.model = 'values-counted/m';
+        assert_eq(await self.count(request), 1001, "the adapter's count");
+        drop(counting);
+    }
+
+    #[test]
+    fn instances_have_their_own_providers_and_settings() {
+        const one = new Ai {} on self;
+        const two = new Ai { turns: 3, max_result: 10 } on self;
+        one.provider('instances-only-one', {'adapter': 'mock'});
+        assert(one.providers.get('instances-only-one') != null);
+        assert_null(two.providers.get('instances-only-one'), 'providers belong to their Ai');
+        assert_eq([one.turns, two.turns, two.max_result], [10, 3, 10]);
+        assert_eq(two.cap('a long result'), 'a long res\n[cut: 3 more characters]', "the instance's max_result");
+        assert_null(one.get('adapters'), 'adapters are on the type, shared');
+        assert_eq(<Ai>.adapters.openai_chat.stop_reason('length'), 'max_tokens');
+        drop(one); drop(two);
+    }
+
+    #[test]
+    fn extending_ai() {
+        const house = new HouseAi {} on self;
+        const provider = house.provider('house-mock', {'adapter': 'mock', 'script': [
+            {'tool_calls': [{'name': 'nothing'}]}, {'tool_calls': [{'name': 'nothing'}]}, {'text': 'never'},
+        ]});
+        assert_eq(provider.headers, {'x-team': 'support'}, 'its own provider()');
+        assert(house.instance_of('Ai'));
+        using request = new { model: 'house-mock/m', messages: [] };
+        const run = await house.agent(request);
+        assert_eq([run.stop, run.turns], ['turns', 2], 'its own turns');
+        drop(house);
+    }
+}

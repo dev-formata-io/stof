@@ -132,3 +132,45 @@ fn await_binds_tightly() {
     const list = [await self.later('a'), await self.later('b')];
     assert_eq(list, ['a', 'b']);
 }
+
+async fn fails_with(value: unknown) { sleep(1ms); throw(value); }
+async fn fails_at_runtime() -> int { sleep(1ms); const missing = null; missing * 2 }
+async fn fails_deeper(value: unknown) { await self.fails_with(value); }
+
+#[test]
+/// A value thrown in an async function reaches the catch of the code that awaits it, as it was thrown; a runtime
+/// error's code is the same as without the await. The message says it came from an awaited process.
+fn thrown_values_through_await() {
+    let caught = null;
+    try { await self.fails_with({'kind': 'auth', 'retry': false}); } catch (e: map) { caught = e; }
+    assert_eq(caught, {'kind': 'auth', 'retry': false});
+    try { await self.fails_with('out of stock'); } catch (e: str) { caught = e; }
+    assert_eq(caught, 'out of stock');
+    try { await self.fails_deeper(42); } catch (e) { caught = e; }
+    assert_eq(caught, 42, 'through more than one await');
+    let message = null;
+    try { await self.fails_at_runtime(); } catch (e, msg) { caught = e; message = msg; }
+    assert_eq(caught, self.sync_code());
+    assert(message.starts_with('awaited process failed: cannot multiply null'), message);
+}
+
+fn sync_code() -> unknown { try { const missing = null; missing * 2; } catch (e) { return e; } null }
+
+#[test]
+/// A promise gives its result to one await: awaiting it again is an error (before, it waited forever).
+fn awaiting_twice_is_an_error() {
+    const promise = self.later(3);
+    assert_eq(await promise, 3);
+    let caught = null;
+    let message = null;
+    try { await promise; } catch (e, msg) { caught = e; message = msg; }
+    assert_eq(caught, 'PromiseLost');
+    assert(message.contains('already awaited'), message);
+
+    // another process awaiting it after the first got the result
+    const shared = self.later(4);
+    const first = async { return await shared; };
+    assert_eq(await first, 4);
+    const second = async { try { await shared; return 'got it too'; } catch (e) { return e; } };
+    assert_eq(await second, 'PromiseLost');
+}

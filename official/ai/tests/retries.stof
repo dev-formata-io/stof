@@ -1,0 +1,199 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+// Tests of retries and fallback: which errors are tried again, which move on to the next model, which end the call,
+// how hooks see each try, and the waits between them (mock provider: each reply in a script is one try).
+
+Ai RetriesTests: {
+    retry_delay: 1ms
+
+    /// Logs every try's hooks in the request's `meta.log`.
+    logger: {
+        #[ai-before]
+        fn before(ctx: obj) -> unknown {
+            ctx.request.meta.get('log').push_back(`before:${ctx.tried}#${ctx.attempt}`);
+            null
+        }
+
+        #[ai-after]
+        fn after(ctx: obj) { ctx.request.meta.get('log').push_back('after'); }
+
+        #[ai-error]
+        fn failed(ctx: obj) { ctx.request.meta.get('log').push_back('error:' + ctx.error.get('kind')); }
+    }
+
+    /// Logs the events that reach hooks (so a call is streamed), retries with their attempt.
+    watcher: {
+        #[ai-event]
+        fn seen(ctx: obj, event: map) {
+            const type = event.get('type');
+            const log = ctx.request.meta.get('log');
+            if (type == 'retry') log.push_back(`retry:${event.get('attempt')}:${event.get('model')}`);
+            else if (type == 'text' || type == 'stop') log.push_back(type);
+        }
+    }
+
+    fn mock(name: str, script: list) -> str {
+        self.provider(name, {'adapter': 'mock', 'script': script});
+        name
+    }
+
+    fn error(kind: str, retry: bool = false, status?: int) -> map {
+        {'error': {'kind': kind, 'message': kind + '!', 'retry': retry, 'status': status}}
+    }
+
+    #[test]
+    fn a_retry_that_works() {
+        const provider = self.mock('re-works', [self.error('overloaded', true, 529), {'text': 'ok'}]);
+        const log = [];
+        using request = new { model: provider + '/m', messages: [], meta: {'log': log} };
+        const response = await self.chat(request, self.logger);
+        assert_eq(response.text, 'ok');
+        assert_eq(self.providers.get(provider).requests.len(), 2);
+        assert_eq(log, ['before:re-works/m#0', 'error:overloaded', 'before:re-works/m#1', 'after'], 'each try is a whole call: its hooks come in pairs');
+        const call = response.parent();
+        assert_eq(call.attempt, 1);
+        assert_eq(call.attempts, [{'kind': 'overloaded', 'message': 'overloaded!', 'retry': true, 'status': 529, 'model': 're-works/m'}]);
+        assert_eq(request.children().len(), 1, 'the failed try was dropped');
+    }
+
+    #[test]
+    fn retries_run_out_then_the_fallback() {
+        const first = self.mock('re-out-a', [self.error('server', true), self.error('server', true), self.error('rate_limit', true), {'text': 'never'}]);
+        const second = self.mock('re-out-b', [{'text': 'from b'}]);
+        const log = [];
+        using request = new { model: first + '/big', fallback: [second + '/small'], messages: [], meta: {'log': log} };
+        const response = await self.chat(request, self.logger);
+        assert_eq([response.text, response.provider], ['from b', 're-out-b']);
+        assert_eq(self.providers.get(first).requests.len(), 3, 'the first try and 2 retries (the default)');
+        assert_eq(log, ['before:re-out-a/big#0', 'error:server', 'before:re-out-a/big#1', 'error:server', 'before:re-out-a/big#2', 'error:rate_limit', 'before:re-out-b/small#3', 'after']);
+        assert_eq(response.parent().attempts.map((e: map): str => e.get('model')), ['re-out-a/big', 're-out-a/big', 're-out-a/big']);
+
+        const third = self.mock('re-out-c', [self.error('server', true), {'text': 'from c'}]);
+        using fewer = new { model: third + '/m', messages: [], retries: 0, fallback: [second + '/small'] };
+        let error = null;
+        try { await self.chat(fewer); } catch (e: map) { error = e; }
+        assert_eq(self.providers.get(third).requests.len(), 1, "the request's retries: none");
+        assert_eq(error.get('message'), "the mock provider 're-out-b' has no more replies in its script", 'every model failed: the last error');
+    }
+
+    #[test]
+    fn errors_another_model_might_not_hit_move_on_at_once() {
+        for (const kind in ['auth', 'quota', 'too_long']) {
+            const first = self.mock(`re-at-once-${kind}`, [self.error(kind), {'text': 'never'}]);
+            const second = self.mock(`re-at-once-${kind}-b`, [{'text': 'from b'}]);
+            using request = new { model: first + '/m', fallback: [second + '/m'], messages: [] };
+            assert_eq((await self.chat(request)).text, 'from b', kind);
+            assert_eq(self.providers.get(first).requests.len(), 1, `${kind}: not tried again`);
+        }
+    }
+
+    refuser: {
+        #[ai-before]
+        fn no(ctx: obj) -> unknown { 'not today' }
+    }
+
+    #[test]
+    fn errors_that_end_the_call() {
+        const bad = self.mock('re-end-bad', [self.error('bad_request'), {'text': 'never'}]);
+        const spare = self.mock('re-end-spare', [{'text': 'never'}]);
+        using request = new { model: bad + '/m', fallback: [spare + '/m'], messages: [] };
+        let error = null;
+        try { await self.chat(request); } catch (e: map) { error = e; }
+        assert_eq(error.get('kind'), 'bad_request', 'another model would get the same request');
+        assert_null(self.providers.get(spare).get('requests'));
+
+        request.model = spare + '/m';
+        try { await self.chat(request, self.refuser); } catch (e: map) { error = e; }
+        assert_eq(error.get('kind'), 'denied', 'a refusal is not tried again');
+        assert_null(self.providers.get(spare).get('requests'));
+    }
+
+    #[test]
+    fn no_retry_once_events_reached_a_hook() {
+        const streamed = self.mock('re-seen', [{'text': 'half an', 'error': {'kind': 'server', 'message': 'cut', 'retry': true}}, {'text': 'never'}]);
+        const log = [];
+        using request = new { model: streamed + '/m', messages: [], meta: {'log': log} };
+        let error = null;
+        try { await self.chat(request, self.watcher); } catch (e: map) { error = e; }
+        assert_eq(error.get('message'), 'cut');
+        assert_eq(log, ['text', 'text'], 'the pieces were seen: a retry would repeat them');
+        assert_eq(self.providers.get(streamed).requests.len(), 1);
+
+        const unseen = self.mock('re-unseen', [{'text': 'half an', 'error': {'kind': 'server', 'message': 'cut', 'retry': true}}, {'text': 'whole answer'}]);
+        request.model = unseen + '/m';
+        assert_eq((await self.chat(request)).text, 'whole answer', 'no event hooks: nothing was seen, so it is tried again');
+    }
+
+    #[test]
+    fn event_hooks_hear_about_retries() {
+        const first = self.mock('re-events-a', [self.error('overloaded', true)]);
+        const second = self.mock('re-events-b', [{'text': 'hi'}]);
+        const log = [];
+        using request = new { model: first + '/m', fallback: [second + '/m'], retries: 1, messages: [], meta: {'log': log} };
+        const response = await self.chat(request, self.watcher);
+        assert_eq(response.text, 'hi');
+        assert_eq(log, ['retry:1:re-events-a/m', 'text', 'stop'], "a retry, then the first model's script ran out (a server error that isn't retried), so the fallback");
+    }
+
+    #[test]
+    fn opening_a_stream_is_tried_again() {
+        const provider = self.mock('re-stream', [self.error('network', true), {'text': 'a b'}]);
+        using request = new { model: provider + '/m', messages: [] };
+        const call = await self.stream(request);
+        const texts = [];
+        loop {
+            const event = await self.next(call);
+            if (event == null) break;
+            if (event.get('type') == 'text') texts.push_back(event.get('text'));
+        }
+        assert_eq(texts, ['a ', 'b']);
+        assert_eq(call.attempt, 1);
+    }
+
+    #[test]
+    fn an_agent_keeps_the_model_that_answered() {
+        const down = self.mock('re-agent-down', [self.error('overloaded', true), {'text': 'never'}]);
+        const up = self.mock('re-agent-up', [{'tool_calls': [{'name': 'ping'}]}, {'text': 'done'}]);
+        using request = new { model: down + '/m', fallback: [up + '/m'], retries: 0, messages: [] };
+        const run = await self.agent(request, self.tools);
+        assert_eq([run.stop, run.text, run.turns], ['end', 'done', 2]);
+        assert_eq(run.model, 're-agent-up/m');
+        assert_eq(self.providers.get(down).requests.len(), 1, 'the second turn went straight to the model that answered');
+        assert_eq(self.providers.get(up).requests.len(), 2);
+    }
+
+    tools: {
+        #[tool]
+        fn ping() -> str { 'pong' }
+    }
+
+    #[test]
+    fn waits_double_with_jitter_up_to_a_limit() {
+        const ai = new Ai { retry_delay: 100ms, max_delay: 1s } on self;
+        const none = map();
+        for (let i = 0; i < 50; i++) {
+            const first = ai.delay(0, none);
+            assert(first >= 50ms && first <= 100ms, first);
+            const third = ai.delay(2, none);
+            assert(third >= 200ms && third <= 400ms, third);
+            assert(ai.delay(8, none) <= 1s, 'never more than max_delay');
+        }
+        assert_eq(ai.delay(0, {'retry_after': 0.25}), 250ms, "the server's wait, as it asked");
+        assert_eq(ai.delay(0, {'retry_after': 30}), 1s, 'never more than max_delay');
+        drop(ai);
+    }
+}

@@ -392,6 +392,16 @@ assert_eq(p as str, '<instruction><sub>do a thing</sub><sub>another thing</sub><
 ```
 
 
+# Std::random(min: float = 0, max: float = 1) -> float
+A random float from `min` (included) to `max` (not included), from the system's secure random generator (Ex. jitter for a retry's wait, or a sample). For a whole number, floor it.
+```rust
+const r = random();
+assert(r >= 0 && r < 1);
+const die = Num::floor(random(1, 7)) as int; // 1 to 6
+assert(die >= 1 && die <= 6);
+```
+
+
 # Std::remove_env(var: str) -> void
 Remove an environment variable by name. Requires the "system" feature flag.
 ```rust

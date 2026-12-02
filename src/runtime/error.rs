@@ -442,6 +442,9 @@ pub enum Error {
      * Await Errors.
      *****************************************************************************/
     AwaitError(Box<Self>),
+    /// An await on a promise that can't resolve: one already awaited (a promise gives its result to one await), or
+    /// one from another call (its process is gone).
+    PromiseLost,
 
     /*****************************************************************************
      * Parse Errors.
@@ -608,12 +611,14 @@ impl Error {
     }
 
     /// The value a Stof catch block receives: thrown values as is, other errors as their debug form
-    /// (Ex. "FuncDne(\"Num.split\")"), which existing code compares against.
+    /// (Ex. "FuncDne(\"Num.split\")"), which existing code compares against. An error from an awaited process gives
+    /// what it would give without the await, so a value thrown in an async function reaches the caller's catch.
     pub fn catch_value(&self) -> Val {
         match self {
             Self::Thrown(val) => val.clone(),
             Self::ParseError(_) => Val::Str(self.to_string().into()),
             Self::Located(error, _) => error.catch_value(),
+            Self::AwaitError(error) => error.catch_value(),
             Self::FuncArgsInfo(_) => Val::Str("FuncArgs".into()),
             _ => Val::Str(format!("{:?}", self).into()),
         }
@@ -694,6 +699,7 @@ impl Error {
             Self::AND | Self::OR | Self::XOR | Self::SHL | Self::SHR => format!("invalid operands for the bitwise {} operator", self.code()),
 
             Self::AwaitError(error) => format!("awaited process failed: {}", error.message()),
+            Self::PromiseLost => "this promise can't resolve: it was already awaited (a promise gives its result to one await), or it's from another call".into(),
             Self::Custom(message) => message.to_string(),
             Self::NullArithmetic(message) => message.clone(),
             Self::FuncArgsInfo(message) => message.clone(),

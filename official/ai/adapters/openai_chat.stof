@@ -1,0 +1,348 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+#[type]
+#[extends('AiAdapter')]
+/**
+ * Chat Completions: OpenAI's API, which many other providers and local servers speak too (by `url`). Its name in
+ * `<Ai>.adapters` is 'openai_chat', the default adapter.
+ *
+ * Provider config it reads: `url` (default https://api.openai.com/v1), `key` (a key's name, sent as a bearer token),
+ * `headers`, `options` (fields added to every body), `max_tokens_field` ('max_completion_tokens' by default; some
+ * servers want 'max_tokens'), and `stream_usage` (false for servers that refuse stream_options).
+ */
+OpenAIChatAdapter: {
+    /*****************************************************************************
+     * Requests.
+     *****************************************************************************/
+
+    /**
+     * The HTTP request for a call: url, method, headers, body (JSON), and bearer.
+     */
+    fn request(ctx: obj, stream: bool) -> map {
+        const req = ctx.request;
+        const provider = ctx.provider;
+        const body = {'model': ctx.model, 'messages': self.messages(req)};
+        if (req.tools.len() > 0) {
+            const tools = [];
+            for (const tool in req.tools) {
+                tools.push_back({'type': 'function', 'function': {'name': tool.get('name'), 'description': tool.get('description') ?? '', 'parameters': tool.get('schema') ?? {'type': 'object', 'properties': map()}}});
+            }
+            body.insert('tools', tools);
+            if (req.tool_choice != null) body.insert('tool_choice', self.tool_choice(req.tool_choice));
+            if (req.parallel == false) body.insert('parallel_tool_calls', false);
+        }
+        if (req.max_tokens != null) body.insert(provider.get('max_tokens_field') ?? 'max_completion_tokens', req.max_tokens);
+        if (req.temperature != null) body.insert('temperature', req.temperature);
+        if (req.top_p != null) body.insert('top_p', req.top_p);
+        if (req.stop != null) body.insert('stop', typeof req.stop == 'str' ? [req.stop] : req.stop);
+        if (stream) {
+            body.insert('stream', true);
+            if (provider.get('stream_usage') != false) body.insert('stream_options', {'include_usage': true});
+        }
+        for (const (key, value) in <Ai>.plain_fields(provider.get('options'))) body.insert(key, value);
+        for (const (key, value) in req.options) body.insert(key, value);
+
+        const headers = {'content-type': 'application/json'};
+        for (const (key, value) in <Ai>.plain_fields(provider.get('headers'))) headers.insert(key, value);
+        let url = provider.get('url') ?? 'https://api.openai.com/v1';
+        if (url.ends_with('/')) url = url.substring(0, url.len() - 1);
+        const key = provider.get('key');
+        {
+            'url': url + '/chat/completions',
+            'method': 'post',
+            'headers': headers,
+            'body': <Ai>.json(body),
+            'bearer': key == null ? null : Http::secret(key),
+        }
+    }
+
+    /**
+     * The request's system prompt and messages, as Chat Completions messages: tool results are tool messages, and
+     * thinking (which Chat Completions has no place for) isn't sent.
+     */
+    fn messages(req: obj) -> list {
+        const out = [];
+        if (req.system != null) out.push_back({'role': 'system', 'content': <Ai>.text_of(req.system)});
+        for (const message in req.messages) {
+            const role = message.get('role');
+            const content = message.get('content');
+            if (role == 'assistant') {
+                out.push_back(self.assistant(content));
+                continue;
+            }
+            if (typeof content != 'list') {
+                out.push_back({'role': role, 'content': <Ai>.text_of(content)});
+                continue;
+            }
+            const parts = [];
+            for (const part in content) {
+                const type = typeof part == 'str' ? 'text' : part.get('type');
+                if (type == 'tool_result') {
+                    // each result is its own tool message, before the rest of this message
+                    out.push_back({'role': 'tool', 'tool_call_id': part.get('id'), 'content': self.result_text(part)});
+                } else if (type == 'text') {
+                    parts.push_back({'type': 'text', 'text': typeof part == 'str' ? part : part.get('text')});
+                } else if (type == 'image') {
+                    const url = part.get('url') ?? `data:${part.get('media')};base64,${part.get('data')}`;
+                    parts.push_back({'type': 'image_url', 'image_url': {'url': url}});
+                }
+            }
+            if (parts.len() > 0) out.push_back({'role': role == 'tool' ? 'user' : role, 'content': parts});
+        }
+        out
+    }
+
+    /**
+     * An assistant message: its text, and its tool calls.
+     */
+    fn assistant(content: unknown) -> map {
+        if (typeof content != 'list') return {'role': 'assistant', 'content': <Ai>.text_of(content)};
+        const texts = [];
+        const calls = [];
+        for (const part in content) {
+            const type = typeof part == 'str' ? 'text' : part.get('type');
+            if (type == 'text') texts.push_back(typeof part == 'str' ? part : part.get('text'));
+            else if (type == 'tool_call') {
+                calls.push_back({'id': part.get('id'), 'type': 'function', 'function': {'name': part.get('name'), 'arguments': <Ai>.json(part.get('args') ?? map())}});
+            }
+        }
+        const message = {'role': 'assistant', 'content': texts.len() > 0 ? texts.join('') : null};
+        if (calls.len() > 0) message.insert('tool_calls', calls);
+        message
+    }
+
+    /**
+     * A tool result's content as text (Chat Completions has no error flag, so an error says so).
+     */
+    fn result_text(part: unknown) -> str {
+        const text = <Ai>.text_of(part.get('content'));
+        part.get('error') == true ? 'Error: ' + text : text
+    }
+
+    /**
+     * tool_choice: 'auto', 'none', 'required' (or 'any'), or a tool's name.
+     */
+    fn tool_choice(choice: str) -> unknown {
+        if (choice == 'auto' || choice == 'none' || choice == 'required') return choice;
+        if (choice == 'any') return 'required';
+        {'type': 'function', 'function': {'name': choice}}
+    }
+
+
+    /*****************************************************************************
+     * Responses.
+     *****************************************************************************/
+
+    /**
+     * A whole (not streamed) response's events.
+     */
+    fn response(ctx: obj, text: str) -> list {
+        using json = new {};
+        try {
+            parse(text, json, 'json');
+        } catch (e, message) {
+            return [{'type': 'error', 'error': <Ai>.failure('server', `the response wasn't JSON: ${message}`, true)}];
+        }
+        if (json.get('error') != null) return [{'type': 'error', 'error': self.error_of(200, json.get('error'), text)}];
+        const events = [{'type': 'start', 'id': json.get('id'), 'model': json.get('model')}];
+        const choices = json.get('choices') ?? [];
+        const choice = choices.len() > 0 ? choices[0] : null;
+        const message = choice?.get('message');
+        if (message != null) {
+            const thinking = message.get('reasoning_content') ?? message.get('reasoning');
+            if (typeof thinking == 'str' && thinking != '') events.push_back({'type': 'thinking', 'text': thinking});
+            const content = <Ai>.text_of(message.get('content'));
+            if (content != '') events.push_back({'type': 'text', 'text': content});
+            const refusal = message.get('refusal');
+            if (typeof refusal == 'str' && refusal != '') events.push_back({'type': 'text', 'text': refusal});
+            for (const call in message.get('tool_calls') ?? []) {
+                const func = call.get('function');
+                events.push_back(self.tool_call(call.get('id'), func?.get('name'), func?.get('arguments')));
+            }
+        }
+        if (json.get('usage') != null) events.push_back({'type': 'usage', 'usage': self.usage(json.get('usage'))});
+        events.push_back({'type': 'stop', 'stop': self.stop_reason(choice?.get('finish_reason'))});
+        events
+    }
+
+    /**
+     * A streamed chunk's events (`sse` is null once the body ended). `ctx.state` keeps what spans chunks: whether it
+     * started, the tool calls being built (by index), the finish reason, and the usage.
+     */
+    fn event(ctx: obj, sse: unknown) -> list {
+        const state = ctx.state;
+        if (state.get('calls') == null) state.insert('calls', map());
+        const events = [];
+        if (state.get('stopped') == true) return events;
+        if (sse == null) {
+            // the body ended: done if the model finished (a server that doesn't send [DONE]), cut off if not
+            if (state.get('finish') == null) {
+                state.insert('stopped', true);
+                return [{'type': 'error', 'error': <Ai>.failure('network', 'the stream ended before the model finished', true)}];
+            }
+            return self.finish(state);
+        }
+        const data = sse.get('data');
+        if (data == '[DONE]') return self.finish(state);
+
+        using chunk = new {};
+        try {
+            parse(data, chunk, 'json');
+        } catch {
+            return events; // not JSON (Ex. a keep-alive): nothing to take from it
+        }
+        if (chunk.get('error') != null) {
+            state.insert('stopped', true);
+            return [{'type': 'error', 'error': self.error_of(200, chunk.get('error'), data)}];
+        }
+        if (state.get('started') != true) {
+            state.insert('started', true);
+            events.push_back({'type': 'start', 'id': chunk.get('id'), 'model': chunk.get('model')});
+        }
+        for (const choice in chunk.get('choices') ?? []) {
+            if ((choice.get('index') ?? 0) != 0) continue; // the first choice is the answer
+            const delta = choice.get('delta');
+            if (delta != null) {
+                const thinking = delta.get('reasoning_content') ?? delta.get('reasoning');
+                if (typeof thinking == 'str' && thinking != '') events.push_back({'type': 'thinking', 'text': thinking});
+                const content = delta.get('content');
+                if (typeof content == 'str' && content != '') events.push_back({'type': 'text', 'text': content});
+                const refusal = delta.get('refusal');
+                if (typeof refusal == 'str' && refusal != '') events.push_back({'type': 'text', 'text': refusal});
+                for (const piece in delta.get('tool_calls') ?? []) {
+                    const at = piece.get('index') ?? 0;
+                    const func = piece.get('function');
+                    let call = state.get('calls').get(at);
+                    if (call == null) {
+                        call = {'id': piece.get('id'), 'name': func?.get('name') ?? '', 'args': []};
+                        state.get('calls').insert(at, call);
+                        events.push_back({'type': 'tool_call_start', 'id': piece.get('id'), 'name': call.get('name')});
+                    }
+                    const args = func?.get('arguments');
+                    if (typeof args == 'str' && args != '') {
+                        call.get('args').push_back(args);
+                        events.push_back({'type': 'tool_call_args', 'id': call.get('id'), 'delta': args});
+                    }
+                }
+            }
+            if (choice.get('finish_reason') != null) {
+                state.insert('finish', choice.get('finish_reason'));
+                for (const done in self.complete_calls(state)) events.push_back(done);
+            }
+        }
+        if (chunk.get('usage') != null) state.insert('usage', self.usage(chunk.get('usage')));
+        events
+    }
+
+    /**
+     * The end of a stream: any tool calls not yet complete, the usage, and the stop.
+     */
+    fn finish(state: map) -> list {
+        const events = self.complete_calls(state);
+        if (state.get('usage') != null) events.push_back({'type': 'usage', 'usage': state.get('usage')});
+        events.push_back({'type': 'stop', 'stop': self.stop_reason(state.get('finish'))});
+        state.insert('stopped', true);
+        events
+    }
+
+    /**
+     * The tool calls built so far, as complete tool_call events (in order), and none left.
+     */
+    fn complete_calls(state: map) -> list {
+        const events = [];
+        for (const (at, call) in state.get('calls')) {
+            events.push_back(self.tool_call(call.get('id'), call.get('name'), call.get('args').join('')));
+        }
+        state.insert('calls', map());
+        events
+    }
+
+    /**
+     * A complete tool call event: its arguments parsed (null, with the text, when they aren't a JSON object).
+     */
+    fn tool_call(id: str, name: str, args: str) -> map {
+        const parsed = <Ai>.parse_json(args);
+        const event = {'type': 'tool_call', 'id': id, 'name': name, 'args': parsed};
+        if (parsed == null) event.insert('text', args);
+        event
+    }
+
+    /**
+     * Chat Completions usage as common usage: `prompt_tokens` includes cached tokens, so `input` is the rest.
+     */
+    fn usage(usage: unknown) -> map {
+        const prompt = usage.get('prompt_tokens') ?? 0;
+        const cached = usage.get('prompt_tokens_details')?.get('cached_tokens') ?? 0;
+        {
+            'input': prompt - cached,
+            'output': usage.get('completion_tokens') ?? 0,
+            'cache_read': cached,
+            'cache_write': 0,
+            'reasoning': usage.get('completion_tokens_details')?.get('reasoning_tokens') ?? 0,
+        }
+    }
+
+    /**
+     * A finish reason as a common stop: end, max_tokens, tool_use, or filter (any other passes through).
+     */
+    fn stop_reason(reason: unknown) -> str {
+        if (reason == null || reason == 'stop') return 'end';
+        if (reason == 'length') return 'max_tokens';
+        if (reason == 'tool_calls' || reason == 'function_call') return 'tool_use';
+        if (reason == 'content_filter') return 'filter';
+        reason
+    }
+
+
+    /*****************************************************************************
+     * Errors.
+     *****************************************************************************/
+
+    /**
+     * An error response as a common error (kind, message, retry).
+     */
+    fn error(status: int, text: str) -> map {
+        using json = new {};
+        let detail = null;
+        try {
+            parse(text, json, 'json');
+            detail = json.get('error');
+        } catch {}
+        self.error_of(status, detail, text)
+    }
+
+    /**
+     * A common error from a status and the provider's `error` value (an object, a string, or null): its code first
+     * (Ex. context_length_exceeded, insufficient_quota), then the status.
+     */
+    fn error_of(status: int, detail: unknown, text: str) -> map {
+        let message = text;
+        let code = null;
+        if (typeof detail == 'str') message = detail;
+        else if (detail != null) {
+            message = detail.get('message') ?? text;
+            code = detail.get('code') ?? detail.get('type');
+        }
+        if (message == null || message == '') message = `HTTP ${status}`;
+        const lower = message.lower();
+        if (code == 'context_length_exceeded' || lower.contains('context length') || lower.contains('maximum context')) return <Ai>.failure('too_long', message);
+        if (code == 'insufficient_quota') return <Ai>.failure('quota', message);
+        if (status == 200) return <Ai>.failure(code == 'rate_limit_exceeded' ? 'rate_limit' : 'server', message, true); // an error in a stream
+        <Ai>.status_failure(status, message)
+    }
+}

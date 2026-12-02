@@ -1,0 +1,310 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+// Tests of the openai_chat adapter, without a network: request bodies, whole responses, streamed chunks (recorded
+// from Chat Completions), and errors. tests/ai.rs sends the same kinds of responses over HTTP.
+
+#[type]
+#[extends('OpenAIChatAdapter')]
+/// A compatible server that reports cached input its own way (DeepSeek-style prompt_cache_hit_tokens).
+CacheHitAdapter: {
+    fn usage(usage: unknown) -> map {
+        const counted = self.usage<OpenAIChatAdapter>(usage);
+        const hits = usage.get('prompt_cache_hit_tokens') ?? 0;
+        counted.insert('input', counted.get('input') - hits);
+        counted.insert('cache_read', counted.get('cache_read') + hits);
+        counted
+    }
+}
+
+Ai OpenAIChatTests: {
+    /// A streamed answer, as the chunks' data lines.
+    text_stream: [
+        '{"id":"chatcmpl-AxRfe","object":"chat.completion.chunk","created":1738685234,"model":"gpt-4o-2024-08-06","system_fingerprint":"fp_50cad350e4","choices":[{"index":0,"delta":{"role":"assistant","content":"","refusal":null},"logprobs":null,"finish_reason":null}],"usage":null}',
+        '{"id":"chatcmpl-AxRfe","object":"chat.completion.chunk","created":1738685234,"model":"gpt-4o-2024-08-06","system_fingerprint":"fp_50cad350e4","choices":[{"index":0,"delta":{"content":"Hello"},"logprobs":null,"finish_reason":null}],"usage":null}',
+        '{"id":"chatcmpl-AxRfe","object":"chat.completion.chunk","created":1738685234,"model":"gpt-4o-2024-08-06","system_fingerprint":"fp_50cad350e4","choices":[{"index":0,"delta":{"content":"! How"},"logprobs":null,"finish_reason":null}],"usage":null}',
+        '{"id":"chatcmpl-AxRfe","object":"chat.completion.chunk","created":1738685234,"model":"gpt-4o-2024-08-06","system_fingerprint":"fp_50cad350e4","choices":[{"index":0,"delta":{"content":" can I help?"},"logprobs":null,"finish_reason":null}],"usage":null}',
+        '{"id":"chatcmpl-AxRfe","object":"chat.completion.chunk","created":1738685234,"model":"gpt-4o-2024-08-06","system_fingerprint":"fp_50cad350e4","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}],"usage":null}',
+        '{"id":"chatcmpl-AxRfe","object":"chat.completion.chunk","created":1738685234,"model":"gpt-4o-2024-08-06","system_fingerprint":"fp_50cad350e4","choices":[],"usage":{"prompt_tokens":1219,"completion_tokens":7,"total_tokens":1226,"prompt_tokens_details":{"cached_tokens":1024,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}}',
+        '[DONE]',
+    ]
+
+    /// Two tool calls in one answer, their arguments in pieces.
+    tool_stream: [
+        '{"id":"chatcmpl-B2kq","object":"chat.completion.chunk","created":1739999000,"model":"gpt-4.1-mini-2025-04-14","choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_DdmO9pD3","type":"function","function":{"name":"get_weather","arguments":""}}],"refusal":null},"logprobs":null,"finish_reason":null}],"usage":null}',
+        '{"id":"chatcmpl-B2kq","object":"chat.completion.chunk","created":1739999000,"model":"gpt-4.1-mini-2025-04-14","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"ci"}}]},"logprobs":null,"finish_reason":null}],"usage":null}',
+        '{"id":"chatcmpl-B2kq","object":"chat.completion.chunk","created":1739999000,"model":"gpt-4.1-mini-2025-04-14","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ty\\": \\"Bo"}}]},"logprobs":null,"finish_reason":null}],"usage":null}',
+        '{"id":"chatcmpl-B2kq","object":"chat.completion.chunk","created":1739999000,"model":"gpt-4.1-mini-2025-04-14","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ston\\"}"}}]},"logprobs":null,"finish_reason":null}],"usage":null}',
+        '{"id":"chatcmpl-B2kq","object":"chat.completion.chunk","created":1739999000,"model":"gpt-4.1-mini-2025-04-14","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_kZ3Rj0wT","type":"function","function":{"name":"get_time","arguments":""}}]},"logprobs":null,"finish_reason":null}],"usage":null}',
+        '{"id":"chatcmpl-B2kq","object":"chat.completion.chunk","created":1739999000,"model":"gpt-4.1-mini-2025-04-14","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\\"zone\\": \\"America/New_York\\"}"}}]},"logprobs":null,"finish_reason":null}],"usage":null}',
+        '{"id":"chatcmpl-B2kq","object":"chat.completion.chunk","created":1739999000,"model":"gpt-4.1-mini-2025-04-14","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"tool_calls"}],"usage":null}',
+        '{"id":"chatcmpl-B2kq","object":"chat.completion.chunk","created":1739999000,"model":"gpt-4.1-mini-2025-04-14","choices":[],"usage":{"prompt_tokens":88,"completion_tokens":46,"total_tokens":134,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}',
+        '[DONE]',
+    ]
+
+    /// A whole answer with tool calls, cached input, and reasoning tokens.
+    tool_response: '{"id":"chatcmpl-C9xy","object":"chat.completion","created":1741570283,"model":"o4-mini-2025-04-16","choices":[{"index":0,"message":{"role":"assistant","content":"Checking both.","refusal":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\\"city\\":\\"Paris\\"}"}},{"id":"call_2","type":"function","function":{"name":"get_time","arguments":"{}"}}],"annotations":[]},"logprobs":null,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":2006,"completion_tokens":300,"total_tokens":2306,"prompt_tokens_details":{"cached_tokens":1920,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":192,"audio_tokens":0}},"service_tier":"default"}'
+
+    /// A call's context for the adapter: a request (as Ai copies it), a provider, and stream state.
+    fn context(provider: str, request: obj, config: map = null) -> obj {
+        const ctx = new { state: map(), model: 'gpt-4o' } on self;
+        ctx.request = <Ai>.copy_request(request, <Ai>.hooks(), ctx);
+        ctx.provider = self.provider(provider, config ?? map());
+        ctx
+    }
+
+    /// Every event from a stream's data lines, then the end of the body.
+    fn feed(ctx: obj, lines: list) -> list {
+        const events = [];
+        for (const line in lines) {
+            for (const event in <Ai>.adapters.openai_chat.event(ctx, {'event': 'message', 'data': line, 'id': null})) events.push_back(event);
+        }
+        for (const event in <Ai>.adapters.openai_chat.event(ctx, null)) events.push_back(event);
+        events
+    }
+
+    #[test]
+    fn request_body() {
+        using request = new {
+            model: 'oc-body/gpt-4o',
+            system: 'Be brief.',
+            messages: [
+                new { role: 'user', content: 'Weather in Boston?' },
+                new { role: 'assistant', content: [
+                    { 'type': 'thinking', 'text': 'not sent' },
+                    { 'type': 'text', 'text': 'Checking.' },
+                    { 'type': 'tool_call', 'id': 'call_1', 'name': 'get_weather', 'args': { 'city': 'Boston' } },
+                ] },
+                new { role: 'tool', content: [
+                    { 'type': 'tool_result', 'id': 'call_1', 'content': '70F and sunny' },
+                    { 'type': 'tool_result', 'id': 'call_2', 'content': 'no such city', 'error': true },
+                ] },
+                new { role: 'user', content: [
+                    { 'type': 'text', 'text': 'And this?' },
+                    { 'type': 'image', 'media': 'image/png', 'data': 'iVBORw0KGgo=' },
+                    { 'type': 'image', 'url': 'https://example.com/a.png' },
+                ] },
+            ],
+            tools: [{ 'name': 'get_weather', 'description': 'Weather', 'schema': { 'type': 'object', 'properties': { 'city': { 'type': 'string' } }, 'required': ['city'] } }],
+            tool_choice: 'get_weather',
+            max_tokens: 300,
+            temperature: 0.2,
+            stop: 'END',
+            options: { 'seed': 7, 'user': 'request' },
+        };
+        using ctx = self.context('oc-body', request, {'url': 'https://api.example.com/v1/', 'headers': {'x-org': 'acme'}, 'options': {'user': 'provider', 'store': false}});
+        const req = <Ai>.adapters.openai_chat.request(ctx, false);
+        assert_eq(req.get('url'), 'https://api.example.com/v1/chat/completions');
+        assert_eq(req.get('method'), 'post');
+        assert_eq(req.get('headers'), {'content-type': 'application/json', 'x-org': 'acme'});
+        assert_null(req.get('bearer'), 'no key, no bearer');
+        const body = <Ai>.parse_json(req.get('body'));
+        assert_eq(body.get('model'), 'gpt-4o');
+        assert_eq(body.get('messages'), [
+            {'role': 'system', 'content': 'Be brief.'},
+            {'role': 'user', 'content': 'Weather in Boston?'},
+            {'role': 'assistant', 'content': 'Checking.', 'tool_calls': [{'id': 'call_1', 'type': 'function', 'function': {'name': 'get_weather', 'arguments': '{"city":"Boston"}'}}]},
+            {'role': 'tool', 'tool_call_id': 'call_1', 'content': '70F and sunny'},
+            {'role': 'tool', 'tool_call_id': 'call_2', 'content': 'Error: no such city'},
+            {'role': 'user', 'content': [
+                {'type': 'text', 'text': 'And this?'},
+                {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,iVBORw0KGgo='}},
+                {'type': 'image_url', 'image_url': {'url': 'https://example.com/a.png'}},
+            ]},
+        ]);
+        assert_eq(body.get('tools'), [{'type': 'function', 'function': {'name': 'get_weather', 'description': 'Weather', 'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}}}]);
+        assert_eq(body.get('tool_choice'), {'type': 'function', 'function': {'name': 'get_weather'}});
+        assert_eq(body.get('max_completion_tokens'), 300);
+        assert_eq(body.get('temperature'), 0.2);
+        assert_eq(body.get('stop'), ['END']);
+        assert_eq(body.get('seed'), 7);
+        assert_eq(body.get('user'), 'request', "the request's options last");
+        assert_eq(body.get('store'), false);
+        assert_null(body.get('stream'), 'not streamed');
+    }
+
+    #[test]
+    fn request_streamed_and_provider_settings() {
+        using request = new { model: 'oc-stream/m', messages: [new { role: 'user', content: 'hi' }], max_tokens: 50, tool_choice: 'any', parallel: false, tools: [{ 'name': 't' }] };
+        using ctx = self.context('oc-stream', request);
+        let body = <Ai>.parse_json(<Ai>.adapters.openai_chat.request(ctx, true).get('body'));
+        assert_eq(body.get('stream'), true);
+        assert_eq(body.get('stream_options'), {'include_usage': true}, 'so the usage comes at the end');
+        assert_eq(body.get('tool_choice'), 'required');
+        assert_eq(body.get('parallel_tool_calls'), false);
+        assert_eq(body.get('tools')[0].get('function').get('parameters'), {'type': 'object', 'properties': map()});
+        assert_eq(<Ai>.adapters.openai_chat.request(ctx, true).get('url'), 'https://api.openai.com/v1/chat/completions', "OpenAI's by default");
+
+        using older = self.context('oc-older', request, {'max_tokens_field': 'max_tokens', 'stream_usage': false});
+        body = <Ai>.parse_json(<Ai>.adapters.openai_chat.request(older, true).get('body'));
+        assert_eq(body.get('max_tokens'), 50);
+        assert_null(body.get('max_completion_tokens'));
+        assert_null(body.get('stream_options'));
+    }
+
+    #[test]
+    fn whole_response() {
+        using request = new { model: 'oc-whole/m', messages: [] };
+        using ctx = self.context('oc-whole', request);
+        const events = <Ai>.adapters.openai_chat.response(ctx, self.tool_response);
+        assert_eq(events, [
+            {'type': 'start', 'id': 'chatcmpl-C9xy', 'model': 'o4-mini-2025-04-16'},
+            {'type': 'text', 'text': 'Checking both.'},
+            {'type': 'tool_call', 'id': 'call_1', 'name': 'get_weather', 'args': {'city': 'Paris'}},
+            {'type': 'tool_call', 'id': 'call_2', 'name': 'get_time', 'args': map()},
+            {'type': 'usage', 'usage': {'input': 86, 'output': 300, 'cache_read': 1920, 'cache_write': 0, 'reasoning': 192}},
+            {'type': 'stop', 'stop': 'tool_use'},
+        ]);
+        const thinking = <Ai>.adapters.openai_chat.response(ctx, '{"id":"x","model":"deepseek-reasoner","choices":[{"message":{"role":"assistant","content":"42","reasoning_content":"Let me think."},"finish_reason":"length"}]}');
+        assert_eq(thinking, [
+            {'type': 'start', 'id': 'x', 'model': 'deepseek-reasoner'},
+            {'type': 'thinking', 'text': 'Let me think.'},
+            {'type': 'text', 'text': '42'},
+            {'type': 'stop', 'stop': 'max_tokens'},
+        ], 'reasoning from compatible servers, and no usage when there is none');
+        const broken = <Ai>.adapters.openai_chat.response(ctx, '<html>bad gateway</html>');
+        assert_eq(broken[0].get('type'), 'error');
+        assert_eq(broken[0].get('error').get('kind'), 'server');
+    }
+
+    #[test]
+    fn streamed_text() {
+        using request = new { model: 'oc-text/m', messages: [] };
+        using ctx = self.context('oc-text', request);
+        const events = self.feed(ctx, self.text_stream);
+        assert_eq(events, [
+            {'type': 'start', 'id': 'chatcmpl-AxRfe', 'model': 'gpt-4o-2024-08-06'},
+            {'type': 'text', 'text': 'Hello'},
+            {'type': 'text', 'text': '! How'},
+            {'type': 'text', 'text': ' can I help?'},
+            {'type': 'usage', 'usage': {'input': 195, 'output': 7, 'cache_read': 1024, 'cache_write': 0, 'reasoning': 0}},
+            {'type': 'stop', 'stop': 'end'},
+        ]);
+    }
+
+    #[test]
+    fn streamed_tool_calls() {
+        using request = new { model: 'oc-tools/m', messages: [] };
+        using ctx = self.context('oc-tools', request);
+        const events = self.feed(ctx, self.tool_stream);
+        assert_eq(events, [
+            {'type': 'start', 'id': 'chatcmpl-B2kq', 'model': 'gpt-4.1-mini-2025-04-14'},
+            {'type': 'tool_call_start', 'id': 'call_DdmO9pD3', 'name': 'get_weather'},
+            {'type': 'tool_call_args', 'id': 'call_DdmO9pD3', 'delta': '{"ci'},
+            {'type': 'tool_call_args', 'id': 'call_DdmO9pD3', 'delta': 'ty": "Bo'},
+            {'type': 'tool_call_args', 'id': 'call_DdmO9pD3', 'delta': 'ston"}'},
+            {'type': 'tool_call_start', 'id': 'call_kZ3Rj0wT', 'name': 'get_time'},
+            {'type': 'tool_call_args', 'id': 'call_kZ3Rj0wT', 'delta': '{"zone": "America/New_York"}'},
+            {'type': 'tool_call', 'id': 'call_DdmO9pD3', 'name': 'get_weather', 'args': {'city': 'Boston'}},
+            {'type': 'tool_call', 'id': 'call_kZ3Rj0wT', 'name': 'get_time', 'args': {'zone': 'America/New_York'}},
+            {'type': 'usage', 'usage': {'input': 88, 'output': 46, 'cache_read': 0, 'cache_write': 0, 'reasoning': 0}},
+            {'type': 'stop', 'stop': 'tool_use'},
+        ]);
+    }
+
+    #[test]
+    fn stream_endings() {
+        using request = new { model: 'oc-end/m', messages: [] };
+        const lines = self.text_stream;
+
+        // no [DONE] (some servers just close the body once they're done)
+        using quiet = self.context('oc-end', request);
+        const without_done = self.feed(quiet, [lines[0], lines[1], lines[4], lines[5]]);
+        assert_eq(without_done.back(), {'type': 'stop', 'stop': 'end'});
+
+        // cut off before the model finished
+        using cut = self.context('oc-end', request);
+        const cut_off = self.feed(cut, [lines[0], lines[1]]);
+        assert_eq(cut_off.back().get('type'), 'error');
+        assert_eq(cut_off.back().get('error').get('kind'), 'network');
+        assert(cut_off.back().get('error').get('retry'), 'trying again can help');
+
+        // an error in the stream, and keep-alives that aren't JSON
+        using failed = self.context('oc-end', request);
+        const with_error = self.feed(failed, [': ping', lines[0], '{"error":{"message":"Rate limit reached for gpt-4o","type":"requests","code":"rate_limit_exceeded"}}', lines[1]]);
+        assert_eq(with_error.len(), 2, 'nothing after the error');
+        assert_eq(with_error[1].get('error'), {'kind': 'rate_limit', 'message': 'Rate limit reached for gpt-4o', 'retry': true, 'status': null});
+    }
+
+    #[test]
+    fn errors_by_status_and_code() {
+        const adapter = <Ai>.adapters.openai_chat;
+        const body = (message: str, code: str): str => `{"error":{"message":"${message}","type":"invalid_request_error","param":null,"code":"${code}"}}`;
+        assert_eq(adapter.error(401, body('Incorrect API key provided', 'invalid_api_key')), {'kind': 'auth', 'message': 'Incorrect API key provided', 'retry': false, 'status': null});
+        assert_eq(adapter.error(429, body('Rate limit reached', 'rate_limit_exceeded')).get('kind'), 'rate_limit');
+        assert(adapter.error(429, body('Rate limit reached', 'rate_limit_exceeded')).get('retry'));
+        const quota = adapter.error(429, body('You exceeded your current quota', 'insufficient_quota'));
+        assert_eq([quota.get('kind'), quota.get('retry')], ['quota', false], 'out of credit: trying again does not help');
+        assert_eq(adapter.error(400, body("This model's maximum context length is 128000 tokens", 'context_length_exceeded')).get('kind'), 'too_long');
+        assert_eq(adapter.error(400, body('Invalid value for temperature', 'invalid_value')).get('kind'), 'bad_request');
+        assert_eq(adapter.error(404, body('The model does not exist', 'model_not_found')).get('kind'), 'bad_request');
+        assert_eq(adapter.error(500, 'Internal Server Error').get('kind'), 'server');
+        assert_eq(adapter.error(500, 'Internal Server Error').get('message'), 'Internal Server Error', 'a body that is not JSON is the message');
+        assert_eq(adapter.error(503, '').get('kind'), 'overloaded');
+        assert_eq(adapter.error(503, '').get('message'), 'HTTP 503');
+        assert_eq(adapter.error(408, '').get('kind'), 'network');
+    }
+
+    /// An adapter that plays recorded chunks through openai_chat, so the whole call runs without a network.
+    replay: {
+        async fn send(ctx: obj, stream: bool) -> list {
+            const lines = ctx.provider.get('lines');
+            const events = [];
+            for (const line in lines) {
+                for (const event in <Ai>.adapters.openai_chat.event(ctx, {'event': 'message', 'data': line, 'id': null})) events.push_back(event);
+            }
+            for (const event in <Ai>.adapters.openai_chat.event(ctx, null)) events.push_back(event);
+            events
+        }
+    }
+
+    #[test]
+    fn recorded_streams_become_responses() {
+        self.provider('oc-replay', {'adapter': self.replay, 'lines': self.tool_stream});
+        using request = new { model: 'oc-replay/gpt', messages: [new { role: 'user', content: 'weather and time' }] };
+        const response = await self.chat(request);
+        assert_eq(response.id, 'chatcmpl-B2kq');
+        assert_eq(response.model, 'gpt-4.1-mini-2025-04-14');
+        assert_eq(response.provider, 'oc-replay');
+        assert_eq(response.stop, 'tool_use');
+        assert_eq(response.text, '');
+        assert_eq(response.tool_calls.len(), 2);
+        assert_eq([response.tool_calls[0].name, response.tool_calls[0].args], ['get_weather', {'city': 'Boston'}]);
+        assert_eq(response.message.role, 'assistant');
+        assert_eq(response.message.content.len(), 2, 'just the two tool calls');
+        assert_eq(response.usage.get('input'), 88);
+
+        self.provider('oc-replay-text', {'adapter': self.replay, 'lines': self.text_stream});
+        request.model = 'oc-replay-text/gpt';
+        const text = await self.chat(request);
+        assert_eq(text.text, 'Hello! How can I help?');
+        assert_eq(text.message.content.len(), 1, 'the pieces are one text part');
+        assert_eq(text.message.content[0].text, 'Hello! How can I help?');
+    }
+
+    #[test]
+    fn extending_an_adapter() {
+        const adapter = new CacheHitAdapter {} on self;
+        using request = new { model: 'oc-extended/m', messages: [] };
+        using ctx = self.context('oc-extended', request, {'adapter': adapter});
+        const events = adapter.response(ctx, '{"id":"x","model":"deepseek-chat","choices":[{"message":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_cache_hit_tokens":60}}');
+        assert_eq(events[2], {'type': 'usage', 'usage': {'input': 40, 'output': 5, 'cache_read': 60, 'cache_write': 0, 'reasoning': 0}});
+        assert_eq(events[3], {'type': 'stop', 'stop': 'end'}, 'the rest is the base adapter');
+        assert_eq(self.adapter(ctx.provider), adapter, "a provider's adapter can be an instance");
+        drop(adapter);
+    }
+}

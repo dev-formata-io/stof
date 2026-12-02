@@ -24,7 +24,7 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "log")]
 use crate::model::stof_std::print::{std_log_debug, std_log_error, std_log_info, std_log_trace, std_log_warn};
-use crate::{model::{Field, Func, Graph, Profile, Prototype, SELF_STR_KEYWORD, SPath, SUPER_STR_KEYWORD, stof_std::{assert::{assert, assert_eq, assert_neq, assert_not, assert_not_null, assert_null, throw}, containers::{std_copy, std_drop, std_funcs, std_list, std_map, std_set, std_shallow_drop, std_swap}, exit::stof_exit, ops::{std_blobify, std_callstack, std_format_content_type, std_formats, std_graph_id, std_has_format, std_has_lib, std_libs, std_max, std_min, std_inf, std_nan, std_nanoid, std_sha256, std_parse, std_peek, std_stringify, std_trace, std_tracestack}, print::{dbg, err, pln, prompt, string, xmltag}, sleep::stof_sleep}}, runtime::{Error, Prompt, Type, Units, Val, Variable, instruction::{Instruction, Instructions}, instructions::{Base, DUPLICATE, EXIT, call::FuncCall, list::{NEW_LIST, PUSH_LIST}, map::{NEW_MAP, PUSH_MAP}, set::{NEW_SET, PUSH_SET}}, memory, proc::ProcEnv}};
+use crate::{model::{Field, Func, Graph, Profile, Prototype, SELF_STR_KEYWORD, SPath, SUPER_STR_KEYWORD, stof_std::{assert::{assert, assert_eq, assert_neq, assert_not, assert_not_null, assert_null, throw}, containers::{std_copy, std_drop, std_funcs, std_list, std_map, std_set, std_shallow_drop, std_swap}, exit::stof_exit, ops::{std_blobify, std_callstack, std_format_content_type, std_formats, std_graph_id, std_has_format, std_has_lib, std_libs, std_max, std_min, std_inf, std_nan, std_nanoid, std_random, std_sha256, std_parse, std_peek, std_stringify, std_trace, std_tracestack}, print::{dbg, err, pln, prompt, string, xmltag}, sleep::stof_sleep}}, runtime::{Error, Prompt, Type, Units, Val, Variable, instruction::{Instruction, Instructions}, instructions::{Base, DUPLICATE, EXIT, call::FuncCall, list::{NEW_LIST, PUSH_LIST}, map::{NEW_MAP, PUSH_MAP}, set::{NEW_SET, PUSH_SET}}, memory, proc::ProcEnv}};
 
 #[cfg(feature = "system")]
 use crate::model::stof_std::ops::{std_env, std_set_env, std_remove_env, std_env_vars};
@@ -83,6 +83,7 @@ pub fn stof_std_lib(graph: &mut Graph) {
     graph.insert_libfunc(std_libs());
 
     graph.insert_libfunc(std_nanoid());
+    graph.insert_libfunc(std_random());
     graph.insert_libfunc(std_sha256());
     graph.insert_libfunc(sealing::std_seal());
     graph.insert_libfunc(sealing::std_digest());
@@ -146,6 +147,7 @@ lazy_static! {
     pub(self) static ref HAS_LIB_FUNC: Arc<dyn Instruction> = Arc::new(StdIns::HasLibFunc);
     pub(self) static ref LIBS: Arc<dyn Instruction> = Arc::new(StdIns::Libs);
     pub(self) static ref NANO_ID: Arc<dyn Instruction> = Arc::new(StdIns::NanoId);
+    pub(self) static ref RANDOM: Arc<dyn Instruction> = Arc::new(StdIns::Random);
     pub(self) static ref GRAPH_ID: Arc<dyn Instruction> = Arc::new(StdIns::GraphId);
     pub(self) static ref CALLSTACK: Arc<dyn Instruction> = Arc::new(StdIns::Callstack);
 }
@@ -211,6 +213,7 @@ pub enum StdIns {
     HasLibFunc,
 
     NanoId,
+    Random,
     Sha256,
     GraphId,
 
@@ -1050,6 +1053,24 @@ impl Instruction for StdIns {
                         _ => {}
                     }
                 }
+            },
+            Self::Random => {
+                // min and max (in that order on the stack: max on top)
+                let max = env.stack.pop().ok_or(Error::StackError)?;
+                let min = env.stack.pop().ok_or(Error::StackError)?;
+                let (Val::Num(min), Val::Num(max)) = (min.read().deref().clone(), max.read().deref().clone()) else {
+                    return Err(Error::FuncArgsInfo("random takes numbers (min, max)".into()));
+                };
+                let (min, max) = (min.float(None), max.float(None));
+                if !(min.is_finite() && max.is_finite() && min <= max) {
+                    return Err(Error::FuncArgsInfo(format!("random needs min <= max, both finite (got {min} and {max})")));
+                }
+                // 53 random bits from the OS's secure generator (nanoid's, in every build): a float in [0, 1)
+                let bytes = nanoid::rngs::default(8);
+                let bits = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| Error::StackError)?) >> 11;
+                let unit = bits as f64 / (1u64 << 53) as f64;
+                env.stack.push(Variable::val(Val::Num(crate::runtime::Num::Float(min + unit * (max - min)))));
+                return Ok(None);
             },
             Self::GraphId => {
                 env.stack.push(Variable::val(Val::Str(graph.id.to_string().into())));

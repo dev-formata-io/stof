@@ -1,0 +1,94 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+#[type]
+#[extends('AiAdapter')]
+/**
+ * A provider that answers from a script instead of the network, for tests, demos, and trying things without a key.
+ * Its name in `<Ai>.adapters` is 'mock'.
+ *
+ *     self.ai.provider('test', {'adapter': 'mock', 'script': [
+ *         {'tool_calls': [{'name': 'weather', 'args': {'city': 'Boston'}}]},
+ *         {'text': 'It is sunny in Boston.', 'usage': {'input': 120, 'output': 9}},
+ *     ]});
+ *
+ * Each call takes the next reply from the provider's `script`: `text`, `thinking`, `tool_calls` (each a `name` and
+ * `args`, and optionally an `id`), `usage` (by default, an estimate from the request and the text), and `stop` (by
+ * default 'tool_use' with tool calls, else 'end'); or an `error` (a map: kind, message, retry, status, and
+ * retry_after), which the call fails with: at once, or after its `text` arrived when it has some. Every request
+ * it's sent is added to the provider's `requests` list, as a plain map with the model it went to and whether it was
+ * streamed, so a test can check what hooks changed.
+ */
+MockAdapter: {
+    /**
+     * Answer a call with the next reply in the provider's script, as the events a real stream would have (the text
+     * in word-sized pieces).
+     */
+    async fn send(ctx: obj, stream: bool) -> unknown {
+        const provider = ctx.provider;
+        const sent = <Ai>.plain(ctx.request);
+        sent.insert('model', ctx.model);
+        sent.insert('stream', stream);
+        if (provider.get('requests') == null) provider.set('requests', []);
+        provider.get('requests').push_back(sent);
+
+        const script = provider.get('script') ?? [];
+        if (script.len() < 1) return [{'type': 'error', 'error': <Ai>.failure('server', `the mock provider '${provider.name}' has no more replies in its script`)}];
+        const reply = <Ai>.plain(script.pop_front());
+        const error = reply.get('error');
+        let failure = null;
+        if (error != null) {
+            failure = <Ai>.failure(error.get('kind') ?? 'server', error.get('message') ?? 'mock error', error.get('retry') ?? false, error.get('status'));
+            if (error.get('retry_after') != null) failure.insert('retry_after', error.get('retry_after'));
+            if (reply.get('text') == null) return [{'type': 'error', 'error': failure}];
+        }
+
+        const number = provider.get('requests').len();
+        const events = [{'type': 'start', 'id': `mock-${number}`, 'model': ctx.model}];
+        const thinking = reply.get('thinking');
+        if (thinking != null) events.push_back({'type': 'thinking', 'text': thinking});
+        const text = reply.get('text') ?? '';
+        for (const piece in self.pieces(text)) events.push_back({'type': 'text', 'text': piece});
+        if (failure != null) {
+            events.push_back({'type': 'error', 'error': failure}); // after some of the answer arrived
+            return events;
+        }
+        const calls = reply.get('tool_calls') ?? [];
+        for (const call in calls) {
+            const id = call.get('id') ?? `call-${number}-${index}`;
+            const args = call.get('args') ?? map();
+            events.push_back({'type': 'tool_call_start', 'id': id, 'name': call.get('name')});
+            events.push_back({'type': 'tool_call_args', 'id': id, 'delta': <Ai>.json(args)});
+            events.push_back({'type': 'tool_call', 'id': id, 'name': call.get('name'), 'args': args});
+        }
+        const usage = reply.get('usage') ?? {'input': <Ai>.estimate(ctx.request), 'output': Num::ceil(text.char_len() / 4.0) as int};
+        events.push_back({'type': 'usage', 'usage': <Ai>.usage(usage)});
+        events.push_back({'type': 'stop', 'stop': reply.get('stop') ?? (calls.len() > 0 ? 'tool_use' : 'end')});
+        events
+    }
+
+    /**
+     * Text in word-sized pieces (each with the space before the next word), like a stream's deltas.
+     */
+    fn pieces(text: str) -> list {
+        if (text == '') return [];
+        const words = text.split(' ');
+        const out = [];
+        for (const word in words) out.push_back(index < words.len() - 1 ? word + ' ' : word);
+        out
+    }
+}

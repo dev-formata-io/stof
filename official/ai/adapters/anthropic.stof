@@ -1,0 +1,411 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+#[type]
+#[extends('AiAdapter')]
+/**
+ * Anthropic's Messages API (Claude). Its name in `<Ai>.adapters` is 'anthropic'.
+ *
+ * Provider config it reads: `url` (default https://api.anthropic.com), `key` (a key's name, sent as x-api-key),
+ * `version` (the anthropic-version header, '2026-10-21' by default), `max_tokens` (when a request has none: the API
+ * requires it; 4096 by default), `headers`, and `options` (fields added to every body, Ex.
+ * `{'cache_control': {'type': 'ephemeral'}}` to cache prompts, or `{'thinking': {'type': 'adaptive'}}`).
+ *
+ * Thinking comes back as thinking parts with their signature, and goes back with them (the API requires it). Blocks
+ * it doesn't translate (redacted thinking, server tools and their results) are native parts, sent back unchanged.
+ */
+AnthropicAdapter: {
+    /// The API version this adapter sends when a provider doesn't say.
+    str version: '2026-10-21'
+
+    /*****************************************************************************
+     * Requests.
+     *****************************************************************************/
+
+    /**
+     * The HTTP request for a call: url, method, headers (the key and the API version), and body (JSON).
+     */
+    fn request(ctx: obj, stream: bool) -> map {
+        const req = ctx.request;
+        const provider = ctx.provider;
+        const body = self.body(ctx);
+        body.insert('max_tokens', req.max_tokens ?? provider.get('max_tokens') ?? 4096);
+        if (req.stop != null) body.insert('stop_sequences', typeof req.stop == 'str' ? [req.stop] : req.stop);
+        if (self.has_sampling(provider)) {
+            if (req.temperature != null) body.insert('temperature', req.temperature);
+            if (req.top_p != null) body.insert('top_p', req.top_p);
+        }
+        if (stream) body.insert('stream', true);
+        for (const (key, value) in <Ai>.plain_fields(provider.get('options'))) body.insert(key, value);
+        for (const (key, value) in req.options) body.insert(key, value);
+        {
+            'url': self.url(provider) + '/v1/messages',
+            'method': 'post',
+            'headers': self.headers(provider),
+            'body': <Ai>.json(body),
+            'bearer': null,
+        }
+    }
+
+    /**
+     * What a call's body and a token count share: the model, system prompt, messages, tools, and tool choice.
+     */
+    fn body(ctx: obj) -> map {
+        const req = ctx.request;
+        const (system, messages) = self.messages(req);
+        const body = {'model': ctx.model, 'messages': messages};
+        if (system != '') body.insert('system', system);
+        if (req.tools.len() > 0) {
+            const tools = [];
+            for (const tool in req.tools) {
+                tools.push_back({'name': tool.get('name'), 'description': tool.get('description') ?? '', 'input_schema': tool.get('schema') ?? {'type': 'object', 'properties': map()}});
+            }
+            body.insert('tools', tools);
+            const choice = self.tool_choice(req.tool_choice);
+            if (req.parallel == false) choice.insert('disable_parallel_tool_use', true);
+            if (req.tool_choice != null || req.parallel == false) body.insert('tool_choice', choice);
+        }
+        body
+    }
+
+    /**
+     * The headers for a provider: its key (as x-api-key), the API version, and its own headers.
+     */
+    fn headers(provider: obj) -> map {
+        const headers = {'content-type': 'application/json', 'anthropic-version': provider.get('version') ?? self.version};
+        const key = provider.get('key');
+        if (key != null) headers.insert('x-api-key', Http::secret(key));
+        for (const (name, value) in <Ai>.plain_fields(provider.get('headers'))) headers.insert(name, value);
+        headers
+    }
+
+    /**
+     * A provider's base URL, without a trailing slash.
+     */
+    fn url(provider: obj) -> str {
+        let url = provider.get('url') ?? 'https://api.anthropic.com';
+        if (url.ends_with('/')) url = url.substring(0, url.len() - 1);
+        url
+    }
+
+    /**
+     * Whether the API version still takes temperature and top_p (2026-10-21 removed them: sending one is an error).
+     */
+    fn has_sampling(provider: obj) -> bool {
+        (provider.get('version') ?? self.version) < '2026-10-21'
+    }
+
+    /**
+     * The system prompt (the request's, and any system messages) and the messages, as Messages API turns: tool
+     * results go in a user turn, and consecutive turns of one role are one turn.
+     */
+    fn messages(req: obj) -> (str, list) {
+        const systems = [];
+        if (req.system != null) systems.push_back(<Ai>.text_of(req.system));
+        const out = [];
+        for (const message in req.messages) {
+            const role = message.get('role');
+            if (role == 'system') {
+                systems.push_back(<Ai>.text_of(message.get('content')));
+                continue;
+            }
+            const blocks = self.blocks(message.get('content'));
+            if (blocks.len() < 1) continue;
+            const turn = role == 'assistant' ? 'assistant' : 'user'; // tool results are the user's turn
+            if (out.len() > 0 && out.back().get('role') == turn) {
+                for (const block in blocks) out.back().get('content').push_back(block);
+            } else {
+                out.push_back({'role': turn, 'content': blocks});
+            }
+        }
+        (systems.join('\n\n'), out)
+    }
+
+    /**
+     * A message's content as content blocks.
+     */
+    fn blocks(content: unknown) -> list {
+        if (content == null) return [];
+        if (typeof content != 'list') {
+            const text = <Ai>.text_of(content);
+            return text == '' ? [] : [{'type': 'text', 'text': text}];
+        }
+        const out = [];
+        for (const part in content) {
+            const type = typeof part == 'str' ? 'text' : part.get('type');
+            if (type == 'text') {
+                const text = typeof part == 'str' ? part : part.get('text');
+                if (text != null && text != '') out.push_back({'type': 'text', 'text': text});
+            } else if (type == 'image') {
+                const url = part.get('url');
+                if (url != null) out.push_back({'type': 'image', 'source': {'type': 'url', 'url': url}});
+                else out.push_back({'type': 'image', 'source': {'type': 'base64', 'media_type': part.get('media'), 'data': part.get('data')}});
+            } else if (type == 'tool_call') {
+                out.push_back({'type': 'tool_use', 'id': part.get('id'), 'name': part.get('name'), 'input': <Ai>.plain(part.get('args') ?? map())});
+            } else if (type == 'tool_result') {
+                const block = {'type': 'tool_result', 'tool_use_id': part.get('id'), 'content': <Ai>.text_of(part.get('content'))};
+                if (part.get('error') == true) block.insert('is_error', true);
+                out.push_back(block);
+            } else if (type == 'thinking') {
+                // sent back as it came (with its signature), or the API refuses the request
+                if (part.get('signature') != null) out.push_back({'type': 'thinking', 'thinking': part.get('text') ?? '', 'signature': part.get('signature')});
+            } else if (type == 'native' && part.get('format') == 'anthropic') {
+                out.push_back(<Ai>.plain(part.get('data')));
+            }
+        }
+        out
+    }
+
+    /**
+     * tool_choice: 'auto', 'none', 'required' or 'any', or a tool's name.
+     */
+    fn tool_choice(choice: unknown) -> map {
+        if (choice == null || choice == 'auto') return {'type': 'auto'};
+        if (choice == 'none') return {'type': 'none'};
+        if (choice == 'required' || choice == 'any') return {'type': 'any'};
+        {'type': 'tool', 'name': choice}
+    }
+
+
+    /*****************************************************************************
+     * Counting.
+     *****************************************************************************/
+
+    /**
+     * The request's input tokens, from the API's token counting endpoint (free, with its own rate limit). An error
+     * from it is thrown (an error map), like a call's.
+     */
+    async fn count(ctx: obj) -> unknown {
+        const provider = ctx.provider;
+        const body = self.body(ctx);
+        for (const (key, value) in <Ai>.plain_fields(provider.get('options'))) {
+            if (key == 'thinking' || key == 'output_config' || key == 'cache_control') body.insert(key, value);
+        }
+        const resp = await Http::fetch(self.url(provider) + '/v1/messages/count_tokens', 'post', <Ai>.json(body), self.headers(provider), timeout = provider.get('timeout'));
+        if (resp.get('error') != null) throw(<Ai>.failure('network', resp.get('error'), true));
+        const text = Http::text(resp);
+        if (!resp.get('ok')) {
+            const error = self.error(resp.get('status'), text);
+            error.insert('status', resp.get('status'));
+            throw(error);
+        }
+        const counted = <Ai>.parse_json(text)?.get('input_tokens');
+        if (counted == null) throw(<Ai>.failure('server', `the token count wasn't what the API sends: ${text}`, true));
+        counted
+    }
+
+
+    /*****************************************************************************
+     * Responses.
+     *****************************************************************************/
+
+    /**
+     * A whole (not streamed) response's events.
+     */
+    fn response(ctx: obj, text: str) -> list {
+        const message = <Ai>.parse_json(text);
+        if (message == null) return [{'type': 'error', 'error': <Ai>.failure('server', `the response wasn't JSON: ${text}`, true)}];
+        if (message.get('type') == 'error') return [{'type': 'error', 'error': self.error_of(200, message.get('error'))}];
+        const events = [{'type': 'start', 'id': message.get('id'), 'model': message.get('model')}];
+        for (const block in message.get('content') ?? []) {
+            const type = block.get('type');
+            if (type == 'text') {
+                if ((block.get('text') ?? '') != '') events.push_back({'type': 'text', 'text': block.get('text')});
+            } else if (type == 'thinking') {
+                events.push_back({'type': 'thinking', 'text': block.get('thinking') ?? ''});
+                events.push_back({'type': 'thinking_signature', 'signature': block.get('signature')});
+            } else if (type == 'tool_use') {
+                const args = block.get('input');
+                events.push_back({'type': 'tool_call', 'id': block.get('id'), 'name': block.get('name'), 'args': typeof args == 'map' ? args : map()});
+            } else {
+                events.push_back(self.native(block));
+            }
+        }
+        if (message.get('usage') != null) events.push_back({'type': 'usage', 'usage': self.usage(message.get('usage'))});
+        events.push_back({'type': 'stop', 'stop': self.stop_reason(message.get('stop_reason'))});
+        events
+    }
+
+    /**
+     * A streamed event's events (`sse` is null once the body ended). `ctx.state` keeps what spans events: each
+     * block being built (by index), the usage so far, and the stop reason.
+     */
+    fn event(ctx: obj, sse: unknown) -> list {
+        const state = ctx.state;
+        if (state.get('blocks') == null) state.insert('blocks', map());
+        if (state.get('stopped') == true) return [];
+        if (sse == null) {
+            state.insert('stopped', true);
+            return [{'type': 'error', 'error': <Ai>.failure('network', 'the stream ended before the model finished', true)}];
+        }
+        const data = <Ai>.parse_json(sse.get('data'));
+        if (data == null) return [];
+        const type = data.get('type');
+        const blocks = state.get('blocks');
+
+        if (type == 'message_start') {
+            const message = data.get('message') ?? map();
+            if (message.get('usage') != null) state.insert('usage', message.get('usage'));
+            return [{'type': 'start', 'id': message.get('id'), 'model': message.get('model')}];
+        }
+        if (type == 'content_block_start') {
+            const block = data.get('content_block') ?? map();
+            const kind = block.get('type');
+            if (kind == 'tool_use') {
+                blocks.insert(data.get('index'), {'kind': 'tool_use', 'id': block.get('id'), 'name': block.get('name'), 'json': []});
+                return [{'type': 'tool_call_start', 'id': block.get('id'), 'name': block.get('name')}];
+            }
+            if (kind == 'text' || kind == 'thinking') {
+                blocks.insert(data.get('index'), {'kind': kind});
+                const text = block.get(kind) ?? '';
+                return text == '' ? [] : [{'type': kind, 'text': text}];
+            }
+            // anything else is kept whole: its input (if it has one) arrives as JSON pieces
+            blocks.insert(data.get('index'), {'kind': 'native', 'block': block, 'json': []});
+            return [];
+        }
+        if (type == 'content_block_delta') {
+            const delta = data.get('delta') ?? map();
+            const kind = delta.get('type');
+            const block = blocks.get(data.get('index'));
+            if (kind == 'text_delta') return [{'type': 'text', 'text': delta.get('text')}];
+            if (kind == 'thinking_delta') {
+                const thinking = delta.get('thinking') ?? '';
+                return thinking == '' ? [] : [{'type': 'thinking', 'text': thinking}];
+            }
+            if (kind == 'signature_delta') return [{'type': 'thinking_signature', 'signature': delta.get('signature')}];
+            if (kind == 'input_json_delta' && block != null) {
+                const piece = delta.get('partial_json') ?? '';
+                if (piece == '') return [];
+                block.get('json').push_back(piece);
+                if (block.get('kind') == 'tool_use') return [{'type': 'tool_call_args', 'id': block.get('id'), 'delta': piece}];
+            }
+            return [];
+        }
+        if (type == 'content_block_stop') {
+            const block = blocks.get(data.get('index'));
+            if (block == null) return [];
+            if (block.get('kind') == 'tool_use') {
+                const json = block.get('json').join('');
+                const args = json == '' ? map() : <Ai>.parse_json(json);
+                const event = {'type': 'tool_call', 'id': block.get('id'), 'name': block.get('name'), 'args': args};
+                if (args == null) event.insert('text', json);
+                return [event];
+            }
+            if (block.get('kind') == 'native') {
+                const native = block.get('block');
+                const json = block.get('json').join('');
+                if (json != '') native.insert('input', <Ai>.parse_json(json) ?? map());
+                return [self.native(native)];
+            }
+            return [];
+        }
+        if (type == 'message_delta') {
+            const stop = data.get('delta')?.get('stop_reason');
+            if (stop != null) state.insert('stop', stop);
+            const usage = data.get('usage');
+            if (usage != null) {
+                // cumulative: the latest counts replace the earlier ones
+                const total = state.get('usage') ?? map();
+                for (const (key, value) in usage) total.insert(key, value);
+                state.insert('usage', total);
+            }
+            return [];
+        }
+        if (type == 'message_stop') {
+            state.insert('stopped', true);
+            const events = [];
+            if (state.get('usage') != null) events.push_back({'type': 'usage', 'usage': self.usage(state.get('usage'))});
+            events.push_back({'type': 'stop', 'stop': self.stop_reason(state.get('stop'))});
+            return events;
+        }
+        if (type == 'error') {
+            state.insert('stopped', true);
+            return [{'type': 'error', 'error': self.error_of(200, data.get('error'))}];
+        }
+        [] // ping, and event types added later
+    }
+
+    /**
+     * A block this adapter doesn't translate, as a native part (sent back to Anthropic as it is).
+     */
+    fn native(block: map) -> map {
+        {'type': 'part', 'part': {'type': 'native', 'format': 'anthropic', 'data': block}}
+    }
+
+    /**
+     * Messages API usage as common usage: `input_tokens` already leaves out cached input. `cache_write_1h` is the part
+     * of `cache_write` written for an hour (priced apart), when there is one.
+     */
+    fn usage(usage: map) -> map {
+        const out = {
+            'input': usage.get('input_tokens') ?? 0,
+            'output': usage.get('output_tokens') ?? 0,
+            'cache_read': usage.get('cache_read_input_tokens') ?? 0,
+            'cache_write': usage.get('cache_creation_input_tokens') ?? 0,
+            'reasoning': usage.get('output_tokens_details')?.get('thinking_tokens') ?? 0,
+        };
+        const hour = usage.get('cache_creation')?.get('ephemeral_1h_input_tokens') ?? 0;
+        if (hour > 0) out.insert('cache_write_1h', hour);
+        out
+    }
+
+    /**
+     * A stop reason as a common stop: end, max_tokens, stop_sequence, tool_use, or filter (a refusal); any other
+     * (Ex. pause_turn) passes through.
+     */
+    fn stop_reason(reason: unknown) -> str {
+        if (reason == null || reason == 'end_turn') return 'end';
+        if (reason == 'refusal') return 'filter';
+        reason
+    }
+
+
+    /*****************************************************************************
+     * Errors.
+     *****************************************************************************/
+
+    /**
+     * An error response as a common error (kind, message, retry).
+     */
+    fn error(status: int, text: str) -> map {
+        const body = <Ai>.parse_json(text);
+        if (body?.get('error') == null) return <Ai>.status_failure(status, text);
+        self.error_of(status, body.get('error'))
+    }
+
+    /**
+     * A common error from the API's `error` (type, message, and sometimes details.error_code): its type first, then
+     * the status.
+     */
+    fn error_of(status: int, detail: unknown) -> map {
+        const type = detail?.get('type');
+        let message = detail?.get('message') ?? '';
+        if (message == '') message = type ?? `HTTP ${status}`;
+        const code = detail?.get('details')?.get('error_code');
+        const lower = message.lower();
+        if (code == 'enforced_spend_limit_reached' || lower.contains('spend limit') || type == 'billing_error') return <Ai>.failure('quota', message);
+        if (type == 'invalid_request_error' && lower.contains('too long')) return <Ai>.failure('too_long', message);
+        if (type == 'invalid_request_error' || type == 'not_found_error' || type == 'conflict_error') return <Ai>.failure('bad_request', message);
+        if (type == 'authentication_error' || type == 'permission_error') return <Ai>.failure('auth', message);
+        if (type == 'request_too_large') return <Ai>.failure('too_long', message);
+        if (type == 'rate_limit_error') return <Ai>.failure('rate_limit', message, true);
+        if (type == 'overloaded_error') return <Ai>.failure('overloaded', message, true);
+        if (type == 'api_error' || type == 'timeout_error') return <Ai>.failure('server', message, true);
+        <Ai>.status_failure(status == 200 ? 500 : status, message)
+    }
+}

@@ -2,6 +2,80 @@
 
 ## Unreleased
 
+### `@formata/ai`: models, tools, agents, and hooks in Stof
+
+The AI package, in `official/ai` (see its README): plain Stof on the primitives below, so it runs the same in every
+host. Its `pkg.stof` imports `ai.stof`, which declares the `Ai` type and imports the adapters (`adapters/mod.stof`)
+and, with the test profile, the tests (`tests/mod.stof`). `official/mod.stof` imports the official packages, and the
+repository's `pkg.stof` imports it, so `stof test` here runs their tests with Stof's.
+
+- **The `Ai` type:** an Ai holds its own providers and settings (`providers`, `max_result`, `turns`, `tool_calls`):
+  declare one (`Ai ai: {}`) or make one (`new Ai { turns: 20 }`), and extend the type to change any function (the
+  original is `self.name<Ai>(..)`). Functions that need no instance are static: `<Ai>.hooks`, `<Ai>.tools`,
+  `<Ai>.tool`, `<Ai>.plain`, `<Ai>.json`, `<Ai>.usage`, `<Ai>.estimate`, `<Ai>.failure`, ...
+- **Providers and one format:** `ai.provider(name, config)` configures any number of providers; a model is named
+  `'provider/model'`. Requests, responses, messages (text, image, tool_call, tool_result, and thinking parts), stream
+  events, usage (`input`, `output`, `cache_read`, `cache_write`, `reasoning`), and errors (`kind`, `message`, `retry`,
+  `status`) have one shape for every provider.
+- **Calls:** `ai.chat(request, handlers)` (streamed when there are event hooks), `ai.stream` / `ai.next` / `ai.close`
+  to read a stream, and `ai.count` (the adapter's count, or an estimate).
+- **Tools:** `#[tool(..)]` functions, with JSON schemas from their signatures (types, units, unions, defaults);
+  `<Ai>.tools`, `<Ai>.tool`, and `ai.run_tools`. Calls run at the same time (unless `parallel` is false), async
+  functions are awaited, and a bad argument, a thrown error, or an unknown tool is an error result the model sees.
+  Only the tools a call offered can run.
+- **Agents:** `ai.agent(request, handlers)` loops model calls and tool calls with `turns`, `tool_calls`, and `time`
+  limits, cancelling (`ctx.run.cancel`), and a result for every tool call, so a stopped run can go on.
+- **Hooks control every step:** `#[ai-before]` (change the request: max_tokens, tools, model to route; or refuse),
+  `#[ai-after]` (settle usage), `#[ai-error]` (release: every call that ran its before hooks ends with the after or
+  the error hooks), `#[ai-event]`, `#[ai-approve]` (refuse or change a tool call), and `#[ai-result]`. They're
+  collected once per call or agent run, and `<Ai>.hooks(..)` collects them once for many calls.
+- **Adapters are types** extending `AiAdapter` (`request`, `response`, `event`, `error`, and `count` and `send`, whose
+  defaults mean "estimate" and "send over HTTP"): `OpenAIChatAdapter` (Chat Completions: OpenAI and compatible
+  providers and local servers), `AnthropicAdapter`, and `MockAdapter` (answers from a script, for tests and demos), by
+  name in `<Ai>.adapters`. Extend one to change a part (Ex. a provider's usage fields).
+- **`anthropic`** (Messages API, `anthropic-version: 2026-10-21` by default): the key as `x-api-key`, alternating turns
+  (tool results in the user's turn), thinking sent back with its signature, `native` parts for blocks with no common
+  form (redacted thinking, server tools), usage with cache reads and writes (and `cache_write_1h`), the free token
+  counting endpoint for `count`, and errors by the API's type (spend caps and billing are `quota`). Caching and
+  thinking are turned on with `options` (`cache_control`, `thinking`).
+- **Retries and fallback:** an error that says trying again can help is tried again (`retries`, 2 by default) after
+  a wait (the server's `retry-after`, or exponential backoff with jitter, up to `max_delay`), then the request's
+  `fallback` models are tried in order (at once for auth, quota, and too_long). A bad request, a refusal, a cancel, or
+  a failing hook ends it, and nothing is tried again once an event reached a hook. Each try is a whole call with its
+  own hooks (`ctx.attempt`, `ctx.attempts`, `ctx.tried`, and a `retry` event), and an agent run keeps the model that
+  answered (`run.model`).
+- **Parts and events for every adapter:** thinking parts keep a `signature` (event `thinking_signature`), and an
+  adapter can give a whole part (event `part`), Ex. a `native` one.
+- **Tests:** each test file is an Ai of its own. `tests/ai.rs` runs them (also one at a time, failing any that leaves
+  objects behind), checks that the prod profile leaves the tests out, and makes calls over HTTP to a local server
+  playing recorded Chat Completions responses (`--features http`).
+
+### `Std::random`
+
+`random(min = 0, max = 1)` gives a float from `min` (included) to `max` (not included), from the system's secure
+random generator (through `nanoid`, so it needs no new dependency and works in every build, wasm included). Ex. jitter
+for a retry's wait: the AI package uses it. Test: `libs/std.stof` (`random_numbers`, `random_range_errors`).
+
+### A value thrown in an async function reaches the caller's catch
+
+`try { await self.load(); } catch (e: map) { .. }` now receives the value `load` threw, as it would without the
+await; before, the catch got the error's debug text (`'AwaitError(Thrown(..))'`). A runtime error's code is also the
+same as without the await (Ex. `'NullArithmetic(..)'`, not `'AwaitError(NullArithmetic(..))'`). The message (the
+second catch variable) is unchanged: it still says the error came from an awaited process. Test:
+`lang/async/mod.stof` (`thrown_values_through_await`).
+
+### An await that can't resolve is an error; a test that never finishes fails
+
+- **Awaiting a promise again** (a promise gives its result to one await), or awaiting a promise from another call,
+  used to wait forever: the call ended with "not implemented", and a test hung there counted as passed. It's now an
+  error the awaiting code can catch: `PromiseLost` ("this promise can't resolve: it was already awaited ..., or it's
+  from another call"). It's checked only when nothing else is running, so busy steps cost nothing.
+- **The test runner** counted every test that didn't fail as passed, including tests that never finished (Ex. two
+  processes awaiting each other). A test passes now only when it finished; the rest are reported as unfinished and
+  fail.
+- Tests: `lang/async/mod.stof` (`awaiting_twice_is_an_error`), and `runtime::stop_tests` (`a_promise_from_another_call`,
+  `an_unfinished_test_fails`). Limitr's 395 tests pass on it.
+
 ### AI layer foundations: streaming HTTP, keys, and stopping calls
 
 The runtime pieces the AI package (`official/ai`) and Limitr's routing build on. Spec: "Stof AI Layer — Design Spec".
