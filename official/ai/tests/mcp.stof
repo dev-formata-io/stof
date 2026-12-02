@@ -1,0 +1,439 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+// Tests of the MCP client: finding a server's era, the modern request (its _meta and headers), x-mcp-header
+// parameters, the legacy handshake and sessions, errors, lists and pages, resources and prompts, and a server's tools
+// in an agent run. The server is scripted (`ScriptedMcp`); tests/ai.rs covers the same over HTTP.
+
+#[type]
+#[extends('McpServer')]
+/// An MCP server answering from a script instead of HTTP: each POST takes the next reply, and is kept in `sent`
+/// (the message and its headers). A reply is a map: `status` (200 by default), `result` or `error` (the response to
+/// the request, with its id), `notes` (notifications before it), `headers`, and `body` (a reply without JSON-RPC).
+ScriptedMcp: {
+    list script: [];
+    list sent: [];
+
+    async fn post(message: map, headers: map) -> map {
+        self.sent.push_back({'message': message, 'headers': headers});
+        if (self.script.len() < 1) throw(<Ai>.failure('network', 'the script ran out', true));
+        const reply = self.script.pop_front();
+        const messages = <Ai>.items(reply.get('notes'));
+        if (reply.get('result') != null) messages.push_back({'jsonrpc': '2.0', 'id': message.get('id'), 'result': reply.get('result')});
+        if (reply.get('error') != null) messages.push_back({'jsonrpc': '2.0', 'id': message.get('id'), 'error': reply.get('error')});
+        {'status': reply.get('status') ?? 200, 'headers': reply.get('headers') ?? map(), 'messages': messages, 'body': reply.get('body') ?? ''}
+    }
+}
+
+Ai McpTests: {
+    /// A modern server's discover result.
+    fn discovered() -> map {
+        {'resultType': 'complete', 'supportedVersions': ['2026-07-28'], 'capabilities': {'tools': map()}, 'instructions': 'Use search first.', '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'docs', 'version': '2.1.0'}}}
+    }
+
+    /// A tool definition.
+    fn def(name: str, properties: map = null) -> map {
+        {'name': name, 'description': `the ${name} tool`, 'inputSchema': {'type': 'object', 'properties': properties ?? map()}}
+    }
+
+    #[test]
+    fn a_modern_server() {
+        using server = new ScriptedMcp { url: 'https://mcp.test/mcp', prefix: 'docs_', script: [
+            {'result': self.discovered()},
+            {'result': {'resultType': 'complete', 'tools': [self.def('search')], 'nextCursor': 'page-2'}},
+            {'result': {'tools': [self.def('fetch')]}}, // no resultType: complete, as older servers send it
+        ]};
+        const tools = await server.tools();
+        assert_eq(server.era, 'modern');
+        assert_eq(server.info, {'versions': ['2026-07-28'], 'capabilities': {'tools': map()}, 'server': {'name': 'docs', 'version': '2.1.0'}, 'instructions': 'Use search first.'});
+        assert_eq(tools.len(), 2);
+        assert_eq([tools[0].get('name'), tools[0].get('remote'), tools[1].get('name')], ['docs_search', 'search', 'docs_fetch']);
+        assert_eq(tools[0].get('schema'), {'type': 'object', 'properties': map()});
+        assert_eq(tools[0].get('description'), 'the search tool');
+
+        const sent = server.sent;
+        assert_eq(sent.len(), 3, 'one discover, then two pages');
+        const first = sent[0].get('message');
+        assert_eq(first.get('method'), 'server/discover');
+        assert_eq(first.get('params').get('_meta'), {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientInfo': {'name': 'stof-ai', 'version': '0.1.0'},
+            'io.modelcontextprotocol/clientCapabilities': map(),
+        });
+        const headers = sent[1].get('headers');
+        assert_eq(headers.get('MCP-Protocol-Version'), '2026-07-28');
+        assert_eq(headers.get('Mcp-Method'), 'tools/list');
+        assert_eq(headers.get('Accept'), 'application/json, text/event-stream');
+        assert_eq(headers.get('Mcp-Name'), null, 'only tools/call, resources/read, and prompts/get have a name');
+        assert_not(sent[1].get('message').get('params').contains('cursor'));
+        assert_eq(sent[2].get('message').get('params').get('cursor'), 'page-2');
+        assert_eq(sent[2].get('message').get('id'), 3, 'each request has its own id');
+    }
+
+    #[test]
+    fn discover_on_first_use_asks_once() {
+        using server = new ScriptedMcp { url: 'https://mcp.test/mcp', script: [{'result': self.discovered()}, {'result': self.discovered()}] };
+        const info = await server.discover();
+        assert_eq(info.get('instructions'), 'Use search first.');
+        assert_eq(server.sent.len(), 1, 'the first request was the discover');
+        await server.discover();
+        assert_eq(server.sent.len(), 2, 'after that, discover asks again (what a server says can change)');
+    }
+
+    #[test]
+    fn tool_calls_and_their_headers() {
+        using server = new ScriptedMcp { url: 'https://mcp.test/mcp', script: [
+            {'result': self.discovered()},
+            {'result': {'tools': [self.def('query', {
+                'region': {'type': 'string', 'x-mcp-header': 'Region'},
+                'limit': {'type': 'integer', 'x-mcp-header': 'Limit'},
+                'options': {'type': 'object', 'properties': {'dry': {'type': 'boolean', 'x-mcp-header': 'Dry-Run'}}},
+                'note': {'type': 'string', 'x-mcp-header': 'Note'},
+                'sql': {'type': 'string'},
+            })]}},
+            {'result': {'content': [{'type': 'text', 'text': '3 rows'}], 'isError': false}},
+        ]};
+        const listed = await server.tools();
+        const tool = listed[0];
+        assert_eq(tool.get('headers').len(), 4);
+        const result = await server.call('query', {'region': 'Zürich', 'limit': 5, 'options': {'dry': true}, 'sql': 'select 1'}, tool);
+        assert_eq(<McpServer>.text(result), '3 rows');
+
+        const sent = server.sent[2];
+        const headers = sent.get('headers');
+        assert_eq(headers.get('Mcp-Method'), 'tools/call');
+        assert_eq(headers.get('Mcp-Name'), 'query');
+        assert_eq(headers.get('Mcp-Param-Region'), '=?base64?WsO8cmljaA==?=', 'not ASCII: base64 of its UTF-8');
+        assert_eq(headers.get('Mcp-Param-Limit'), '5');
+        assert_eq(headers.get('Mcp-Param-Dry-Run'), 'true', 'a nested property, reached through properties');
+        assert_not(headers.contains('Mcp-Param-Note'), 'a parameter left out has no header');
+        assert_eq(sent.get('message').get('params').get('name'), 'query');
+        assert_eq(sent.get('message').get('params').get('arguments').get('sql'), 'select 1');
+    }
+
+    #[test]
+    fn header_values() {
+        assert_eq(<McpServer>.header_value('us-west1'), 'us-west1');
+        assert_eq(<McpServer>.header_value(' padded '), '=?base64?IHBhZGRlZCA=?=');
+        assert_eq(<McpServer>.header_value('line1\nline2'), '=?base64?bGluZTEKbGluZTI=?=');
+        assert_eq(<McpServer>.header_value('Hello, 世界'), '=?base64?SGVsbG8sIOS4lueVjA==?=');
+        assert_eq(<McpServer>.header_value('=?base64?literal?='), '=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?=', 'a value that looks encoded is encoded');
+        assert_eq(<McpServer>.param_headers([{'name': 'N', 'path': ['n'], 'type': 'integer'}], {'n': -7}), {'Mcp-Param-N': '-7'});
+        assert_eq(<McpServer>.param_headers([{'name': 'N', 'path': ['n'], 'type': 'integer'}], {'n': null}), map(), 'null: no header');
+        let threw = false;
+        try <McpServer>.param_headers([{'name': 'N', 'path': ['n'], 'type': 'integer'}], {'n': 9007199254740993});
+        catch (e) { threw = true; assert_eq(e.get('kind'), 'bad_request'); }
+        assert(threw, 'an integer past what JavaScript holds exactly');
+    }
+
+    #[test]
+    fn tools_with_bad_headers_are_left_out() {
+        using server = new ScriptedMcp { url: 'https://mcp.test/mcp', script: [
+            {'result': self.discovered()},
+            {'result': {'tools': [
+                self.def('fine', {'a': {'type': 'string', 'x-mcp-header': 'A'}}),
+                self.def('in_items', {'list': {'type': 'array', 'items': {'type': 'string', 'x-mcp-header': 'Item'}}}),
+                self.def('a_number', {'n': {'type': 'number', 'x-mcp-header': 'N'}}),
+                self.def('twice', {'a': {'type': 'string', 'x-mcp-header': 'Tenant'}, 'b': {'type': 'string', 'x-mcp-header': 'tenant'}}),
+                self.def('in_any_of', {'a': {'anyOf': [{'type': 'string', 'x-mcp-header': 'A'}]}}),
+                self.def('not_a_token', {'a': {'type': 'string', 'x-mcp-header': 'Bad Name'}}),
+                self.def('in_data', {'a': {'type': 'string', 'enum': [{'x-mcp-header': 'X'}], 'default': {'x-mcp-header': 'Y'}}}),
+            ]}},
+        ]};
+        const tools = await server.tools();
+        const names = [];
+        for (const tool in tools) names.push_back(tool.get('remote'));
+        assert_eq(names, ['fine', 'in_data'], 'values in enum and default are data, not schemas');
+        const rejected = [];
+        for (const reject in server.rejected) rejected.push_back(reject.get('name'));
+        assert_eq(rejected, ['in_items', 'a_number', 'twice', 'in_any_of', 'not_a_token']);
+        assert(server.rejected[1].get('reason').contains('number'));
+        assert(server.rejected[2].get('reason').contains('used twice'));
+    }
+
+    #[test]
+    fn a_header_mismatch_reads_the_tool_again() {
+        using server = new ScriptedMcp { url: 'https://mcp.test/mcp', script: [
+            {'result': self.discovered()},
+            {'status': 400, 'error': {'code': -32020, 'message': 'Header mismatch: Mcp-Param-Region missing'}},
+            {'result': {'tools': [self.def('query', {'region': {'type': 'string', 'x-mcp-header': 'Region'}})]}},
+            {'result': {'content': [{'type': 'text', 'text': 'ok'}]}},
+        ]};
+        const result = await server.call('query', {'region': 'eu'});
+        assert_eq(<McpServer>.text(result), 'ok');
+        assert_eq(server.sent.len(), 4);
+        assert_not(server.sent[1].get('headers').contains('Mcp-Param-Region'));
+        assert_eq(server.sent[2].get('message').get('method'), 'tools/list');
+        assert_eq(server.sent[3].get('headers').get('Mcp-Param-Region'), 'eu');
+    }
+
+    #[test]
+    fn a_header_mismatch_twice_is_thrown() {
+        using server = new ScriptedMcp { url: 'https://mcp.test/mcp', era: 'modern', script: [
+            {'status': 400, 'error': {'code': -32020, 'message': 'Header mismatch'}},
+            {'result': {'tools': [self.def('query', {'region': {'type': 'string', 'x-mcp-header': 'Region'}})]}},
+            {'status': 400, 'error': {'code': -32020, 'message': 'Header mismatch again'}},
+        ]};
+        let error = null;
+        try await server.call('query', {'region': 'eu'});
+        catch (e) { error = e; }
+        assert_eq([error.get('kind'), error.get('code'), error.get('message'), error.get('status')], ['bad_request', -32020, 'Header mismatch again', 400]);
+        assert_eq(server.sent.len(), 3, 'read once, tried again once');
+    }
+
+    #[test]
+    fn a_legacy_server() {
+        using server = new ScriptedMcp { url: 'https://old.test/mcp', key: 'old', script: [
+            {'status': 400, 'body': 'Bad Request: No valid session ID provided'},
+            {'result': {'protocolVersion': '2025-06-18', 'capabilities': {'tools': map()}, 'serverInfo': {'name': 'old', 'version': '1.0.0'}, 'instructions': 'be nice'}, 'headers': {'mcp-session-id': 'sess-41'}},
+            {'status': 202},
+            {'result': {'tools': [self.def('ping')]}},
+            {'result': {'content': [{'type': 'text', 'text': 'pong'}]}},
+        ]};
+        const tools = await server.tools();
+        assert_eq([server.era, server.version, server.session], ['legacy', '2025-06-18', 'sess-41']);
+        assert_eq(server.info, {'versions': ['2025-06-18'], 'capabilities': {'tools': map()}, 'server': {'name': 'old', 'version': '1.0.0'}, 'instructions': 'be nice'});
+        assert_eq(tools[0].get('name'), 'ping');
+        assert_eq(<McpServer>.text(await server.call('ping')), 'pong');
+
+        const sent = server.sent;
+        const init = sent[1];
+        assert_eq(init.get('message').get('method'), 'initialize');
+        assert_eq(init.get('message').get('params'), {'protocolVersion': '2025-11-25', 'capabilities': map(), 'clientInfo': {'name': 'stof-ai', 'version': '0.1.0'}});
+        assert_not(init.get('headers').contains('MCP-Protocol-Version'), 'no revision is agreed before the handshake');
+        assert_not(init.get('headers').contains('Mcp-Session-Id'));
+        assert_eq(sent[2].get('message'), {'jsonrpc': '2.0', 'method': 'notifications/initialized'});
+        assert_eq(sent[2].get('headers').get('Mcp-Session-Id'), 'sess-41');
+        for (const request in [sent[3], sent[4]]) {
+            assert_eq(request.get('headers').get('MCP-Protocol-Version'), '2025-06-18');
+            assert_eq(request.get('headers').get('Mcp-Session-Id'), 'sess-41');
+            assert_not(request.get('message').get('params').contains('_meta'), 'older servers get no modern metadata');
+        }
+    }
+
+    #[test]
+    fn a_legacy_session_that_ended() {
+        using server = new ScriptedMcp { url: 'https://old.test/mcp', era: 'legacy', version: '2025-11-25', session: 'old-session', script: [
+            {'status': 404, 'body': 'Session not found'},
+            {'result': {'protocolVersion': '2025-11-25', 'capabilities': map(), 'serverInfo': {'name': 'old', 'version': '1.0.0'}}, 'headers': {'mcp-session-id': 'new-session'}},
+            {'status': 202},
+            {'result': {'resources': [{'uri': 'file:///a.txt', 'name': 'a.txt'}]}},
+        ]};
+        const resources = await server.resources();
+        assert_eq(resources, [{'uri': 'file:///a.txt', 'name': 'a.txt'}]);
+        assert_eq(server.session, 'new-session');
+        assert_eq(server.sent[0].get('headers').get('Mcp-Session-Id'), 'old-session');
+        assert_eq(server.sent[3].get('headers').get('Mcp-Session-Id'), 'new-session');
+    }
+
+    #[test]
+    fn versions_the_server_does_not_speak() {
+        // a server that only speaks older revisions says so: the handshake runs
+        using older = new ScriptedMcp { url: 'https://mcp.test/mcp', script: [
+            {'status': 400, 'error': {'code': -32022, 'message': 'Unsupported protocol version', 'data': {'supported': ['2025-11-25'], 'requested': '2026-07-28'}}},
+            {'result': {'protocolVersion': '2025-11-25', 'capabilities': map()}},
+            {'status': 202},
+        ]};
+        const info = await older.discover();
+        assert_eq([older.era, older.session, info.get('versions')], ['legacy', null, ['2025-11-25']]);
+
+        // one that only speaks revisions this client doesn't is an error, and the next request asks again
+        using newer = new ScriptedMcp { url: 'https://mcp.test/mcp', script: [
+            {'status': 400, 'error': {'code': -32022, 'message': 'Unsupported protocol version', 'data': {'supported': ['2027-03-01'], 'requested': '2026-07-28'}}},
+        ]};
+        let error = null;
+        try await newer.tools();
+        catch (e) { error = e; }
+        assert_eq([error.get('kind'), error.get('code'), error.get('data').get('supported')], ['bad_request', -32022, ['2027-03-01']]);
+        assert_eq(newer.era, null);
+
+        // a legacy server that picks a revision this client doesn't speak
+        using ancient = new ScriptedMcp { url: 'https://mcp.test/mcp', script: [
+            {'status': 405},
+            {'result': {'protocolVersion': '2024-11-05', 'capabilities': map()}},
+        ]};
+        error = null;
+        try await ancient.tools();
+        catch (e) { error = e; }
+        assert(error.get('message').contains('2024-11-05'));
+    }
+
+    #[test]
+    fn errors() {
+        // a refused key: no era yet, so the next request tries again
+        using server = new ScriptedMcp { url: 'https://mcp.test/mcp', script: [
+            {'status': 401, 'body': 'missing token'},
+            {'result': self.discovered()},
+            {'status': 200, 'error': {'code': -32602, 'message': "Unknown tool: 'nope'"}},
+            {'status': 500, 'error': {'code': -32603, 'message': 'database down'}},
+            {'result': {'resultType': 'input_required', 'inputRequests': map()}},
+            {'status': 200},
+        ]};
+        const kinds = [];
+        for (let i = 0; i < 5; i++) {
+            try await server.call('nope');
+            catch (e) kinds.push_back([e.get('kind'), e.get('code'), e.get('retry')]);
+        }
+        assert_eq(kinds, [
+            ['auth', null, false],
+            ['bad_request', -32602, false],
+            ['server', -32603, true],
+            ['bad_request', null, false],
+            ['network', null, true],
+        ]);
+        assert_eq(server.sent.len(), 6);
+        assert_eq(server.sent[1].get('message').get('method'), 'server/discover', 'asked for the era again after the 401');
+    }
+
+    #[test]
+    fn a_refusal_says_how_to_log_in() {
+        using server = new ScriptedMcp { url: 'https://mcp.test/mcp', script: [
+            {'status': 401, 'body': 'Unauthorized', 'headers': {'www-authenticate': 'Bearer resource_metadata="https://mcp.test/.well-known/oauth-protected-resource", scope="files:read"'}},
+            {'result': self.discovered()},
+            {'status': 403, 'error': {'code': -32001, 'message': 'Forbidden'}, 'headers': {'www-authenticate': 'Bearer error="insufficient_scope", scope="files:write", resource_metadata="https://mcp.test/.well-known/oauth-protected-resource", error_description="File write permission required"'}},
+            {'status': 401, 'body': 'no'},
+        ]};
+        let errors = [];
+        for (let i = 0; i < 3; i++) {
+            try await server.call('write_file');
+            catch (e) errors.push_back(e);
+        }
+        assert_eq([errors[0].get('kind'), errors[0].get('status'), errors[0].get('resource')], ['auth', 401, 'https://mcp.test/mcp']);
+        assert_eq(errors[0].get('challenge'), {'resource_metadata': 'https://mcp.test/.well-known/oauth-protected-resource', 'scope': 'files:read'});
+        assert_eq([errors[1].get('kind'), errors[1].get('status'), errors[1].get('code')], ['auth', 403, -32001]);
+        assert_eq(errors[1].get('challenge').get('error'), 'insufficient_scope');
+        assert_eq(errors[1].get('challenge').get('scope'), 'files:write', 'the scopes this call needs');
+        assert_eq(errors[1].get('challenge').get('error_description'), 'File write permission required');
+        assert_eq(errors[2].get('challenge'), null, 'no WWW-Authenticate header: nothing to go on but the resource');
+        assert_eq(errors[2].get('resource'), 'https://mcp.test/mcp');
+    }
+
+    #[test]
+    fn www_authenticate_headers() {
+        assert_eq(<McpServer>.challenge('Basic realm="files", Bearer realm="mcp", scope="a b", error=invalid_token'), {'realm': 'mcp', 'scope': 'a b', 'error': 'invalid_token'}, 'the Bearer challenge among others, unquoted values too');
+        assert_eq(<McpServer>.challenge('bearer Scope="x, y"'), {'scope': 'x, y'}, 'the scheme and names in any case, commas in quotes');
+        assert_eq(<McpServer>.challenge('Bearer error_description="say \\"hi\\""'), {'error_description': 'say "hi"'}, 'escaped quotes');
+        assert_eq(<McpServer>.challenge('Bearer realm="a", DPoP algs="ES256"'), {'realm': 'a'}, 'stops at the next challenge');
+        assert_eq(<McpServer>.challenge('Bearer'), map());
+        assert_eq(<McpServer>.challenge('Basic realm="x"'), null);
+        assert_eq(<McpServer>.challenge(''), null);
+    }
+
+    #[test]
+    fn a_list_without_end() {
+        using server = new ScriptedMcp { url: 'https://mcp.test/mcp', era: 'modern', max_pages: 2, script: [
+            {'result': {'prompts': [], 'nextCursor': 'a'}},
+            {'result': {'prompts': [], 'nextCursor': 'a'}},
+        ]};
+        let error = null;
+        try await server.prompts();
+        catch (e) { error = e; }
+        assert(error.get('message').contains('past 2 pages'));
+    }
+
+    #[test]
+    fn resources_and_prompts() {
+        using server = new ScriptedMcp { url: 'https://mcp.test/mcp', era: 'modern', script: [
+            {'result': {'contents': [{'uri': 'file:///main.rs', 'mimeType': 'text/x-rust', 'text': 'fn main() {}'}]}},
+            {'result': {'resourceTemplates': [{'uriTemplate': 'file:///{path}', 'name': 'files'}]}},
+            {'result': {'description': 'Review code', 'messages': [
+                {'role': 'user', 'content': {'type': 'text', 'text': 'Review this:'}},
+                {'role': 'user', 'content': {'type': 'resource', 'resource': {'uri': 'file:///main.rs', 'mimeType': 'text/x-rust', 'text': 'fn main() {}'}}},
+                {'role': 'user', 'content': {'type': 'image', 'data': 'iVBORw0K', 'mimeType': 'image/png'}},
+                {'role': 'assistant', 'content': {'type': 'audio', 'data': 'UklGR', 'mimeType': 'audio/wav'}},
+            ]}},
+        ]};
+        const contents = await server.read('file:///main.rs');
+        assert_eq(contents[0].get('text'), 'fn main() {}');
+        assert_eq(server.sent[0].get('headers').get('Mcp-Name'), 'file:///main.rs');
+        assert_eq(server.sent[0].get('message').get('params').get('uri'), 'file:///main.rs');
+
+        const templates = await server.templates();
+        assert_eq(templates[0].get('uriTemplate'), 'file:///{path}');
+
+        const prompt = await server.prompt('review', {'style': 'brief'});
+        assert_eq(server.sent[2].get('headers').get('Mcp-Name'), 'review');
+        assert_eq(server.sent[2].get('message').get('params').get('arguments'), {'style': 'brief'});
+        assert_eq(prompt.get('description'), 'Review code');
+        const messages = prompt.get('messages');
+        assert_eq(messages[0], {'role': 'user', 'content': [{'type': 'text', 'text': 'Review this:'}]});
+        assert_eq(messages[1].get('content')[0], {'type': 'text', 'text': 'fn main() {}'});
+        assert_eq(messages[2].get('content')[0], {'type': 'image', 'media': 'image/png', 'data': 'iVBORw0K'});
+        assert_eq(messages[3].get('content')[0].get('type'), 'native', 'no audio part: kept, and left out by adapters');
+        assert_eq(messages[3].get('content')[0].get('format'), 'mcp');
+    }
+
+    #[test]
+    fn result_text() {
+        assert_eq(<McpServer>.text({'content': [
+            {'type': 'text', 'text': 'found 2'},
+            {'type': 'resource_link', 'uri': 'file:///a.md', 'name': 'a.md', 'description': 'the readme'},
+            {'type': 'resource', 'resource': {'uri': 'file:///b.txt', 'mimeType': 'text/plain', 'text': 'bee'}},
+            {'type': 'resource', 'resource': {'uri': 'file:///c.png', 'mimeType': 'image/png', 'blob': 'iVBO'}},
+            {'type': 'image', 'data': 'iVBO', 'mimeType': 'image/png'},
+        ]}), "found 2\n[resource: file:///a.md - the readme]\nbee\n[a resource that isn't shown here: file:///c.png (image/png)]\n[an image that isn't shown here (image/png)]");
+        assert_eq(<McpServer>.text({'content': [], 'structuredContent': {'temp': 21}}), '{"temp":21}', 'structured content when there is nothing else');
+    }
+
+    /// The hooks for the agent test: tool calls to approve, and results seen.
+    desk: {
+        #[ai-approve]
+        fn approve(ctx: obj, call: obj) -> unknown {
+            if (call.name == 'docs_delete') return 'deleting needs a person';
+            null
+        }
+
+        #[ai-result]
+        fn seen(ctx: obj, call: obj) { ctx.request.meta.get('results').push_back([call.name, call.error]); }
+    }
+
+    #[test]
+    fn a_servers_tools_in_an_agent() {
+        using server = new ScriptedMcp { url: 'https://mcp.test/mcp', prefix: 'docs_', era: 'modern', script: [
+            {'result': {'tools': [self.def('search', {'q': {'type': 'string'}}), self.def('delete'), self.def('broken')]}},
+        ]};
+        const tools = await server.tools();
+        self.provider('mcp-agent', {'adapter': 'mock', 'script': [
+            {'tool_calls': [{'name': 'docs_search', 'args': {'q': 'refunds'}}, {'name': 'docs_delete'}, {'name': 'docs_broken'}]},
+            {'text': 'Refunds take 5 days.'},
+        ]});
+        // the calls run at the same time: one reply each, in the order they're sent (approve runs first, so delete never sends)
+        server.script.push_back({'result': {'content': [{'type': 'text', 'text': 'Refunds take 5 business days.'}]}});
+        server.script.push_back({'result': {'content': [{'type': 'text', 'text': 'index missing'}], 'isError': true}});
+        const results = [];
+        using request = new { model: 'mcp-agent/m', messages: [{'role': 'user', 'content': 'How long do refunds take?'}], tools, parallel: false, meta: {'results': results} };
+        const run = await self.agent(request, self.desk);
+        assert_eq([run.stop, run.text, run.turns, run.tool_calls], ['end', 'Refunds take 5 days.', 2, 3]);
+
+        const sent = self.providers.get('mcp-agent').requests;
+        const offered = [];
+        for (const tool in sent[0].get('tools')) offered.push_back(tool.get('name'));
+        assert_eq(offered, ['docs_search', 'docs_delete', 'docs_broken']);
+
+        const outcome = [];
+        for (const part in run.messages[2].content) outcome.push_back([part.name, part.content, part.error]);
+        assert_eq(outcome, [
+            ['docs_search', 'Refunds take 5 business days.', false],
+            ['docs_delete', 'deleting needs a person', true],
+            ['docs_broken', 'index missing', true],
+        ]);
+        assert_eq(results, [['docs_search', false], ['docs_delete', true], ['docs_broken', true]]);
+        const calls = [];
+        for (const post in server.sent) calls.push_back(post.get('message').get('params').get('name'));
+        assert_eq(calls, [null, 'search', 'broken'], 'tools/list, then the two approved calls by their names on the server');
+    }
+}

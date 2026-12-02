@@ -1,0 +1,60 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_tools1","object":"response","created_at":1764600000,"status":"in_progress","model":"gpt-5.4-2026-03-05","output":[],"usage":null,"error":null,"incomplete_details":null,"store":false},"sequence_number":0}
+
+event: response.in_progress
+data: {"type":"response.in_progress","response":{"id":"resp_tools1","object":"response","created_at":1764600000,"status":"in_progress","model":"gpt-5.4-2026-03-05","output":[],"usage":null,"error":null,"incomplete_details":null,"store":false},"sequence_number":1}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"rs_0a1b2c","type":"reasoning","summary":[]},"sequence_number":2}
+
+event: response.reasoning_summary_part.added
+data: {"type":"response.reasoning_summary_part.added","item_id":"rs_0a1b2c","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""},"sequence_number":3}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_0a1b2c","output_index":0,"summary_index":0,"delta":"**Checking the order**\n\n","sequence_number":4}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","item_id":"rs_0a1b2c","output_index":0,"summary_index":0,"delta":"The user wants their refund status.","sequence_number":5}
+
+event: response.reasoning_summary_text.done
+data: {"type":"response.reasoning_summary_text.done","item_id":"rs_0a1b2c","output_index":0,"summary_index":0,"text":"**Checking the order**\n\nThe user wants their refund status.","sequence_number":6}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_0a1b2c","type":"reasoning","summary":[{"type":"summary_text","text":"**Checking the order**\n\nThe user wants their refund status."}],"encrypted_content":"gAAAAABo-enc-1"},"sequence_number":7}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_c1","type":"message","status":"in_progress","role":"assistant","phase":"commentary","content":[]},"sequence_number":8}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","item_id":"msg_c1","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]},"sequence_number":9}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_c1","output_index":1,"content_index":0,"delta":"Let me look","logprobs":[],"sequence_number":10}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"msg_c1","output_index":1,"content_index":0,"delta":" that up.","logprobs":[],"sequence_number":11}
+
+event: response.output_text.done
+data: {"type":"response.output_text.done","item_id":"msg_c1","output_index":1,"content_index":0,"text":"Let me look that up.","logprobs":[],"sequence_number":12}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_c1","type":"message","status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Let me look that up.","annotations":[]}]},"sequence_number":13}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":2,"item":{"id":"fc_9d8e7f","type":"function_call","status":"in_progress","call_id":"call_8Qm2vL1sXc","name":"lookup_order","arguments":""},"sequence_number":14}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_9d8e7f","output_index":2,"delta":"{\"id\":","sequence_number":15}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_9d8e7f","output_index":2,"delta":"1042}","sequence_number":16}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","item_id":"fc_9d8e7f","output_index":2,"arguments":"{\"id\":1042}","sequence_number":17}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":2,"item":{"id":"fc_9d8e7f","type":"function_call","status":"completed","call_id":"call_8Qm2vL1sXc","name":"lookup_order","arguments":"{\"id\":1042}"},"sequence_number":18}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_tools1","object":"response","created_at":1764600000,"status":"completed","model":"gpt-5.4-2026-03-05","output":[{"id":"rs_0a1b2c","type":"reasoning","summary":[{"type":"summary_text","text":"**Checking the order**\n\nThe user wants their refund status."}],"encrypted_content":"gAAAAABo-enc-1"},{"id":"msg_c1","type":"message","status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Let me look that up.","annotations":[]}]},{"id":"fc_9d8e7f","type":"function_call","status":"completed","call_id":"call_8Qm2vL1sXc","name":"lookup_order","arguments":"{\"id\":1042}"}],"usage":{"input_tokens":388,"input_tokens_details":{"cached_tokens":0},"output_tokens":64,"output_tokens_details":{"reasoning_tokens":32},"total_tokens":452},"error":null,"incomplete_details":null,"store":false},"sequence_number":19}
+

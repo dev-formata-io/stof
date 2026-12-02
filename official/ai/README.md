@@ -5,9 +5,11 @@ Call AI models, run tools, and run agents from Stof. The package is plain Stof, 
 
 - **One format for every provider.** Requests, responses, and stream events have the same shape whatever the
   provider. An adapter translates each wire format: `openai_chat` speaks Chat Completions (OpenAI, and most
-  compatible providers and local servers), and `anthropic` speaks Anthropic's Messages API (Claude).
+  compatible providers and local servers), `openai` speaks OpenAI's Responses API, and `anthropic` speaks Anthropic's
+  Messages API (Claude).
 - **An `Ai` type.** Each Ai holds its own providers and settings, and a type that extends it can change any part.
 - **Tools are Stof functions.** Add `#[tool]` to a function, and its signature becomes the tool's schema.
+- **MCP servers' tools too.** An `McpServer`'s tools go in a request like any others, through the same hooks.
 - **Hooks control every step.** `#[ai-before]`, `#[ai-after]`, `#[ai-error]`, `#[ai-event]`, `#[ai-approve]`, and
   `#[ai-result]` functions see and change every model call and tool call. That is how a pricing or policy layer
   (Ex. Limitr) caps tokens, routes models, holds and settles budgets, and allows or refuses tools.
@@ -62,11 +64,13 @@ graph.http_secret("openai", &key, ["api.openai.com"]);
 - [Responses and messages](#responses-and-messages)
 - [Streaming](#streaming)
 - [Tools](#tools)
+- [MCP servers](#mcp-servers)
 - [Retries and fallback](#retries-and-fallback)
 - [Agents](#agents)
 - [Hooks](#hooks)
 - [Errors](#errors)
 - [Adapters](#adapters)
+- [Hosts](#hosts)
 - [Objects and memory](#objects-and-memory)
 - [Files](#files)
 - [Tests](#tests)
@@ -135,8 +139,8 @@ Give `config` as a map. These fields are read:
 
 | Field | Meaning |
 |---|---|
-| `adapter` | `'openai_chat'` (the default), `'mock'`, the name of another adapter in `<Ai>.adapters`, or an adapter object (see Adapters) |
-| `url` | The API's base URL (`openai_chat`: `https://api.openai.com/v1`, `anthropic`: `https://api.anthropic.com`, by default) |
+| `adapter` | `'openai_chat'` (the default), `'openai'`, `'anthropic'`, `'mock'`, the name of another adapter in `<Ai>.adapters`, or an adapter object (see Adapters) |
+| `url` | The API's base URL (`openai_chat` and `openai`: `https://api.openai.com/v1`, `anthropic`: `https://api.anthropic.com`, by default) |
 | `key` | The name of a key the host gave (`secret(name, key, hosts)`), sent the way the API wants it (a bearer token, or `x-api-key`). Null for none |
 | `headers` | Headers added to every request (a map) |
 | `options` | Fields added to every request body (a map), Ex. `{'store': false}` |
@@ -144,6 +148,7 @@ Give `config` as a map. These fields are read:
 | `idle` | The longest a stream may go without a chunk (Ex. `30s`); a request's own `idle` wins |
 | `max_tokens_field` | `openai_chat`: the body field for `max_tokens` (`'max_completion_tokens'` by default; older servers want `'max_tokens'`) |
 | `stream_usage` | `openai_chat`: `false` for servers that refuse `stream_options` (then streams have no usage) |
+| `store` | `openai`: `true` to have OpenAI keep responses (then reasoning isn't sent back); `false` by default |
 | `version` | `anthropic`: the `anthropic-version` header (`'2026-10-21'` by default) |
 | `max_tokens` | `anthropic`: the `max_tokens` to send when a request has none (the API requires it; 4096 by default) |
 
@@ -188,12 +193,12 @@ Content parts (maps or objects, by `type`):
 
 | Type | Fields | Notes |
 |---|---|---|
-| `text` | `text` | |
+| `text` | `text`, `phase` | `phase` is the message's phase when the provider gives one (`openai`: `'commentary'` or `'final_answer'`), sent back with it |
 | `image` | `media` and `data` (base64), or `url` | |
-| `tool_call` | `id`, `name`, `args` (a map) | in assistant messages: the model asking for a tool |
+| `tool_call` | `id`, `name`, `args` (a map), `item_id` | in assistant messages: the model asking for a tool (`item_id`: the provider's id for the call's item, when it has one, sent back with it) |
 | `tool_result` | `id`, `content` (text), `error` (bool) | in tool messages: a tool's result |
-| `thinking` | `text`, `signature` | a model's reasoning, when the provider gives it. `anthropic` sends it back with its signature (the API requires it); `openai_chat` doesn't send it (Chat Completions has no place for it) |
-| `native` | `format`, `data` | a provider's own block that has no common form (Ex. Anthropic's redacted thinking, server tool calls and results), sent back as it is to that provider and left out for others |
+| `thinking` | `text`, `signature` | a model's reasoning, when the provider gives it. `anthropic` sends it back with its signature (the API requires it); `openai_chat` and `openai` don't send it (`openai` sends the reasoning back as its native part) |
+| `native` | `format`, `data` | a provider's own block that has no common form (Ex. Anthropic's redacted thinking, server tool calls and results, OpenAI's encrypted reasoning items), sent back as it is to that provider and left out for others |
 
 ## Responses and messages
 
@@ -246,12 +251,12 @@ Events are maps with a `type`:
 | Type | Fields | When |
 |---|---|---|
 | `start` | `id`, `model` | first |
-| `text` | `text` | a piece of the answer |
+| `text` | `text`, `phase` | a piece of the answer (a new `phase` starts a new text part) |
 | `thinking` | `text` | a piece of reasoning |
 | `thinking_signature` | `signature` | the reasoning's signature (it goes back with it) |
 | `tool_call_start` | `id`, `name` | the model began asking for a tool |
 | `tool_call_args` | `id`, `delta` | a piece of a tool call's arguments (JSON text) |
-| `tool_call` | `id`, `name`, `args` | a whole tool call |
+| `tool_call` | `id`, `name`, `args`, `item_id` | a whole tool call |
 | `part` | `part` | a whole part (Ex. a `native` one) |
 | `usage` | `usage` | the call's usage (once, near the end) |
 | `stop` | `stop`, `response` | last: the whole response |
@@ -311,6 +316,90 @@ if (response.tool_calls.len() > 0) {
   only), so the model can try again. They never end the run.
 - Each tool result part has `id`, `name`, `args`, `content`, `error`, `time`, and `refused` (when an approve hook
   refused it).
+
+## MCP servers
+
+`McpServer` is a client for a remote [MCP](https://modelcontextprotocol.io) server over Streamable HTTP. Its tools
+work in `chat` and `agent` like #[tool] functions, and its resources and prompts are there to read. Declare one, or
+make one:
+
+```stof
+McpServer docs: {
+    url: 'https://mcp.example.com/mcp'
+    key: 'docs'       // a key the host gave with secret('docs', token, ['mcp.example.com']): a bearer token
+    prefix: 'docs_'   // before each tool's name, so two servers' tools can't share one
+}
+
+#[main]
+fn main() {
+    using request = new {
+        model: 'anthropic/claude-sonnet-5-5',
+        messages: [new { role: 'user', content: 'How do refunds work?' }],
+        tools: await self.docs.tools(),
+    };
+    const run = await self.ai.agent(request, self.support); // approve and result hooks see these calls too
+    pln(run.text);
+}
+```
+
+| Field | What |
+|---|---|
+| `url` | The server's MCP endpoint |
+| `key` | The name of a key the host gave, sent as a bearer token (null for none) |
+| `headers` | More headers for every request (a map) |
+| `timeout` | The longest a request can take (null for no limit) |
+| `prefix` | Put before each tool's name in `tools()` |
+| `client` | Who this client is (`name`, `version`), sent with every request |
+| `max_pages` | The most pages a list reads (100) |
+
+| Function | What |
+|---|---|
+| `tools()` | The server's tools, for a request's `tools` |
+| `call(name, args, tool?)` | Call a tool by its name on the server; returns the whole result |
+| `resources()`, `templates()` | The server's resources and resource templates |
+| `read(uri)` | A resource's contents (each with `uri`, `mimeType`, and `text` or `blob`) |
+| `prompts()`, `prompt(name, args)` | The server's prompts, and one filled in: `description` and `messages` |
+| `discover()` | What the server says about itself: `versions`, `capabilities`, `server`, `instructions` |
+| `request(method, params, name, headers)` | Any other request (Ex. 'completion/complete'); returns its result |
+| `<McpServer>.text(result)` | A tool result as the text a model sees |
+
+**Tools.** `tools()` reads every page of the server's list and gives a tool map for each: `name` (with `prefix`),
+`description`, and `schema`, like `<Ai>.tool(..)`'s, plus `remote` (its name on the server), `title`, `annotations`,
+`output` (its output schema), and `mcp` (the server). A tool call in a run goes to the server, through the approve and
+result hooks like any other. The list isn't kept: call `tools()` when you want it fresh, and keep the list as long as
+it suits you.
+
+- What the model sees is the result's text: its text items, embedded text resources, and resource links, one per line,
+  with a note for each image, audio, or binary resource it doesn't get (the structured content as JSON when there's
+  nothing else). The result is cut at the Ai's `max_result` like any tool's.
+- A result with `isError` is an error result for the model, as is a protocol error (Ex. an unknown tool).
+- Parameters with an `x-mcp-header` annotation are also sent as `Mcp-Param-{Name}` headers (base64 when they aren't
+  plain ASCII), as the spec says. A tool whose annotations aren't valid is left out of `tools()`, with the reason in
+  the server's `rejected`. If the server says a call's headers don't match (its tool changed), the tool is read again
+  and the call tried once more.
+- `call` returns the whole result: `content`, `structuredContent`, and `isError` (a tool's failure is a result, not a
+  thrown error).
+
+**Prompts.** `prompt(name, args)` gives the prompt's messages as messages for a request: text parts, image parts,
+embedded text resources as text, and anything else as a native part with the format 'mcp' (which adapters leave out).
+
+**Revisions.** It speaks MCP 2026-07-28, which is stateless: every request carries its revision and the client's name
+in `_meta` (and in headers). The first request is a `server/discover`. If the server answers with a 400, 404, or 405
+that isn't a modern MCP error, or says it only speaks older revisions, it's an older server (2025-11-25 back to
+2025-03-26): the `initialize` handshake runs, and the requests after carry its session (`Mcp-Session-Id`) and the
+agreed revision. A session the server ended (a 404) is started again once. Which one a server speaks is kept in `era`;
+a request that fails before it's known (Ex. a bad key) leaves it unknown, so the next one finds out.
+
+**Errors** are thrown as maps like the Ai's: `kind` (auth, bad_request, server, network), `message`, `retry`,
+`status`, and the JSON-RPC `code` and `data` when the server sent an error. A refusal (401, or 403 for a token without the
+scopes a call needs) also has what a host needs to log in with OAuth: `challenge`, the server's WWW-Authenticate
+Bearer parameters (`resource_metadata`, `scope`, `error`, ...), and `resource`, the server's URL (the resource a token
+is asked for). The host runs the login and gives the token as a key; the next request uses it. A server that asks for more input
+(elicitation, sampling) is an error: this client doesn't offer them.
+
+**Not here:** the stdio transport (servers run as local processes), the deprecated HTTP+SSE transport (2024-11-05),
+the OAuth login itself (the host runs it from the refusal's `challenge`, and gives the token as a key), subscriptions
+(`subscriptions/listen`), and progress and log notifications (they're read and passed over).
 
 ## Retries and fallback
 
@@ -530,10 +619,12 @@ across a stream's chunks).
 | `event(ctx, sse)` | a streamed server-sent event's events (`sse` is a map: `event`, `data`, `id`), or the last ones when `sse` is null (the body ended) |
 | `error(status: int, text: str)` | an error response as an error map (`kind`, `message`, `retry`); `AiAdapter`'s goes by the status alone |
 | `count(ctx)` | the request's input tokens, or null (`AiAdapter`'s), so Ai estimates |
-| `send(ctx, stream: bool)` | the call's events without HTTP (a provider that answers itself, or one a host bridges), or null (`AiAdapter`'s), so Ai sends `request(..)` over HTTP |
+| `send(ctx, stream: bool)` | the call's events without HTTP (a provider that answers itself, or one a host bridges): a list of them all, true when it streams them itself (with `next`), or null (`AiAdapter`'s), so Ai sends `request(..)` over HTTP |
+| `next(ctx)` | when `send` gave true: the next events (a list, or one), or null once it's done. An error event, or a thrown error map, fails the call (a thrown message is the kind 'server', not tried again) |
+| `close(ctx)` | when `send` gave true: stop the call, when it ends before its events did (closed, cancelled, failed, or done) |
 
 Ai does the rest: hooks, building the response from events, tools, and agents. `<Ai>.adapters` holds an instance of
-each by name (`openai_chat`, `anthropic`, and `mock`), for every Ai. A provider's `adapter` names one, or is an instance of your
+each by name (`openai_chat`, `openai`, `anthropic`, and `mock`), for every Ai. A provider's `adapter` names one, or is an instance of your
 own. Here a compatible server reports cached input its own way:
 
 ```stof
@@ -561,6 +652,17 @@ as `tool` messages, with `Error: ` before an error result's text), tools, and se
 calls (built from their streamed pieces), reasoning that compatible servers send (`reasoning_content` or
 `reasoning`), and usage (`prompt_tokens` includes cached tokens, so `input` is the rest).
 
+**`openai`** (`OpenAIResponsesAdapter`) speaks OpenAI's Responses API, and extends `OpenAIChatAdapter` for what the
+two share (errors, tool call arguments, and tool result text). It's stateless: `store` is false, so OpenAI keeps
+nothing, and each call sends the whole conversation as input items. Reasoning comes back encrypted
+(`include: ['reasoning.encrypted_content']`) as a `native` part holding the whole reasoning item, and goes back in the
+same place, as the API requires; its summary (when `options` ask for one, Ex. `{'reasoning': {'summary': 'auto'}}`)
+is a `thinking` part to read. Text parts keep each message's `phase`, and tool calls their item's id, so a turn goes
+back as it came. The system prompt is `instructions`, `max_tokens` is `max_output_tokens`, tools are flat function
+tools, and output items it doesn't translate (Ex. a built-in tool's call) are `native` parts. Usage: `input_tokens`
+includes cached input and cache writes, so `input` is the rest. A request's `stop` has no place in this API and isn't
+sent; a response cut off at `max_output_tokens` stops with `max_tokens`.
+
 **`anthropic`** (`AnthropicAdapter`) speaks Anthropic's Messages API. It sends the key as `x-api-key` with the
 `anthropic-version` header, the system prompt (system messages join it), and messages as alternating turns (tool
 results are the user's turn, and consecutive turns of one role are merged). Images go as base64 or URL sources, and
@@ -570,6 +672,8 @@ streamed pieces), and usage (`input_tokens` already leaves out cached input). Bl
 thinking, server tools and their results) become `native` parts, sent back unchanged. `count` uses the API's free
 token counting endpoint. Errors go by the API's error type: a spend cap or `billing_error` is `quota`, and "prompt is
 too long" is `too_long`.
+
+**`host`** (`HostAdapter`) runs the call in the host's own code (see [Hosts](#hosts)).
 
 **`mock`** (`MockAdapter`) answers from the provider's `script` instead of the network, for tests, demos, and trying things without a
 key. Each call takes the next reply: `text`, `thinking`, `tool_calls` (each a `name`, `args`, and optionally an
@@ -582,6 +686,89 @@ self.ai.provider('test', {'adapter': 'mock', 'script': [
     {'text': 'Order 1042 shipped yesterday.', 'usage': {'input': 120, 'output': 8}},
 ]});
 ```
+
+## Hosts
+
+An app (TypeScript, Python, or Rust) uses the package through its Stof document. Three things make that easy:
+calls with plain data, providers the app runs itself, and events sent out to the app.
+
+**Calls from the host.** `chat`, `agent`, and `count` also take the request as a map, which is what JSON from a host
+becomes. Then they give the response (or run) back as a map, and everything the call made is dropped when it
+returns, so nothing builds up in the document. Handlers stay objects in the document: name one (or give its id), or
+call a function of your own that passes them.
+
+```ts
+const doc = await StofDoc.new(src);           // src imports the package and declares `Ai ai: {}`
+doc.allowHttp(['api.anthropic.com']);
+doc.secret('anthropic', process.env.ANTHROPIC_API_KEY, ['api.anthropic.com']);
+const response = toPlain(await doc.call('ai.chat', {
+    model: 'anthropic/claude-sonnet-5-5',
+    messages: [{ role: 'user', content: 'Hello!' }],
+}));
+console.log(response.text, response.usage);
+```
+
+Stof maps come to JavaScript as `Map`; `toPlain` (from `@formata/stof`) turns them into plain objects. In Python,
+`doc.call('ai.chat', [request])` gives a dict. A streamed call (`stream` and `next`) is read inside the document,
+since its call is an object there; to see events from a host, use an event hook.
+
+**Events to the host.** An `#[ai-event]` hook calls a library function the host added, so the host sees the answer
+as it arrives (and the other hooks work the same way: a host function can record usage, or decide a tool call):
+
+```stof
+watcher: {
+    #[ai-event]
+    fn forward(ctx: obj, event: map) { App::event(event); }
+}
+fn ask(request: map) -> map { await self.ai.chat(request, self.watcher) }
+```
+
+```ts
+doc.lib('App', 'event', (event) => { const e = toPlain(event); if (e.type === 'text') process.stdout.write(e.text); });
+await doc.call('ask', { model: 'anthropic/claude-sonnet-5-5', messages: [{ role: 'user', content: 'Tell me a story.' }] });
+```
+
+**Providers the host runs.** For a provider this package has no adapter for, a vendor's SDK, a company proxy, or a
+request that needs signing (Ex. AWS SigV4), the host makes the call itself and gives back events in the common format
+(see [Streaming](#streaming)), as they arrive. Hooks, tools, retries, fallback, and agents work as with any other
+provider. Give the provider `'adapter': 'host'` (and `'host': name` when the host's name differs from the
+provider's), and add the host's side:
+
+```ts
+doc.aiProvider('bedrock', async function* (call) {
+    // call: { provider, model, stream, request }: the request as the hooks left it, plain
+    yield { type: 'start', id: 'r1', model: call.model };
+    for await (const piece of mySdk.stream(call.request)) yield { type: 'text', text: piece };
+    yield { type: 'usage', usage: { input: 120, output: 40 } };
+    yield { type: 'stop', stop: 'end' };
+});
+```
+
+```python
+def bedrock(call):
+    yield {'type': 'start', 'id': 'r1', 'model': call['model']}
+    for piece in my_sdk.stream(call['request']):
+        yield {'type': 'text', 'text': piece}
+    yield {'type': 'stop', 'stop': 'end'}
+
+doc.ai_provider('bedrock', bedrock)
+```
+
+```stof
+self.ai.provider('bedrock', {'adapter': 'host'});
+```
+
+The provider gets `provider`, `model`, `stream` (whether events are wanted as they arrive), and `request` (`model`,
+`system`, `messages`, `tools` as maps with `name`, `description`, and `schema`, `tool_choice`, `max_tokens`,
+`temperature`, `top_p`, `stop`, `parallel`, and `options`). It gives events: a generator (async or not), or any
+iterable (Ex. a list). An error event (`{type: 'error', error: {kind, message, retry}}`) fails the call as it says,
+so `retry: true` lets it be tried again; a thrown error is the kind 'server', not tried again. When the call ends
+early (closed, cancelled, or its process stopped with `doc.exit`), the host's generator is closed (its `finally`
+runs).
+
+`aiProvider` and `ai_provider` give the document the `AiHost` library, which the `host` adapter calls:
+`AiHost.open(name, call)` gives a handle, `AiHost.next(handle)` the next event (null when done), and
+`AiHost.close(handle)` stops it. A Rust host (or any other) can add those three library functions itself.
 
 ## Objects and memory
 
@@ -598,16 +785,18 @@ an object above it with that name.
 | File | What |
 |---|---|
 | `pkg.stof` | The package: imports `ai.stof` |
-| `ai.stof` | The `Ai` type; imports the adapters, and the tests (with the test profile) |
-| `adapters/` | `AiAdapter`, `OpenAIChatAdapter`, `AnthropicAdapter`, and `MockAdapter` (`adapters/mod.stof` imports them) |
+| `ai.stof` | The `Ai` type; imports the adapters, `mcp.stof`, and the tests (with the test profile) |
+| `mcp.stof` | `McpServer`: an MCP client |
+| `adapters/` | `AiAdapter`, `OpenAIChatAdapter`, `OpenAIResponsesAdapter`, `AnthropicAdapter`, `HostAdapter`, and `MockAdapter` (`adapters/mod.stof` imports them) |
 | `tests/` | The package's tests (`tests/mod.stof` imports them), and `fixtures/`: recorded responses for the HTTP tests |
+| `live/` | Checks against providers' real APIs with your own key (not in the package): `live/anthropic.ts` |
 
 ## Tests
 
 `tests/` has the package's tests, which run without a network: the mock provider, and the adapters fed recorded
 streams and responses. `tests/fixtures/` has recorded responses that `tests/ai.rs` (in the Stof repo) serves over HTTP
 from a local server, to check the whole path: the request on the wire, the key in its header, streams split anywhere,
-errors, and an agent's tool round trip.
+errors, an agent's tool round trip, and MCP servers (modern and legacy) with their headers.
 
 ```bash
 cargo test --test ai                        # the package's tests, and that they leave no objects behind
@@ -619,10 +808,17 @@ stof test                                   # in the Stof repo: Stof's tests and
 Each test file is an `Ai` of its own (`Ai HooksTests: {..}`), so its tests call it (`self.chat(..)`) with their own
 providers.
 
+`live/anthropic.ts` checks the package against Anthropic's real API from a TypeScript host, with your key (a few
+cents a run): a call from the host, streamed events, token counting, an agent with a tool, signed thinking across
+turns, prompt caching, a wrong key, a provider the host runs, and `doc.exit` stopping a stream. Build `web/dist`, then
+`ANTHROPIC_API_KEY=... node --experimental-strip-types official/ai/live/anthropic.ts`.
+
 ## Not yet
 
 These are planned and not in this version:
 
-- **More adapters:** `openai` (the Responses API). Anthropic's citations come back as text without them for now.
-- **MCP**: servers' tools, resources, and prompts as tools in a run.
+- **Citations:** Anthropic's citations and OpenAI's annotations come back as text without them for now.
+- **OpenAI extras:** `count` for `openai` estimates (the token counting endpoint isn't used yet), and stored
+  conversations (`previous_response_id`) aren't used: every call sends the whole conversation.
+- **MCP extras:** the stdio transport, an OAuth login in the host API, subscriptions, and progress notifications (see [MCP servers](#mcp-servers)).
 - **Provider extras:** fields an adapter doesn't map (Ex. annotations) aren't kept on the response yet.

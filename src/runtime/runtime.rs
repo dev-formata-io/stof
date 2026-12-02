@@ -407,17 +407,18 @@ impl Runtime {
                         }
                         to_run.push(id.clone());
                     } else if let Some(error_proc) = self.errored.remove(wait_id) {
-                        // Propagate the error back to the awaiting process, so that it can optionally handle it itself
-                        if !graph.quiet { println!("{} {}{}{}{}{}\n{}", "await error".red().bold(), "(".dimmed(), waiting_proc.env.pid.as_ref().dimmed().purple(), " waiting on ".dimmed(), error_proc.env.pid.as_ref().dimmed().cyan(), ")".dimmed(), error_proc.error_report(&graph)); }
+                        // Propagate the error back to the awaiting process, so that it can optionally handle it itself.
+                        // Nothing is printed here: a caught error is handled, and one nobody catches is reported with
+                        // where it started (its frames go along).
+                        let frames = error_proc.error_frames(&graph).iter().map(|frame| format!("{}{}", frame.path, frame.place())).collect();
                         if let Some(error) = error_proc.error {
-                            waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::AwaitError(Box::new(error)))))]);
+                            waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::AwaitError(Box::new(error), frames))))]);
                         }
                         to_run.push(id.clone());
                     } else if let Some(max) = &waiting_proc.env.max_execution_time {
                         if let Some(start) = &waiting_proc.env.start_time {
                             if &start.elapsed() > max {
                                 // If the waiting process has outlived its ttl, then error
-                                if !graph.quiet { println!("{} {}{}{}{}{}", "await timeout error".red().bold(), "(".dimmed(), waiting_proc.env.pid.as_ref().dimmed().purple(), " waiting on ".dimmed(), wait_id.as_ref().dimmed().cyan(), ")".dimmed()); }
                                 waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
                                 to_run.push(id.clone());
                             }
@@ -431,7 +432,6 @@ impl Runtime {
                     if let Some(start) = &sleeping_proc.env.start_time {
                         if &start.elapsed() > max {
                             // If the sleeping process has outlived its ttl, then error
-                            if !graph.quiet { println!("{} {}{}{}", "sleep timeout error".red().bold(), "(".dimmed(), sleeping_proc.env.pid.as_ref().dimmed().purple(), ")".dimmed()); }
                             sleeping_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
                             to_run.push(id.clone());
                         }
@@ -644,17 +644,18 @@ impl Runtime {
                         }
                         to_run.push(id.clone());
                     } else if let Some(error_proc) = self.errored.remove(wait_id) {
-                        // Propagate the error back to the awaiting process, so that it can optionally handle it itself
-                        if !graph.quiet { println!("{} {}{}{}{}{}\n{}", "await error".red().bold(), "(".dimmed(), waiting_proc.env.pid.as_ref().dimmed().purple(), " waiting on ".dimmed(), error_proc.env.pid.as_ref().dimmed().cyan(), ")".dimmed(), error_proc.error_report(&graph)); }
+                        // Propagate the error back to the awaiting process, so that it can optionally handle it itself.
+                        // Nothing is printed here: a caught error is handled, and one nobody catches is reported with
+                        // where it started (its frames go along).
+                        let frames = error_proc.error_frames(&graph).iter().map(|frame| format!("{}{}", frame.path, frame.place())).collect();
                         if let Some(error) = error_proc.error {
-                            waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::AwaitError(Box::new(error)))))]);
+                            waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::AwaitError(Box::new(error), frames))))]);
                         }
                         to_run.push(id.clone());
                     } else if let Some(max) = &waiting_proc.env.max_execution_time {
                         if let Some(start) = &waiting_proc.env.start_time {
                             if &start.elapsed() > max {
                                 // If the waiting process has outlived its ttl, then error
-                                if !graph.quiet { println!("{} {}{}{}{}{}", "await timeout error".red().bold(), "(".dimmed(), waiting_proc.env.pid.as_ref().dimmed().purple(), " waiting on ".dimmed(), wait_id.as_ref().dimmed().cyan(), ")".dimmed()); }
                                 waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
                                 to_run.push(id.clone());
                             }
@@ -668,7 +669,6 @@ impl Runtime {
                     if let Some(start) = &sleeping_proc.env.start_time {
                         if &start.elapsed() > max {
                             // If the sleeping process has outlived its ttl, then error
-                            if !graph.quiet { println!("{} {}{}{}", "sleep timeout error".red().bold(), "(".dimmed(), sleeping_proc.env.pid.as_ref().dimmed().purple(), ")".dimmed()); }
                             sleeping_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
                             to_run.push(id.clone());
                         }
@@ -1925,6 +1925,33 @@ mod stop_tests {
         assert!(report.contains("1 passed; 1 failed"), "{report}");
         assert!(report.contains("unfinished") && report.contains("stuck"), "{report}");
         assert!(Runtime::test(&mut graph, None, true).is_err(), "an error when it should throw");
+    }
+
+    #[test]
+    /// A caught error from an awaited process is handled, so nothing is printed (the runtime printed an "await error"
+    /// report for each one before). One nobody catches is reported with the frames where it started.
+    fn an_awaited_error_says_where_it_started() {
+        let mut graph = Graph::default();
+        graph.parse_stof_src(r#"
+            async fn inner() -> int { throw('boom'); }
+            fn middle() -> int { await self.inner() }
+            fn caught() -> str { try { await self.inner(); } catch (e) { return e; } 'none' }
+            #[test] fn uncaught() { self.middle(); }
+        "#, None, Profile::test()).unwrap();
+        assert_eq!(Runtime::call(&mut graph, "caught", vec![]).unwrap(), Val::from("boom"));
+        match Runtime::call(&mut graph, "middle", vec![]) {
+            Err(error) => match error.inner() {
+                crate::runtime::Error::AwaitError(inner, frames) => {
+                    assert_eq!(inner.message(), "boom");
+                    assert!(frames[0].starts_with("root.inner (2:"), "innermost first: {frames:?}");
+                },
+                other => panic!("{other:?}"),
+            },
+            Ok(value) => panic!("{value:?}"),
+        }
+        graph.quiet = true;
+        let report = Runtime::test(&mut graph, None, false).unwrap();
+        assert!(report.contains("in the awaited call:") && report.contains("root.inner"), "{report}");
     }
 
     #[test]

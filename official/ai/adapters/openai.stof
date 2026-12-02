@@ -1,0 +1,344 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+#[type]
+#[extends('OpenAIChatAdapter')]
+/**
+ * OpenAI's Responses API. Its name in `<Ai>.adapters` is 'openai' (a provider with `'adapter': 'openai'`). It extends
+ * the Chat Completions adapter for what the two share: errors, tool call arguments, and tool result text.
+ *
+ * It's stateless: `store` is false, so OpenAI keeps nothing, and every call sends the whole conversation. Reasoning
+ * comes back encrypted (`include: ['reasoning.encrypted_content']`) as a native part (format 'openai', the whole
+ * reasoning item), and goes back with the next call in the same place, as the API requires. Its summary (when the
+ * request's options ask for one, Ex. `{'reasoning': {'summary': 'auto'}}`) is a thinking part, to read. An
+ * assistant text part keeps the message's `phase` (commentary or final_answer), and a tool call part the item's id
+ * (`item_id`), so both go back as they came. Output items it doesn't translate (Ex. a built-in tool's call) are
+ * native parts, sent back unchanged.
+ *
+ * Provider config it reads: `url` (default https://api.openai.com/v1), `key` (a key's name, sent as a bearer token),
+ * `headers`, `options` (fields added to every body, Ex. `reasoning`), and `store` (true to have OpenAI keep responses;
+ * then reasoning isn't sent back). A request's `stop` has no place in this API and isn't sent.
+ */
+OpenAIResponsesAdapter: {
+    /*****************************************************************************
+     * Requests.
+     *****************************************************************************/
+
+    /**
+     * The HTTP request for a call: url, method, headers, body (JSON), and bearer.
+     */
+    fn request(ctx: obj, stream: bool) -> map {
+        const req = ctx.request;
+        const provider = ctx.provider;
+        const store = provider.get('store') == true;
+        const body = {'model': ctx.model, 'input': self.input(req), 'store': store};
+        if (!store) body.insert('include', ['reasoning.encrypted_content']);
+        if (req.system != null) body.insert('instructions', <Ai>.text_of(req.system));
+        if (req.tools.len() > 0) {
+            const tools = [];
+            for (const tool in req.tools) {
+                tools.push_back({'type': 'function', 'name': tool.get('name'), 'description': tool.get('description') ?? '', 'parameters': tool.get('schema') ?? {'type': 'object', 'properties': map()}});
+            }
+            body.insert('tools', tools);
+            if (req.tool_choice != null) body.insert('tool_choice', self.tool_choice(req.tool_choice));
+            if (req.parallel == false) body.insert('parallel_tool_calls', false);
+        }
+        if (req.max_tokens != null) body.insert('max_output_tokens', req.max_tokens);
+        if (req.temperature != null) body.insert('temperature', req.temperature);
+        if (req.top_p != null) body.insert('top_p', req.top_p);
+        if (stream) body.insert('stream', true);
+        for (const (key, value) in <Ai>.plain_fields(provider.get('options'))) body.insert(key, value);
+        for (const (key, value) in req.options) body.insert(key, value);
+
+        const headers = {'content-type': 'application/json'};
+        for (const (key, value) in <Ai>.plain_fields(provider.get('headers'))) headers.insert(key, value);
+        let url = provider.get('url') ?? 'https://api.openai.com/v1';
+        if (url.ends_with('/')) url = url.substring(0, url.len() - 1);
+        const key = provider.get('key');
+        {
+            'url': url + '/responses',
+            'method': 'post',
+            'headers': headers,
+            'body': <Ai>.json(body),
+            'bearer': key == null ? null : Http::secret(key),
+        }
+    }
+
+    /**
+     * The request's messages as input items: messages, function_call_output items for tool results (before the rest
+     * of their message), and an assistant message's parts in their order (messages by phase, function calls, and
+     * native items). Thinking parts are summaries, so they aren't sent: the reasoning goes back as its native item.
+     */
+    fn input(req: obj) -> list {
+        const out = [];
+        for (const message in req.messages) {
+            const role = message.get('role');
+            const content = message.get('content');
+            if (role == 'assistant') {
+                for (const item in self.assistant_items(content)) out.push_back(item);
+                continue;
+            }
+            const sender = role == 'tool' ? 'user' : role;
+            if (typeof content != 'list') {
+                out.push_back({'role': sender, 'content': <Ai>.text_of(content)});
+                continue;
+            }
+            const parts = [];
+            for (const part in content) {
+                const type = typeof part == 'str' ? 'text' : part.get('type');
+                if (type == 'tool_result') {
+                    out.push_back({'type': 'function_call_output', 'call_id': part.get('id'), 'output': self.result_text(part)});
+                } else if (type == 'text') {
+                    parts.push_back({'type': 'input_text', 'text': typeof part == 'str' ? part : part.get('text')});
+                } else if (type == 'image') {
+                    parts.push_back({'type': 'input_image', 'image_url': part.get('url') ?? `data:${part.get('media')};base64,${part.get('data')}`});
+                }
+            }
+            if (parts.len() > 0) out.push_back({'role': sender, 'content': parts});
+        }
+        out
+    }
+
+    /**
+     * An assistant message's parts as output items, in order: text parts (one message per run of the same phase),
+     * tool calls as function_call items, and native parts with the format 'openai' as they are.
+     */
+    fn assistant_items(content: unknown) -> list {
+        if (typeof content != 'list') return [{'role': 'assistant', 'content': <Ai>.text_of(content)}];
+        const out = [];
+        let texts = [];
+        let phase = null;
+        for (const part in content) {
+            const type = typeof part == 'str' ? 'text' : part.get('type');
+            const part_phase = typeof part == 'str' ? null : part.get('phase');
+            if (type != 'text' || part_phase != phase) {
+                if (texts.len() > 0) out.push_back(self.output_message(texts, phase));
+                texts = [];
+            }
+            if (type == 'text') {
+                texts.push_back(typeof part == 'str' ? part : part.get('text'));
+                phase = part_phase;
+            } else if (type == 'tool_call') {
+                const item = {'type': 'function_call', 'call_id': part.get('id'), 'name': part.get('name'), 'arguments': <Ai>.json(part.get('args') ?? map())};
+                if (part.get('item_id') != null) item.insert('id', part.get('item_id'));
+                out.push_back(item);
+            } else if (type == 'native' && part.get('format') == 'openai') {
+                out.push_back(<Ai>.plain(part.get('data')));
+            }
+        }
+        if (texts.len() > 0) out.push_back(self.output_message(texts, phase));
+        out
+    }
+
+    /**
+     * An assistant output message from texts, with its phase (when it has one).
+     */
+    fn output_message(texts: list, phase: unknown) -> map {
+        const message = {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': texts.join('')}]};
+        if (phase != null) message.insert('phase', phase);
+        message
+    }
+
+    /**
+     * tool_choice: 'auto', 'none', 'required' (or 'any'), or a tool's name.
+     */
+    fn tool_choice(choice: str) -> unknown {
+        if (choice == 'auto' || choice == 'none' || choice == 'required') return choice;
+        if (choice == 'any') return 'required';
+        {'type': 'function', 'name': choice}
+    }
+
+
+    /*****************************************************************************
+     * Responses.
+     *****************************************************************************/
+
+    /**
+     * A whole (not streamed) response's events.
+     */
+    fn response(ctx: obj, text: str) -> list {
+        const json = <Ai>.parse_json(text);
+        if (json == null || json.len() < 1) return [{'type': 'error', 'error': <Ai>.failure('server', "the response wasn't JSON", true)}];
+        if (json.get('status') == 'failed' || (json.get('error') != null && json.get('output') == null)) {
+            return [{'type': 'error', 'error': self.error_of(200, json.get('error'), text)}];
+        }
+        const events = [{'type': 'start', 'id': json.get('id'), 'model': json.get('model')}];
+        let calls = false;
+        for (const item in json.get('output') ?? []) {
+            const type = item.get('type');
+            if (type == 'message') {
+                const phase = item.get('phase');
+                for (const piece in item.get('content') ?? []) {
+                    const kind = piece.get('type');
+                    const said = kind == 'output_text' ? piece.get('text') : kind == 'refusal' ? piece.get('refusal') : null;
+                    if (typeof said == 'str' && said != '') events.push_back({'type': 'text', 'text': said, 'phase': phase});
+                }
+            } else if (type == 'function_call') {
+                calls = true;
+                events.push_back(self.call_event(item));
+            } else {
+                if (type == 'reasoning') {
+                    const summary = self.summary(item);
+                    if (summary != '') events.push_back({'type': 'thinking', 'text': summary});
+                }
+                events.push_back(self.native(item));
+            }
+        }
+        if (json.get('usage') != null) events.push_back({'type': 'usage', 'usage': self.usage(json.get('usage'))});
+        events.push_back({'type': 'stop', 'stop': self.stop_of(json, calls)});
+        events
+    }
+
+    /**
+     * A streamed event's events (`sse` is null once the body ended). `ctx.state` keeps what spans events: whether
+     * it started, the output items being built (by item id: a message's phase, a function call's id, name, and
+     * arguments), whether there were calls, and whether it stopped.
+     */
+    fn event(ctx: obj, sse: unknown) -> list {
+        const state = ctx.state;
+        if (state.get('items') == null) state.insert('items', map());
+        if (state.get('stopped') == true) return [];
+        if (sse == null) {
+            state.insert('stopped', true);
+            return [{'type': 'error', 'error': <Ai>.failure('network', 'the stream ended before the model finished', true)}];
+        }
+        const data = <Ai>.parse_json(sse.get('data') ?? '');
+        if (data == null || data.len() < 1) return []; // not JSON (Ex. a keep-alive): nothing to take from it
+        const type = data.get('type') ?? sse.get('event');
+        const items = state.get('items');
+        if (type == 'error') {
+            state.insert('stopped', true);
+            return [{'type': 'error', 'error': self.error_of(200, {'code': data.get('code'), 'message': data.get('message')}, sse.get('data'))}];
+        }
+        if (type == 'response.created' || type == 'response.in_progress' || type == 'response.queued') {
+            if (state.get('started') == true) return [];
+            state.insert('started', true);
+            const response = data.get('response');
+            return [{'type': 'start', 'id': response?.get('id'), 'model': response?.get('model')}];
+        }
+        if (type == 'response.output_item.added') {
+            const item = data.get('item') ?? map();
+            if (item.get('type') == 'message') items.insert(item.get('id'), {'phase': item.get('phase')});
+            if (item.get('type') == 'function_call') {
+                items.insert(item.get('id'), {'call_id': item.get('call_id'), 'name': item.get('name')});
+                return [{'type': 'tool_call_start', 'id': item.get('call_id'), 'name': item.get('name')}];
+            }
+            return [];
+        }
+        if (type == 'response.output_text.delta' || type == 'response.refusal.delta') {
+            const delta = data.get('delta');
+            if (typeof delta != 'str' || delta == '') return [];
+            return [{'type': 'text', 'text': delta, 'phase': items.get(data.get('item_id'))?.get('phase')}];
+        }
+        if (type == 'response.reasoning_summary_text.delta' || type == 'response.reasoning_text.delta') {
+            const delta = data.get('delta');
+            return typeof delta == 'str' && delta != '' ? [{'type': 'thinking', 'text': delta}] : [];
+        }
+        if (type == 'response.reasoning_summary_part.added') {
+            return (data.get('summary_index') ?? 0) > 0 ? [{'type': 'thinking', 'text': '\n\n'}] : [];
+        }
+        if (type == 'response.function_call_arguments.delta') {
+            const delta = data.get('delta');
+            const call = items.get(data.get('item_id'));
+            if (typeof delta != 'str' || delta == '' || call == null) return [];
+            return [{'type': 'tool_call_args', 'id': call.get('call_id'), 'delta': delta}];
+        }
+        if (type == 'response.output_item.done') {
+            const item = data.get('item') ?? map();
+            const kind = item.get('type');
+            if (kind == 'message') return [];
+            if (kind == 'function_call') {
+                state.insert('calls', true);
+                return [self.call_event(item)];
+            }
+            return [self.native(item)];
+        }
+        if (type == 'response.completed' || type == 'response.incomplete') {
+            state.insert('stopped', true);
+            const response = data.get('response') ?? map();
+            const events = [];
+            if (response.get('usage') != null) events.push_back({'type': 'usage', 'usage': self.usage(response.get('usage'))});
+            events.push_back({'type': 'stop', 'stop': self.stop_of(response, state.get('calls') == true)});
+            return events;
+        }
+        if (type == 'response.failed') {
+            state.insert('stopped', true);
+            return [{'type': 'error', 'error': self.error_of(200, data.get('response')?.get('error'), sse.get('data'))}];
+        }
+        []
+    }
+
+    /**
+     * A function_call item as a complete tool_call event, with the item's id.
+     */
+    fn call_event(item: map) -> map {
+        const event = self.tool_call(item.get('call_id'), item.get('name'), item.get('arguments') ?? '');
+        event.insert('item_id', item.get('id'));
+        event
+    }
+
+    /**
+     * An output item this adapter doesn't translate, as a native part (sent back as it is).
+     */
+    fn native(item: map) -> map {
+        {'type': 'part', 'part': {'type': 'native', 'format': 'openai', 'data': item}}
+    }
+
+    /**
+     * A reasoning item's summary as text (its parts, a blank line between them).
+     */
+    fn summary(item: map) -> str {
+        const texts = [];
+        for (const piece in item.get('summary') ?? []) {
+            if (typeof piece.get('text') == 'str') texts.push_back(piece.get('text'));
+        }
+        texts.join('\n\n')
+    }
+
+    /**
+     * Responses usage as common usage: `input_tokens` includes cached tokens (and cache writes), so `input` is the
+     * rest.
+     */
+    fn usage(usage: unknown) -> map {
+        const details = usage.get('input_tokens_details');
+        const cached = details?.get('cached_tokens') ?? 0;
+        const written = details?.get('cache_write_tokens') ?? 0;
+        let input = (usage.get('input_tokens') ?? 0) - cached - written;
+        if (input < 0) input = 0;
+        {
+            'input': input,
+            'output': usage.get('output_tokens') ?? 0,
+            'cache_read': cached,
+            'cache_write': written,
+            'reasoning': usage.get('output_tokens_details')?.get('reasoning_tokens') ?? 0,
+        }
+    }
+
+    /**
+     * A response's stop: max_tokens or filter when it's incomplete for that reason, tool_use when it called tools,
+     * and end otherwise (any other incomplete reason passes through).
+     */
+    fn stop_of(response: unknown, calls: bool) -> str {
+        if (response.get('status') == 'incomplete') {
+            const reason = response.get('incomplete_details')?.get('reason');
+            if (reason == 'max_output_tokens') return 'max_tokens';
+            if (reason == 'content_filter') return 'filter';
+            if (reason != null) return reason;
+        }
+        calls ? 'tool_use' : 'end'
+    }
+}

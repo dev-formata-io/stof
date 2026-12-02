@@ -441,7 +441,9 @@ pub enum Error {
     /*****************************************************************************
      * Await Errors.
      *****************************************************************************/
-    AwaitError(Box<Self>),
+    /// An awaited process failed: its error, and where it failed (its frames, innermost first, Ex. "root.load
+    /// (main.stof:4:9)"), so an error nobody catches still says where it started.
+    AwaitError(Box<Self>, Vec<String>),
     /// An await on a promise that can't resolve: one already awaited (a promise gives its result to one await), or
     /// one from another call (its process is gone).
     PromiseLost,
@@ -618,7 +620,7 @@ impl Error {
             Self::Thrown(val) => val.clone(),
             Self::ParseError(_) => Val::Str(self.to_string().into()),
             Self::Located(error, _) => error.catch_value(),
-            Self::AwaitError(error) => error.catch_value(),
+            Self::AwaitError(error, _) => error.catch_value(),
             Self::FuncArgsInfo(_) => Val::Str("FuncArgs".into()),
             _ => Val::Str(format!("{:?}", self).into()),
         }
@@ -698,7 +700,7 @@ impl Error {
             Self::Mod => "cannot take the remainder of these values (incompatible types)".into(),
             Self::AND | Self::OR | Self::XOR | Self::SHL | Self::SHR => format!("invalid operands for the bitwise {} operator", self.code()),
 
-            Self::AwaitError(error) => format!("awaited process failed: {}", error.message()),
+            Self::AwaitError(error, _) => format!("awaited process failed: {}", error.message()),
             Self::PromiseLost => "this promise can't resolve: it was already awaited (a promise gives its result to one await), or it's from another call".into(),
             Self::Custom(message) => message.to_string(),
             Self::NullArithmetic(message) => message.clone(),

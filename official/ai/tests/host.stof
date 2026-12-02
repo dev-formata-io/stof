@@ -1,0 +1,174 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+// Tests of what hosts use: requests given as maps (JSON from a host), and adapters that stream a call's events
+// themselves (send gives true, then next and close), which the host adapter is built on. tests/js/check.mjs runs the
+// host adapter itself through doc.aiProvider.
+
+#[type]
+#[extends('AiAdapter')]
+/// An adapter that streams each call's events itself, from a script: one list of batches per call (a batch is a list
+/// of events, one event, or 'throw'). It counts the calls it closed.
+StreamingAdapter: {
+    list script: []
+    int closed: 0
+
+    async fn send(ctx: obj, stream: bool) -> unknown {
+        ctx.state.insert('batches', self.script.pop_front() ?? []);
+        true
+    }
+
+    async fn next(ctx: obj) -> unknown {
+        const batches = ctx.state.get('batches');
+        if (batches.len() < 1) return null;
+        const batch = batches.pop_front();
+        if (batch == 'throw') throw('the host lost its connection');
+        batch
+    }
+
+    fn close(ctx: obj) { self.closed += 1; }
+}
+
+Ai HostTests: {
+    retry_delay: 1ms
+
+    /// The events of a short answer, one batch each.
+    fn answer(text: str) -> list {
+        [
+            {'type': 'start', 'id': 'h1', 'model': 'host-model'},
+            [{'type': 'text', 'text': text.substring(0, 3)}, {'type': 'text', 'text': text.substring(3)}],
+            {'type': 'usage', 'usage': {'input': 9, 'output': 4}},
+            {'type': 'stop', 'stop': 'end'},
+        ]
+    }
+
+    watcher: {
+        #[ai-event]
+        fn seen(ctx: obj, event: map) { ctx.request.meta.get('seen').push_back(event.get('type')); }
+
+        #[ai-error]
+        fn failed(ctx: obj) { ctx.request.meta.get('seen').push_back('error:' + ctx.error.get('kind')); }
+    }
+
+    #[test]
+    fn an_adapter_that_streams_events_itself() {
+        const adapter = new StreamingAdapter {} on self;
+        adapter.script = [self.answer('Hello there.')];
+        self.provider('hs-stream', {'adapter': adapter});
+        const seen = [];
+        using request = new { model: 'hs-stream/m', messages: [new { role: 'user', content: 'hi' }], meta: {'seen': seen} };
+        const response = await self.chat(request, self.watcher);
+        assert_eq([response.text, response.id, response.model, response.stop], ['Hello there.', 'h1', 'host-model', 'end']);
+        assert_eq(response.usage.get('input'), 9);
+        assert_eq(seen, ['start', 'text', 'text', 'usage', 'stop'], 'each event as it came');
+        assert_eq(adapter.closed, 1, 'closed once the call is over');
+        drop(adapter);
+    }
+
+    #[test]
+    fn closing_a_call_closes_the_adapters_stream() {
+        const adapter = new StreamingAdapter {} on self;
+        adapter.script = [self.answer('Hello there.')];
+        self.provider('hs-close', {'adapter': adapter});
+        const seen = [];
+        using request = new { model: 'hs-close/m', messages: [], meta: {'seen': seen} };
+        const call = await self.stream(request, self.watcher);
+        assert_eq((await self.next(call)).get('type'), 'start');
+        assert(await self.close(call));
+        assert_eq(adapter.closed, 1);
+        assert_eq(seen.back(), 'error:cancelled');
+        drop(adapter);
+    }
+
+    #[test]
+    fn a_failed_opening_is_tried_again() {
+        const adapter = new StreamingAdapter {} on self;
+        adapter.script = [
+            [{'type': 'error', 'error': {'kind': 'overloaded', 'message': 'busy', 'retry': true}}],
+            [{'type': 'error', 'error': {'kind': 'network', 'message': 'connection reset', 'retry': true}}],
+            self.answer('Third time.'),
+            ['throw'],
+        ];
+        self.provider('hs-retry', {'adapter': adapter});
+        using request = new { model: 'hs-retry/m', messages: [], retries: 2 };
+        const call = await self.stream(request);
+        let text = '';
+        loop {
+            const event = await self.next(call);
+            if (event == null) break;
+            if (event.get('type') == 'text') text += event.get('text');
+        }
+        assert_eq(text, 'Third time.');
+        assert_eq(call.attempts.map((e: map): str => e.get('kind')), ['overloaded', 'network'], 'an error first is a failed opening');
+
+        // a thrown error says nothing about trying again: it isn't
+        let error = null;
+        try await self.chat(request);
+        catch (e: map) error = e;
+        assert_eq([error.get('kind'), error.get('message'), error.get('retry')], ['server', 'the host lost its connection', false]);
+        assert_eq(adapter.script.len(), 0);
+        drop(adapter);
+    }
+
+    #[test]
+    fn an_adapter_that_stops_without_a_stop() {
+        const adapter = new StreamingAdapter {} on self;
+        adapter.script = [[{'type': 'start', 'id': 'x', 'model': 'm'}, {'type': 'text', 'text': 'cut'}]];
+        self.provider('hs-cut', {'adapter': adapter});
+        using request = new { model: 'hs-cut/m', messages: [], retries: 0 };
+        let error = null;
+        try await self.chat(request);
+        catch (e: map) error = e;
+        assert_eq([error.get('kind'), error.get('retry')], ['network', true], 'the response ended before the model finished');
+        drop(adapter);
+    }
+
+    kit: {
+        #[tool({'description': 'Add two numbers'})]
+        fn add(a: int, b: int) -> int { a + b }
+    }
+
+    #[test]
+    fn requests_as_maps() {
+        self.provider('hs-map', {'adapter': 'mock', 'script': [
+            {'text': 'Hi!', 'usage': {'input': 5, 'output': 2}},
+            {'tool_calls': [{'id': 'c1', 'name': 'add', 'args': {'a': 2, 'b': 3}}]},
+            {'text': 'It is 5.'},
+        ]});
+        const response = await self.chat({'model': 'hs-map/m', 'messages': [{'role': 'user', 'content': 'hello'}]});
+        assert_eq(typeof response, 'map', 'a map in, a map out');
+        assert_eq([response.get('text'), response.get('stop'), response.get('usage').get('input')], ['Hi!', 'end', 5]);
+        assert_eq(response.get('message'), {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Hi!'}]});
+
+        const run = await self.agent({'model': 'hs-map/m', 'messages': [{'role': 'user', 'content': '2 + 3?'}]}, self.kit);
+        assert_eq(typeof run, 'map');
+        assert_eq([run.get('text'), run.get('turns'), run.get('stop')], ['It is 5.', 2, 'end']);
+        assert_eq(run.get('messages').len(), 4);
+        assert_eq(run.get('messages')[2].get('content')[0].get('content'), '5');
+
+        assert(await self.count({'model': 'hs-map/m', 'messages': [{'role': 'user', 'content': 'how many tokens is this?'}]}) > 0);
+    }
+
+    #[test]
+    fn a_map_request_that_fails() {
+        self.provider('hs-map-fail', {'adapter': 'mock', 'script': [{'error': {'kind': 'auth', 'message': 'bad key', 'retry': false}}]});
+        let error = null;
+        try await self.chat({'model': 'hs-map-fail/m', 'messages': []});
+        catch (e: map) error = e;
+        assert_eq([error.get('kind'), error.get('message')], ['auth', 'bad key']);
+    }
+}

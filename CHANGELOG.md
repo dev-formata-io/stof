@@ -44,11 +44,55 @@ repository's `pkg.stof` imports it, so `stof test` here runs their tests with St
   a failing hook ends it, and nothing is tried again once an event reached a hook. Each try is a whole call with its
   own hooks (`ctx.attempt`, `ctx.attempts`, `ctx.tried`, and a `retry` event), and an agent run keeps the model that
   answered (`run.model`).
-- **Parts and events for every adapter:** thinking parts keep a `signature` (event `thinking_signature`), and an
-  adapter can give a whole part (event `part`), Ex. a `native` one.
+- **MCP servers:** `McpServer` (in `mcp.stof`) is a client for remote MCP servers over Streamable HTTP. `tools()`
+  gives the server's tools for a request (`prefix` keeps two servers' names apart), and a tool call in `chat` or
+  `agent` runs on the server through the approve and result hooks; `call`, `resources`, `templates`, `read`,
+  `prompts`, `prompt` (as request messages), `discover`, and `request` for anything else. It speaks 2026-07-28
+  (stateless, `_meta` and the `Mcp-Method`/`Mcp-Name` headers on every request, JSON or SSE answers), mirrors
+  `x-mcp-header` parameters as `Mcp-Param-*` headers (base64 when needed; tools with invalid annotations are left out,
+  in `rejected`; a header mismatch reads the tool again once), and falls back to the `initialize` handshake and its
+  session for 2025-11-25 back to 2025-03-26 servers. The key is a host secret sent as a bearer token, and a refusal
+  (401, or 403 for missing scopes) carries what a host needs to run an OAuth login: `challenge` (the WWW-Authenticate
+  Bearer parameters: `resource_metadata`, `scope`, `error`) and `resource` (the server's URL). Not yet: stdio, the
+  OAuth login itself (a host API), subscriptions, and progress notifications.
+- **`openai`** (`OpenAIResponsesAdapter`, OpenAI's Responses API): stateless (`store: false`, the whole conversation
+  each call), with encrypted reasoning kept as a native part holding the reasoning item and sent back in place, its
+  summary as a thinking part, each message's `phase` kept on its text parts and sent back, and a tool call's item id
+  (`item_id`) kept and sent back. Flat function tools, `instructions`, `max_output_tokens`, usage with cached input and
+  cache writes, refusals as text, built-in tools' items as native parts, and errors from the HTTP status, an `error`
+  event, or a failed response. A provider's `store: true` lets OpenAI keep responses instead.
+- **Hosts:** `chat`, `agent`, and `count` take the request as a map (JSON from a host) and give the response or run
+  back as a map, dropping everything the call made, so `await doc.call('ai.chat', {...})` works from any host
+  (`toPlain`, new in the TypeScript SDK, turns Stof's `Map`s into plain objects). Providers the host runs:
+  `doc.aiProvider(name, provider)` in TypeScript (an async generator, or any iterable, of common events) and
+  `doc.ai_provider(name, provider)` in Python (a generator or any iterable) give the document the `AiHost` library
+  (`open`, `next`, `close`), which the new `host` adapter (`HostAdapter`) calls, streamed: hooks, tools, retries,
+  fallback, and agents work with them as with any other provider, and a call that ends early closes the host's
+  generator. Any adapter can stream a call's events itself the same way: `send` gives true, then `next(ctx)` gives
+  events and `close(ctx)` stops it. `official/ai/live/anthropic.ts` checks the package against Anthropic's API from a
+  TypeScript host with a real key.
+- **Parts and events for every adapter:** thinking parts keep a `signature` (event `thinking_signature`), an
+  adapter can give a whole part (event `part`), Ex. a `native` one, text parts keep a message's `phase` (a new phase
+  starts a new part), and tool call parts the provider's `item_id`.
 - **Tests:** each test file is an Ai of its own. `tests/ai.rs` runs them (also one at a time, failing any that leaves
   objects behind), checks that the prod profile leaves the tests out, and makes calls over HTTP to a local server
-  playing recorded Chat Completions responses (`--features http`).
+  playing recorded Chat Completions and Anthropic responses and MCP servers, modern and legacy (`--features http`).
+
+### Caught errors stay quiet
+
+The runtime printed an "await error" report each time an awaited process failed, and a timeout report each time an
+await or sleep ran out of time, even when the code caught the error: retries, fallbacks, and any `try` around an
+`await` printed noise. Nothing is printed there now. An error nobody catches is reported as before, and its report
+now says where it started: an awaited process's frames follow the caller's, under "in the awaited call:".
+
+- **Rust:** `Error::AwaitError` carries the awaited process's frames: `AwaitError(Box<Error>, Vec<String>)`.
+- Test: `runtime::stop_tests` (`an_awaited_error_says_where_it_started`).
+
+### TypeScript SDK: doc.ts in three files
+
+`web/doc.ts` keeps the document (`StofDoc`); the Http library it gives documents (fetch, streams, keys, and the host
+checks) is in `web/http.ts`, and the AI host providers (`aiProvider`) and `toPlain` in `web/ai.ts`. Nothing about the
+API changed: `doc.js` exports the same names.
 
 ### `Std::random`
 

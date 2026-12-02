@@ -64,9 +64,24 @@ AiAdapter: {
 
     /**
      * The call's events, for an adapter that answers without HTTP (Ex. the mock adapter, or a provider a host
-     * bridges), or null to send the call over HTTP with request().
+     * bridges): a list of all of them, true when it streams them (Ai then asks `next(ctx)` for them), or null to send
+     * the call over HTTP with request().
      */
     async fn send(ctx: obj, stream: bool) -> unknown {
         null
     }
+
+    /**
+     * The next events of a call this adapter streams itself (`send` gave true): a list (or one event), or null once
+     * it's done. An error is an error event (or a thrown error map).
+     */
+    async fn next(ctx: obj) -> unknown {
+        throw(`${typename self} has no next(): an adapter whose send() gives true streams the call's events with next()`);
+    }
+
+    /**
+     * Stop a call this adapter streams itself, when the call ends before its events did (Ex. it was closed or
+     * cancelled, or it failed).
+     */
+    fn close(ctx: obj) {}
 }

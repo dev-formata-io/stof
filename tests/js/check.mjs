@@ -24,7 +24,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.resolve(process.argv[2] ?? path.join(here, '../../web/dist'));
-const { StofDoc, initStof } = await import(pathToFileURL(path.join(dist, 'doc.js')).href);
+const { StofDoc, initStof, toPlain } = await import(pathToFileURL(path.join(dist, 'doc.js')).href);
 await initStof();
 
 let failed = 0;
@@ -533,6 +533,74 @@ await check('ai: request timeouts and idle keep their units (500ms is half a sec
     assert(res === 'timed out' && Date.now() - start < 700, `${res} after ${Date.now() - start}ms`);
 });
 streamServer.close();
+
+await check('ai: doc.aiProvider gives the AiHost library: open, next, close (the package\'s host adapter)', async () => {
+    const doc = await StofDoc.new(`
+        fn run(name: str) -> list {
+            const handle = await AiHost::open(name, {'provider': name, 'model': 'm', 'stream': true, 'request': {'messages': [{'role': 'user', 'content': 'hi'}], 'options': map()}});
+            const events = [];
+            loop {
+                const event = await AiHost::next(handle);
+                if (event == null) break;
+                events.push_back(event);
+            }
+            events
+        }
+        fn first(name: str) -> unknown {
+            const handle = await AiHost::open(name, {'model': 'm'});
+            const event = await AiHost::next(handle);
+            [event.get('type'), AiHost::close(handle), AiHost::close(handle)]
+        }
+        fn leave_open(name: str) -> str {
+            const handle = await AiHost::open(name, {'model': 'm'});
+            await AiHost::next(handle);
+            'left open'
+        }
+        fn failing(name: str) -> str {
+            try {
+                const handle = await AiHost::open(name, {'model': 'm'});
+                await AiHost::next(handle);
+                await AiHost::next(handle);
+            } catch (e, message) {
+                return message;
+            }
+            'no error'
+        }`);
+    doc.quiet();
+    let seen = null;
+    let finished = 0;
+    doc.aiProvider('gen', async function* (call) {
+        seen = call;
+        try {
+            yield { type: 'start', id: 'r1', model: call.model };
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            yield { type: 'text', text: 'hel' };
+            yield { type: 'text', text: 'lo' };
+            yield { type: 'usage', usage: { input: 3, output: 2 } };
+            yield { type: 'stop', stop: 'end' };
+        } finally {
+            finished += 1;
+        }
+    });
+    doc.aiProvider('list', (call) => [{ type: 'start', id: 'r2', model: call.model }, { type: 'stop', stop: 'end' }]);
+    doc.aiProvider('broken', async function* () { yield { type: 'start' }; throw new Error('SDK exploded'); });
+
+    const events = toPlain(await doc.call('run', 'gen'));
+    assert(JSON.stringify(events.map((e) => e.type)) === '["start","text","text","usage","stop"]', JSON.stringify(events));
+    assert(events[3].usage.input === 3, 'nested values');
+    assert(!(seen instanceof Map) && seen.request.messages[0].content === 'hi', 'the provider gets plain objects');
+    assert(finished === 1, 'the generator finished');
+    assert((await doc.call('run', 'list')).length === 2, 'a list (any iterable) works too');
+
+    const first = await doc.call('first', 'gen');
+    assert(JSON.stringify(first) === '["start",true,false]', `close stops it once: ${JSON.stringify(first)}`);
+    assert(finished === 2, 'closing ran the generator\'s finally');
+    assert(await doc.call('leave_open', 'gen') === 'left open');
+    assert(finished === 3, 'a call\'s open provider calls close when it\'s over');
+
+    assert((await doc.call('failing', 'broken')).includes('SDK exploded'), 'a thrown error reaches the document');
+    assert((await doc.call('failing', 'nobody')).includes("there's no AI provider named 'nobody'"), 'an unknown provider');
+});
 
 await check('crash: the call fails, the process lives, the document says it crashed, others work', async () => {
     const doc = await StofDoc.new(doubling);

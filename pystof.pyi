@@ -16,7 +16,7 @@
 
 """Stof for Python (`pip install stof`): data that carries its own logic, run sandboxed in your process."""
 
-from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Union
 
 Profile = Literal['prod', 'test', 'prod_docs', 'untrusted', 'docs']
 Message = Union[str, bytes]
@@ -83,6 +83,15 @@ class Doc:
         Add a Python function as a library function: `doc.lib('App', 'total', fn)` is `App.total(..)` (or
         `App::total(..)`) in Stof. It belongs to this document, and runs with the GIL on the thread making the call;
         it can't call back into the document that called it (that raises), but it can call other documents.
+        """
+
+    def ai_provider(self, name: str, provider: Callable[[Dict[str, Any]], Iterable[Dict[str, Any]]]) -> None:
+        """
+        Add a model provider that runs in Python, for the @formata/ai package: a provider with `'adapter': 'host'`
+        (and `'host': name`, or the same name) calls it. `provider` takes the call (a dict: `provider`, `model`,
+        `stream`, and `request`, the request as the hooks left it) and gives its events in the common format: a list,
+        or any iterable (Ex. a generator yielding them as they arrive). An exception is an error of the kind 'server';
+        give an error event (`{'type': 'error', 'error': {'kind': .., 'message': .., 'retry': ..}}`) to say more.
         """
 
     # Access (everything is off by default)

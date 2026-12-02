@@ -420,6 +420,63 @@ def gates():
     assert "Host library isn't one it may use" in message, message
     assert doc.sealed('tool')['confined'][0]['calls'] == ['root.link.request']
 
+def ai_providers():
+    doc = Doc()
+    doc.parse('''
+        fn run(name: str) -> list {
+            const handle = await AiHost::open(name, {'provider': name, 'model': 'm', 'stream': true, 'request': {'messages': [{'role': 'user', 'content': 'hi'}]}});
+            const events = [];
+            loop {
+                const event = await AiHost::next(handle);
+                if (event == null) break;
+                events.push_back(event);
+            }
+            events
+        }
+        fn first(name: str) -> list {
+            const handle = await AiHost::open(name, {'model': 'm'});
+            const event = await AiHost::next(handle);
+            [event.get('type'), AiHost::close(handle), AiHost::close(handle)]
+        }
+        fn failing(name: str) -> str {
+            try {
+                const handle = await AiHost::open(name, {'model': 'm'});
+                await AiHost::next(handle);
+                await AiHost::next(handle);
+            } catch (e, message) {
+                return message;
+            }
+            'no error'
+        }''')
+    doc.quiet()
+    seen = []
+    finished = []
+    def gen(call):
+        seen.append(call)
+        try:
+            yield {'type': 'start', 'id': 'r1', 'model': call['model']}
+            yield {'type': 'text', 'text': 'hello'}
+            yield {'type': 'usage', 'usage': {'input': 3, 'output': 2}}
+            yield {'type': 'stop', 'stop': 'end'}
+        finally:
+            finished.append(True)
+    def broken(call):
+        yield {'type': 'start'}
+        raise RuntimeError('SDK exploded')
+    doc.ai_provider('gen', gen)
+    doc.ai_provider('list', lambda call: [{'type': 'start'}, {'type': 'stop', 'stop': 'end'}])
+    doc.ai_provider('broken', broken)
+    events = doc.call('run', ['gen'])
+    assert [event['type'] for event in events] == ['start', 'text', 'usage', 'stop'], events
+    assert events[2]['usage']['input'] == 3
+    assert seen[0]['request']['messages'][0]['content'] == 'hi', 'the provider gets dicts'
+    assert finished == [True], 'the generator finished'
+    assert len(doc.call('run', ['list'])) == 2, 'a list (any iterable) works too'
+    assert doc.call('first', ['gen']) == ['start', True, False], 'close stops it once'
+    assert len(finished) == 2, "closing ran the generator's finally"
+    assert 'SDK exploded' in doc.call('failing', ['broken'])
+    assert "there's no AI provider named 'nobody'" in doc.call('failing', ['nobody'])
+
 def keys():
     secret = Doc.generate_key(); public = Doc.public_key(secret)
     assert secret != Doc.generate_key()
@@ -434,7 +491,7 @@ def keys():
     assert doc.call('check', [order, public, signature]) is True
 
 for name, fn in [('empty document', empty_document), ('calls', calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('values', values), ('memory limit', memory_limit),
-                 ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts)]:
+                 ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers)]:
     check(name, fn)
 print(f'{failed} failed' if failed else 'all ok')
 raise SystemExit(1 if failed else 0)

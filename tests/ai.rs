@@ -102,6 +102,11 @@ mod over_http {
             Self { status, content_type, body, headers: "" }
         }
 
+        /// A reply with a body written here.
+        fn text(status: u16, content_type: &'static str, body: &str) -> Self {
+            Self { status, content_type, body: body.as_bytes().to_vec(), headers: "" }
+        }
+
         /// The reply with more headers (each line ending in \r\n).
         fn with_headers(mut self, headers: &'static str) -> Self {
             self.headers = headers;
@@ -155,11 +160,14 @@ mod over_http {
         graph.allow_http_hosts([address]);
         graph.http_secret("openai", "sk-test-4c2e", ["127.0.0.1"]);
         graph.http_secret("anthropic", "sk-ant-test-91f0", ["127.0.0.1"]);
+        graph.http_secret("mcp", "mcp-token-7d1", ["127.0.0.1"]);
         graph.parse_stof_src(&format!(r#"
             Ai ai: {{}}
+            McpServer orders: {{ url: 'http://{address}/mcp', key: 'mcp' }}
             #[init] fn providers() {{
                 self.ai.provider('openai', {{'url': 'http://{address}/v1', 'key': 'openai'}});
                 self.ai.provider('anthropic', {{'adapter': 'anthropic', 'url': 'http://{address}', 'key': 'anthropic'}});
+                self.ai.provider('oai', {{'adapter': 'openai', 'url': 'http://{address}/v1', 'key': 'openai'}});
             }}
 
             watcher: {{
@@ -200,7 +208,7 @@ mod over_http {
                 assert_eq(run.text, 'Your refund for order 1042 is on its way.');
                 assert_eq(run.usage.get('input'), 388 + 156);
                 assert_eq(run.messages[2].content[0].content, '{{"id":1042,"status":"refunded"}}');
-                assert_eq(pieces.join(''), run.text, 'streamed (there are event hooks), every turn');
+                assert(pieces.join('').ends_with(run.text), 'streamed (there are event hooks), every turn');
                 'ok'
             }}
 
@@ -221,6 +229,25 @@ mod over_http {
                 await self.ai.count(request, self.kit)
             }}
 
+            fn mcp_agent(model: str) -> str {{
+                const tools = await self.orders.tools();
+                using request = new {{ model, messages: [new {{ role: 'user', content: 'Where is my refund?' }}], tools, meta: {{'pieces': []}} }};
+                const run = await self.ai.agent(request, self.watcher); // streamed (there's an event hook)
+                assert_eq([run.stop, run.turns, run.text], ['end', 2, 'Your refund for order 1042 is on its way.']);
+                assert_eq(self.orders.era, 'modern');
+                run.messages[2].content[0].content
+            }}
+
+            fn mcp_names() -> str {{
+                let names = [];
+                try {{
+                    for (const tool in await self.orders.tools()) names.push_back(tool.get('name'));
+                }} catch (error: map) {{
+                    return `${{error.get('kind')}}:${{error.get('challenge')?.get('resource_metadata')}}`;
+                }}
+                `${{self.orders.era}}:${{self.orders.session}}:${{names.join(',')}}`
+            }}
+
             fn failing(model: str, stream: bool) -> map {{
                 using request = new {{ model, retries: 0, messages: [new {{ role: 'user', content: 'hi' }}], meta: {{'pieces': []}} }};
                 try {{
@@ -236,6 +263,7 @@ mod over_http {
 
     const OPENAI: &str = "openai/gpt-4o";
     const ANTHROPIC: &str = "anthropic/claude-sonnet-5-5";
+    const RESPONSES: &str = "oai/gpt-5.4";
 
     fn error_of(graph: &mut Graph, model: &str, stream: bool) -> (String, bool, Val) {
         let error = Runtime::call(graph, "failing", vec![Val::from(model), Val::Bool(stream)]).unwrap();
@@ -368,5 +396,123 @@ mod over_http {
         assert_eq!(Runtime::call(&mut graph, "retried", vec![Val::from(OPENAI), Val::from(ANTHROPIC)]).unwrap(), Val::from("anthropic:0:false"), "a bad key: on to the fallback at once");
         let paths: Vec<String> = requests.lock().unwrap().iter().map(|request| request.path.clone()).collect();
         assert_eq!(paths, ["/v1/messages", "/v1/messages", "/v1/chat/completions", "/v1/messages"]);
+    }
+
+    /// A modern MCP server's discover result, as JSON for the request with this id.
+    fn discovered(id: u64) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{{"tools":{{}}}}}}}}"#)
+    }
+
+    /// The orders server's tools: lookup_order, whose id goes in a header too.
+    fn order_tools(id: u64) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{{"name":"lookup_order","description":"Look up an order","inputSchema":{{"type":"object","properties":{{"id":{{"type":"integer","x-mcp-header":"Order"}}}},"required":["id"]}}}}]}}}}"#)
+    }
+
+    #[test]
+    fn an_mcp_servers_tools_in_an_agent() {
+        let (address, requests) = serve(vec![
+            Reply::text(200, "application/json", &discovered(1)),
+            Reply::text(200, "application/json", &order_tools(2)),
+            Reply::fixture(200, "openai_chat/tools.sse"),
+            // the tool call's answer streamed: a keep-alive comment and a progress notification, then the response
+            Reply::text(200, "text/event-stream", concat!(
+                ": keep-alive\n\n",
+                "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"p1\",\"progress\":1,\"total\":2}}\n\n",
+                "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"order 1042: refunded\"}],\"isError\":false}}\n\n",
+            )),
+            Reply::fixture(200, "openai_chat/text.sse"),
+        ]);
+        let mut graph = document(&address);
+        assert_eq!(Runtime::call(&mut graph, "mcp_agent", vec![Val::from(OPENAI)]).unwrap(), Val::from("order 1042: refunded"));
+        let requests = requests.lock().unwrap().clone();
+        let paths: Vec<&str> = requests.iter().map(|request| request.path.as_str()).collect();
+        assert_eq!(paths, ["/mcp", "/mcp", "/v1/chat/completions", "/mcp", "/v1/chat/completions"]);
+
+        let discover = &requests[0];
+        assert_eq!(discover.headers.get("authorization").map(String::as_str), Some("Bearer mcp-token-7d1"), "the key, put in by the host");
+        assert_eq!(discover.headers.get("mcp-protocol-version").map(String::as_str), Some("2026-07-28"));
+        assert_eq!(discover.headers.get("mcp-method").map(String::as_str), Some("server/discover"));
+        assert_eq!(discover.headers.get("accept").map(String::as_str), Some("application/json, text/event-stream"));
+        assert!(discover.body.contains(r#""io.modelcontextprotocol/protocolVersion":"2026-07-28""#), "{}", discover.body);
+
+        let offered = &requests[2].body;
+        assert!(offered.contains(r#""name":"lookup_order","parameters":{"properties":{"id":{"type":"integer","x-mcp-header":"Order"}},"required":["id"],"type":"object"}"#), "the server's tool, offered to the model: {offered}");
+
+        let call = &requests[3];
+        assert_eq!(call.headers.get("mcp-method").map(String::as_str), Some("tools/call"));
+        assert_eq!(call.headers.get("mcp-name").map(String::as_str), Some("lookup_order"));
+        assert_eq!(call.headers.get("mcp-param-order").map(String::as_str), Some("1042"), "the x-mcp-header argument, mirrored");
+        assert!(call.body.contains(r#""arguments":{"id":1042}"#), "{}", call.body);
+
+        let second = &requests[4].body;
+        assert!(second.contains(r#"{"content":"order 1042: refunded","role":"tool","tool_call_id":"call_8Qm2vL1sXc"}"#), "the result went back: {second}");
+    }
+
+    #[test]
+    fn a_legacy_mcp_server_over_http() {
+        let (address, requests) = serve(vec![
+            Reply::text(401, "text/plain", "missing token").with_headers("WWW-Authenticate: Bearer resource_metadata=\"http://127.0.0.1/.well-known/oauth-protected-resource\"\r\n"),
+            Reply::text(400, "text/plain", "Bad Request: No valid session ID provided"),
+            Reply::text(200, "text/event-stream", "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"orders\",\"version\":\"0.9.0\"}}}\n\n")
+                .with_headers("mcp-session-id: s-77\r\n"),
+            Reply::text(202, "text/plain", ""),
+            Reply::text(200, "application/json", &order_tools(4)),
+        ]);
+        let mut graph = document(&address);
+        assert_eq!(Runtime::call(&mut graph, "mcp_names", vec![]).unwrap(), Val::from("auth:http://127.0.0.1/.well-known/oauth-protected-resource"), "where to log in, for the host");
+        assert_eq!(Runtime::call(&mut graph, "mcp_names", vec![]).unwrap(), Val::from("legacy:s-77:lookup_order"), "after the 401, the next request found the era");
+        let requests = requests.lock().unwrap().clone();
+        assert!(requests[2].body.contains(r#""method":"initialize""#), "{}", requests[2].body);
+        assert!(requests[2].headers.get("mcp-protocol-version").is_none(), "no revision before the handshake");
+        assert!(requests[3].body.contains(r#""method":"notifications/initialized""#), "{}", requests[3].body);
+        let list = &requests[4];
+        assert_eq!(list.headers.get("mcp-session-id").map(String::as_str), Some("s-77"));
+        assert_eq!(list.headers.get("mcp-protocol-version").map(String::as_str), Some("2025-11-25"));
+        assert!(!list.body.contains("_meta"), "{}", list.body);
+    }
+
+    #[test]
+    fn responses_streamed_call() {
+        let (address, requests) = serve(vec![Reply::fixture(200, "openai/text.sse")]);
+        let mut graph = document(&address);
+        assert_eq!(Runtime::call(&mut graph, "streamed", vec![Val::from(RESPONSES)]).unwrap(), Val::from("ok"));
+        let request = requests.lock().unwrap()[0].clone();
+        assert_eq!(request.path, "/v1/responses");
+        assert_eq!(request.headers.get("authorization").map(String::as_str), Some("Bearer sk-test-4c2e"), "the key, put in by the host");
+        assert!(request.body.contains(r#""stream":true"#), "{}", request.body);
+        assert!(request.body.contains(r#""store":false"#) && request.body.contains(r#""include":["reasoning.encrypted_content"]"#), "{}", request.body);
+        assert!(request.body.contains(r#""input":[{"content":"Where is my refund?","role":"user"}]"#), "{}", request.body);
+        assert!(!request.body.contains("sk-test"), "the key is only in the header");
+    }
+
+    #[test]
+    fn responses_whole_call_and_agent() {
+        let (address, requests) = serve(vec![Reply::fixture(200, "openai/tools.json"), Reply::fixture(200, "openai/tools.sse"), Reply::fixture(200, "openai/text.sse")]);
+        let mut graph = document(&address);
+        assert_eq!(Runtime::call(&mut graph, "whole", vec![Val::from(RESPONSES)]).unwrap(), Val::from("ok"));
+        assert_eq!(Runtime::call(&mut graph, "agent", vec![Val::from(RESPONSES)]).unwrap(), Val::from("ok"));
+        let requests = requests.lock().unwrap().clone();
+        let first = &requests[0].body;
+        assert!(!first.contains(r#""stream""#), "not streamed: {first}");
+        assert!(first.contains(r#""tools":[{"description":"Look up an order","name":"lookup_order","parameters":{"properties":{"id":{"type":"integer"}},"required":["id"],"type":"object"},"type":"function"}]"#), "{first}");
+        let second = &requests[2].body;
+        assert!(second.contains(r#"{"encrypted_content":"gAAAAABo-enc-1","id":"rs_0a1b2c","summary":[{"text":"**Checking the order**\n\nThe user wants their refund status.","type":"summary_text"}],"type":"reasoning"},{"content":[{"text":"Let me look that up.","type":"output_text"}],"phase":"commentary","role":"assistant","type":"message"},{"arguments":"{\"id\":1042}","call_id":"call_8Qm2vL1sXc","id":"fc_9d8e7f","name":"lookup_order","type":"function_call"},{"call_id":"call_8Qm2vL1sXc","output":"{\"id\":1042,\"status\":\"refunded\"}","type":"function_call_output"}"#), "the reasoning, the commentary, the call, and its result went back, in order: {second}");
+    }
+
+    #[test]
+    fn responses_errors() {
+        let (address, _) = serve(vec![
+            Reply::fixture(401, "openai_chat/error_401.json"),
+            Reply::fixture(429, "openai_chat/error_429_quota.json"),
+            Reply::fixture(200, "openai/stream_error.sse"),
+            Reply::fixture(200, "openai/failed.sse"),
+            Reply::fixture(200, "openai/incomplete.sse"),
+        ]);
+        let mut graph = document(&address);
+        assert_eq!(error_of(&mut graph, RESPONSES, false), ("auth".into(), false, Val::from(401)));
+        assert_eq!(error_of(&mut graph, RESPONSES, true), ("quota".into(), false, Val::from(429)), "streamed: the error body is read too");
+        assert_eq!(error_of(&mut graph, RESPONSES, true), ("server".into(), true, Val::Null), "an error event");
+        assert_eq!(error_of(&mut graph, RESPONSES, true), ("rate_limit".into(), true, Val::Null), "a failed response");
+        assert_eq!(error_of(&mut graph, RESPONSES, true), ("none".into(), false, Val::Null), "cut off at max_output_tokens is a stop, not an error");
     }
 }

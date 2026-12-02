@@ -394,6 +394,17 @@ impl Process {
         for frame in &frames {
             out.push_str(&format!("\n  {} {}{}", "at".dimmed(), frame.path.cyan(), frame.place().dimmed()));
         }
+        // where an awaited process failed (and the one it awaited, ...)
+        let mut cause = self.error.as_ref().map(|error| error.inner());
+        while let Some(Error::AwaitError(inner, frames)) = cause {
+            if !frames.is_empty() {
+                out.push_str(&format!("\n  {}", "in the awaited call:".dimmed()));
+                for frame in frames {
+                    out.push_str(&format!("\n    {} {}", "at".dimmed(), frame.cyan()));
+                }
+            }
+            cause = Some(inner.inner());
+        }
 
         // Internal details for runtime debugging: STOF_TRACE=1
         if std::env::var("STOF_TRACE").map(|v| v == "1").unwrap_or(false) {

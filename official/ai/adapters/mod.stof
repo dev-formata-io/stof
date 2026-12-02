@@ -17,5 +17,7 @@
 // The adapters: one type per wire format, each extending AiAdapter.
 import './adapter';
 import './openai_chat';
+import './openai';
 import './anthropic';
 import './mock';
+import './host';

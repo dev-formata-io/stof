@@ -1,0 +1,362 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+// Tests of the openai adapter (the Responses API), without a network: request bodies (input items, reasoning and
+// phases sent back), whole responses, streamed events (the same data as fixtures/openai, which tests/ai.rs serves over
+// HTTP), errors, and an agent's round trip.
+
+#[type]
+#[extends('OpenAIResponsesAdapter')]
+/// The openai adapter, answering from recorded stream data (one list of data lines per call) instead of HTTP, and
+/// keeping each request body it would have sent.
+ReplayOpenAI: {
+    list turns: []
+    list bodies: []
+
+    async fn send(ctx: obj, stream: bool) -> unknown {
+        self.bodies.push_back(<Ai>.parse_json(self.request(ctx, stream).get('body')));
+        const events = [];
+        for (const line in self.turns.pop_front() ?? []) {
+            for (const event in self.event(ctx, {'event': 'message', 'data': line, 'id': null})) events.push_back(event);
+        }
+        if (events.len() < 1 || (events.back().get('type') != 'stop' && events.back().get('type') != 'error')) {
+            for (const event in self.event(ctx, null)) events.push_back(event);
+        }
+        events
+    }
+}
+
+Ai OpenAITests: {
+    /// Reasoning with a summary, a commentary message, then a function call (fixtures/openai/tools.sse).
+    tools_stream: [
+        '{"type":"response.created","response":{"id":"resp_tools1","object":"response","created_at":1764600000,"status":"in_progress","model":"gpt-5.4-2026-03-05","output":[],"usage":null,"error":null,"incomplete_details":null,"store":false},"sequence_number":0}',
+        '{"type":"response.in_progress","response":{"id":"resp_tools1","object":"response","created_at":1764600000,"status":"in_progress","model":"gpt-5.4-2026-03-05","output":[],"usage":null,"error":null,"incomplete_details":null,"store":false},"sequence_number":1}',
+        '{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_0a1b2c","type":"reasoning","summary":[]},"sequence_number":2}',
+        '{"type":"response.reasoning_summary_part.added","item_id":"rs_0a1b2c","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":""},"sequence_number":3}',
+        '{"type":"response.reasoning_summary_text.delta","item_id":"rs_0a1b2c","output_index":0,"summary_index":0,"delta":"**Checking the order**\\n\\n","sequence_number":4}',
+        '{"type":"response.reasoning_summary_text.delta","item_id":"rs_0a1b2c","output_index":0,"summary_index":0,"delta":"The user wants their refund status.","sequence_number":5}',
+        '{"type":"response.reasoning_summary_text.done","item_id":"rs_0a1b2c","output_index":0,"summary_index":0,"text":"**Checking the order**\\n\\nThe user wants their refund status.","sequence_number":6}',
+        '{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_0a1b2c","type":"reasoning","summary":[{"type":"summary_text","text":"**Checking the order**\\n\\nThe user wants their refund status."}],"encrypted_content":"gAAAAABo-enc-1"},"sequence_number":7}',
+        '{"type":"response.output_item.added","output_index":1,"item":{"id":"msg_c1","type":"message","status":"in_progress","role":"assistant","phase":"commentary","content":[]},"sequence_number":8}',
+        '{"type":"response.content_part.added","item_id":"msg_c1","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]},"sequence_number":9}',
+        '{"type":"response.output_text.delta","item_id":"msg_c1","output_index":1,"content_index":0,"delta":"Let me look","logprobs":[],"sequence_number":10}',
+        '{"type":"response.output_text.delta","item_id":"msg_c1","output_index":1,"content_index":0,"delta":" that up.","logprobs":[],"sequence_number":11}',
+        '{"type":"response.output_text.done","item_id":"msg_c1","output_index":1,"content_index":0,"text":"Let me look that up.","logprobs":[],"sequence_number":12}',
+        '{"type":"response.output_item.done","output_index":1,"item":{"id":"msg_c1","type":"message","status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Let me look that up.","annotations":[]}]},"sequence_number":13}',
+        '{"type":"response.output_item.added","output_index":2,"item":{"id":"fc_9d8e7f","type":"function_call","status":"in_progress","call_id":"call_8Qm2vL1sXc","name":"lookup_order","arguments":""},"sequence_number":14}',
+        '{"type":"response.function_call_arguments.delta","item_id":"fc_9d8e7f","output_index":2,"delta":"{\\"id\\":","sequence_number":15}',
+        '{"type":"response.function_call_arguments.delta","item_id":"fc_9d8e7f","output_index":2,"delta":"1042}","sequence_number":16}',
+        '{"type":"response.function_call_arguments.done","item_id":"fc_9d8e7f","output_index":2,"arguments":"{\\"id\\":1042}","sequence_number":17}',
+        '{"type":"response.output_item.done","output_index":2,"item":{"id":"fc_9d8e7f","type":"function_call","status":"completed","call_id":"call_8Qm2vL1sXc","name":"lookup_order","arguments":"{\\"id\\":1042}"},"sequence_number":18}',
+        '{"type":"response.completed","response":{"id":"resp_tools1","object":"response","created_at":1764600000,"status":"completed","model":"gpt-5.4-2026-03-05","output":[{"id":"rs_0a1b2c","type":"reasoning","summary":[{"type":"summary_text","text":"**Checking the order**\\n\\nThe user wants their refund status."}],"encrypted_content":"gAAAAABo-enc-1"},{"id":"msg_c1","type":"message","status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Let me look that up.","annotations":[]}]},{"id":"fc_9d8e7f","type":"function_call","status":"completed","call_id":"call_8Qm2vL1sXc","name":"lookup_order","arguments":"{\\"id\\":1042}"}],"usage":{"input_tokens":388,"input_tokens_details":{"cached_tokens":0},"output_tokens":64,"output_tokens_details":{"reasoning_tokens":32},"total_tokens":452},"error":null,"incomplete_details":null,"store":false},"sequence_number":19}',
+    ]
+
+    /// Encrypted reasoning without a summary, then the final answer, with cached input (fixtures/openai/text.sse).
+    text_stream: [
+        '{"type":"response.created","response":{"id":"resp_text2","object":"response","created_at":1764600000,"status":"in_progress","model":"gpt-5.4-2026-03-05","output":[],"usage":null,"error":null,"incomplete_details":null,"store":false},"sequence_number":0}',
+        '{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_3d4e","type":"reasoning","summary":[]},"sequence_number":1}',
+        '{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_3d4e","type":"reasoning","summary":[],"encrypted_content":"gAAAAABo-enc-2"},"sequence_number":2}',
+        '{"type":"response.output_item.added","output_index":1,"item":{"id":"msg_f2","type":"message","status":"in_progress","role":"assistant","phase":"final_answer","content":[]},"sequence_number":3}',
+        '{"type":"response.content_part.added","item_id":"msg_f2","output_index":1,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]},"sequence_number":4}',
+        '{"type":"response.output_text.delta","item_id":"msg_f2","output_index":1,"content_index":0,"delta":"Your refund","logprobs":[],"sequence_number":5}',
+        '{"type":"response.output_text.delta","item_id":"msg_f2","output_index":1,"content_index":0,"delta":" for order 1042","logprobs":[],"sequence_number":6}',
+        '{"type":"response.output_text.delta","item_id":"msg_f2","output_index":1,"content_index":0,"delta":" is on its way.","logprobs":[],"sequence_number":7}',
+        '{"type":"response.output_text.done","item_id":"msg_f2","output_index":1,"content_index":0,"text":"Your refund for order 1042 is on its way.","logprobs":[],"sequence_number":8}',
+        '{"type":"response.content_part.done","item_id":"msg_f2","output_index":1,"content_index":0,"part":{"type":"output_text","text":"Your refund for order 1042 is on its way.","annotations":[]},"sequence_number":9}',
+        '{"type":"response.output_item.done","output_index":1,"item":{"id":"msg_f2","type":"message","status":"completed","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Your refund for order 1042 is on its way.","annotations":[]}]},"sequence_number":10}',
+        '{"type":"response.completed","response":{"id":"resp_text2","object":"response","created_at":1764600000,"status":"completed","model":"gpt-5.4-2026-03-05","output":[{"id":"rs_3d4e","type":"reasoning","summary":[],"encrypted_content":"gAAAAABo-enc-2"},{"id":"msg_f2","type":"message","status":"completed","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Your refund for order 1042 is on its way.","annotations":[]}]}],"usage":{"input_tokens":412,"input_tokens_details":{"cached_tokens":256},"output_tokens":18,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":430},"error":null,"incomplete_details":null,"store":false},"sequence_number":11}',
+    ]
+
+    /// Cut off at max_output_tokens (fixtures/openai/incomplete.sse).
+    incomplete_stream: [
+        '{"type":"response.created","response":{"id":"resp_inc4","object":"response","created_at":1764600000,"status":"in_progress","model":"gpt-5.4-2026-03-05","output":[],"usage":null,"error":null,"incomplete_details":null,"store":false},"sequence_number":0}',
+        '{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_i","type":"message","status":"in_progress","role":"assistant","content":[]},"sequence_number":1}',
+        '{"type":"response.output_text.delta","item_id":"msg_i","output_index":0,"content_index":0,"delta":"The first ten primes are 2, 3, 5,","logprobs":[],"sequence_number":2}',
+        '{"type":"response.incomplete","response":{"id":"resp_inc4","object":"response","created_at":1764600000,"status":"incomplete","model":"gpt-5.4-2026-03-05","output":[],"usage":{"input_tokens":20,"input_tokens_details":{"cached_tokens":0},"output_tokens":16,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":36},"error":null,"incomplete_details":{"reason":"max_output_tokens"},"store":false},"sequence_number":3}',
+    ]
+
+    /// A response that failed (a rate limit) (fixtures/openai/failed.sse).
+    failed_stream: [
+        '{"type":"response.created","response":{"id":"resp_f5","object":"response","created_at":1764600000,"status":"in_progress","model":"gpt-5.4-2026-03-05","output":[],"usage":null,"error":null,"incomplete_details":null,"store":false},"sequence_number":0}',
+        '{"type":"response.failed","response":{"id":"resp_f5","object":"response","created_at":1764600000,"status":"failed","model":"gpt-5.4-2026-03-05","output":[],"usage":null,"error":{"code":"rate_limit_exceeded","message":"Rate limit reached for gpt-5.4."},"incomplete_details":null,"store":false},"sequence_number":1}',
+    ]
+
+    /// An error event (fixtures/openai/stream_error.sse).
+    stream_error_stream: [
+        '{"type":"response.created","response":{"id":"resp_err3","object":"response","created_at":1764600000,"status":"in_progress","model":"gpt-5.4-2026-03-05","output":[],"usage":null,"error":null,"incomplete_details":null,"store":false},"sequence_number":0}',
+        '{"type":"error","code":"server_error","message":"The server had an error while processing your request.","param":null,"sequence_number":1}',
+    ]
+
+    /// The tools stream's response, whole (fixtures/openai/tools.json).
+    tool_response: '{"id":"resp_tools1","object":"response","created_at":1764600000,"status":"completed","model":"gpt-5.4-2026-03-05","output":[{"id":"rs_0a1b2c","type":"reasoning","summary":[{"type":"summary_text","text":"**Checking the order**\\n\\nThe user wants their refund status."}],"encrypted_content":"gAAAAABo-enc-1"},{"id":"msg_c1","type":"message","status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Let me look that up.","annotations":[]}]},{"id":"fc_9d8e7f","type":"function_call","status":"completed","call_id":"call_8Qm2vL1sXc","name":"lookup_order","arguments":"{\\"id\\":1042}"}],"usage":{"input_tokens":388,"input_tokens_details":{"cached_tokens":0},"output_tokens":64,"output_tokens_details":{"reasoning_tokens":32},"total_tokens":452},"error":null,"incomplete_details":null,"store":false}'
+
+    /// A call's context for the adapter: a request (as Ai copies it), a provider, and stream state.
+    fn context(provider: str, request: obj, config: map = null) -> obj {
+        const settings = config ?? map();
+        settings.insert('adapter', 'openai');
+        const ctx = new { state: map(), model: 'gpt-5.4' } on self;
+        ctx.request = <Ai>.copy_request(request, <Ai>.hooks(), ctx);
+        ctx.provider = self.provider(provider, settings);
+        ctx
+    }
+
+    /// Every event from a stream's data lines, then the end of the body.
+    fn feed(ctx: obj, lines: list) -> list {
+        const events = [];
+        for (const line in lines) {
+            for (const event in <Ai>.adapters.openai.event(ctx, {'event': 'message', 'data': line, 'id': null})) events.push_back(event);
+        }
+        for (const event in <Ai>.adapters.openai.event(ctx, null)) events.push_back(event);
+        events
+    }
+
+    /// The reasoning item the tools stream sends back.
+    fn reasoning() -> map {
+        {'id': 'rs_0a1b2c', 'type': 'reasoning', 'summary': [{'type': 'summary_text', 'text': '**Checking the order**\n\nThe user wants their refund status.'}], 'encrypted_content': 'gAAAAABo-enc-1'}
+    }
+
+    #[test]
+    fn request_body() {
+        using request = new {
+            model: 'oa-body/gpt-5.4',
+            system: 'Be brief.',
+            messages: [
+                new { role: 'user', content: 'Where is my refund?' },
+                new { role: 'assistant', content: [
+                    { 'type': 'thinking', 'text': 'a summary: not sent' },
+                    { 'type': 'native', 'format': 'openai', 'data': { 'id': 'rs_1', 'type': 'reasoning', 'summary': [], 'encrypted_content': 'enc' } },
+                    { 'type': 'text', 'text': 'Let me ', 'phase': 'commentary' },
+                    { 'type': 'text', 'text': 'check.', 'phase': 'commentary' },
+                    { 'type': 'tool_call', 'id': 'call_1', 'name': 'lookup_order', 'args': { 'id': 1042 }, 'item_id': 'fc_1' },
+                    { 'type': 'tool_call', 'id': 'call_2', 'name': 'lookup_order', 'args': { 'id': 7 } },
+                    { 'type': 'native', 'format': 'anthropic', 'data': { 'type': 'server_tool_use' } },
+                ] },
+                new { role: 'tool', content: [
+                    { 'type': 'tool_result', 'id': 'call_1', 'content': 'refunded' },
+                    { 'type': 'tool_result', 'id': 'call_2', 'content': 'no such order', 'error': true },
+                ] },
+                new { role: 'assistant', content: [{ 'type': 'text', 'text': 'Refunded.', 'phase': 'final_answer' }] },
+                new { role: 'user', content: [
+                    { 'type': 'text', 'text': 'And this receipt?' },
+                    { 'type': 'image', 'media': 'image/png', 'data': 'iVBORw0KGgo=' },
+                    { 'type': 'image', 'url': 'https://example.com/r.png' },
+                ] },
+                new { role: 'assistant', content: 'A plain answer.' },
+            ],
+            tools: [{ 'name': 'lookup_order', 'description': 'Look up an order', 'schema': { 'type': 'object', 'properties': { 'id': { 'type': 'integer' } }, 'required': ['id'] } }],
+            tool_choice: 'lookup_order',
+            max_tokens: 300,
+            temperature: 0.2,
+            stop: 'END',
+            options: { 'reasoning': { 'effort': 'low', 'summary': 'auto' } },
+        };
+        using ctx = self.context('oa-body', request, {'url': 'https://api.example.com/v1/', 'headers': {'x-org': 'acme'}, 'options': {'service_tier': 'flex'}});
+        const req = <Ai>.adapters.openai.request(ctx, false);
+        assert_eq(req.get('url'), 'https://api.example.com/v1/responses');
+        assert_eq(req.get('headers'), {'content-type': 'application/json', 'x-org': 'acme'});
+        const body = <Ai>.parse_json(req.get('body'));
+        assert_eq(body.get('model'), 'gpt-5.4');
+        assert_eq(body.get('instructions'), 'Be brief.');
+        assert_eq([body.get('store'), body.get('include')], [false, ['reasoning.encrypted_content']], 'stateless: reasoning comes back to send again');
+        assert_eq(body.get('input'), [
+            {'role': 'user', 'content': 'Where is my refund?'},
+            {'id': 'rs_1', 'type': 'reasoning', 'summary': [], 'encrypted_content': 'enc'},
+            {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Let me check.'}], 'phase': 'commentary'},
+            {'type': 'function_call', 'call_id': 'call_1', 'name': 'lookup_order', 'arguments': '{"id":1042}', 'id': 'fc_1'},
+            {'type': 'function_call', 'call_id': 'call_2', 'name': 'lookup_order', 'arguments': '{"id":7}'},
+            {'type': 'function_call_output', 'call_id': 'call_1', 'output': 'refunded'},
+            {'type': 'function_call_output', 'call_id': 'call_2', 'output': 'Error: no such order'},
+            {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Refunded.'}], 'phase': 'final_answer'},
+            {'role': 'user', 'content': [
+                {'type': 'input_text', 'text': 'And this receipt?'},
+                {'type': 'input_image', 'image_url': 'data:image/png;base64,iVBORw0KGgo='},
+                {'type': 'input_image', 'image_url': 'https://example.com/r.png'},
+            ]},
+            {'role': 'assistant', 'content': 'A plain answer.'},
+        ], "in order; thinking summaries and other providers' native parts left out");
+        assert_eq(body.get('tools'), [{'type': 'function', 'name': 'lookup_order', 'description': 'Look up an order', 'parameters': {'type': 'object', 'properties': {'id': {'type': 'integer'}}, 'required': ['id']}}], 'flat');
+        assert_eq(body.get('tool_choice'), {'type': 'function', 'name': 'lookup_order'});
+        assert_eq(body.get('max_output_tokens'), 300);
+        assert_eq(body.get('temperature'), 0.2);
+        assert_eq(body.get('reasoning'), {'effort': 'low', 'summary': 'auto'});
+        assert_eq(body.get('service_tier'), 'flex');
+        assert_null(body.get('stop'), 'no place for it');
+        assert_null(body.get('stream'));
+    }
+
+    #[test]
+    fn request_streamed_and_stored() {
+        using request = new { model: 'oa-stream/m', messages: [new { role: 'user', content: 'hi' }], tool_choice: 'any', parallel: false, tools: [{ 'name': 't' }] };
+        using ctx = self.context('oa-stream', request);
+        let req = <Ai>.adapters.openai.request(ctx, true);
+        assert_eq(req.get('url'), 'https://api.openai.com/v1/responses', "OpenAI's by default");
+        let body = <Ai>.parse_json(req.get('body'));
+        assert_eq(body.get('stream'), true);
+        assert_null(body.get('stream_options'), 'usage always comes with the last event');
+        assert_eq(body.get('tool_choice'), 'required');
+        assert_eq(body.get('parallel_tool_calls'), false);
+        assert_eq(body.get('tools')[0].get('parameters'), {'type': 'object', 'properties': map()});
+        assert_null(body.get('instructions'));
+
+        using stored = self.context('oa-stored', request, {'store': true});
+        body = <Ai>.parse_json(<Ai>.adapters.openai.request(stored, true).get('body'));
+        assert_eq(body.get('store'), true);
+        assert_null(body.get('include'), 'stored: no encrypted reasoning to send back');
+    }
+
+    #[test]
+    fn streamed_tool_call() {
+        using request = new { model: 'oa-tools/m', messages: [] };
+        using ctx = self.context('oa-tools', request);
+        const events = self.feed(ctx, self.tools_stream);
+        assert_eq(events, [
+            {'type': 'start', 'id': 'resp_tools1', 'model': 'gpt-5.4-2026-03-05'},
+            {'type': 'thinking', 'text': '**Checking the order**\n\n'},
+            {'type': 'thinking', 'text': 'The user wants their refund status.'},
+            {'type': 'part', 'part': {'type': 'native', 'format': 'openai', 'data': self.reasoning()}},
+            {'type': 'text', 'text': 'Let me look', 'phase': 'commentary'},
+            {'type': 'text', 'text': ' that up.', 'phase': 'commentary'},
+            {'type': 'tool_call_start', 'id': 'call_8Qm2vL1sXc', 'name': 'lookup_order'},
+            {'type': 'tool_call_args', 'id': 'call_8Qm2vL1sXc', 'delta': '{"id":'},
+            {'type': 'tool_call_args', 'id': 'call_8Qm2vL1sXc', 'delta': '1042}'},
+            {'type': 'tool_call', 'id': 'call_8Qm2vL1sXc', 'name': 'lookup_order', 'args': {'id': 1042}, 'item_id': 'fc_9d8e7f'},
+            {'type': 'usage', 'usage': {'input': 388, 'output': 64, 'cache_read': 0, 'cache_write': 0, 'reasoning': 32}},
+            {'type': 'stop', 'stop': 'tool_use'},
+        ], 'the stream ends at response.completed: nothing after');
+    }
+
+    #[test]
+    fn streamed_text() {
+        using request = new { model: 'oa-text/m', messages: [] };
+        using ctx = self.context('oa-text', request);
+        const events = self.feed(ctx, self.text_stream);
+        assert_eq(events, [
+            {'type': 'start', 'id': 'resp_text2', 'model': 'gpt-5.4-2026-03-05'},
+            {'type': 'part', 'part': {'type': 'native', 'format': 'openai', 'data': {'id': 'rs_3d4e', 'type': 'reasoning', 'summary': [], 'encrypted_content': 'gAAAAABo-enc-2'}}},
+            {'type': 'text', 'text': 'Your refund', 'phase': 'final_answer'},
+            {'type': 'text', 'text': ' for order 1042', 'phase': 'final_answer'},
+            {'type': 'text', 'text': ' is on its way.', 'phase': 'final_answer'},
+            {'type': 'usage', 'usage': {'input': 156, 'output': 18, 'cache_read': 256, 'cache_write': 0, 'reasoning': 0}},
+            {'type': 'stop', 'stop': 'end'},
+        ]);
+    }
+
+    #[test]
+    fn whole_response() {
+        using request = new { model: 'oa-whole/m', messages: [] };
+        using ctx = self.context('oa-whole', request);
+        assert_eq(<Ai>.adapters.openai.response(ctx, self.tool_response), [
+            {'type': 'start', 'id': 'resp_tools1', 'model': 'gpt-5.4-2026-03-05'},
+            {'type': 'thinking', 'text': '**Checking the order**\n\nThe user wants their refund status.'},
+            {'type': 'part', 'part': {'type': 'native', 'format': 'openai', 'data': self.reasoning()}},
+            {'type': 'text', 'text': 'Let me look that up.', 'phase': 'commentary'},
+            {'type': 'tool_call', 'id': 'call_8Qm2vL1sXc', 'name': 'lookup_order', 'args': {'id': 1042}, 'item_id': 'fc_9d8e7f'},
+            {'type': 'usage', 'usage': {'input': 388, 'output': 64, 'cache_read': 0, 'cache_write': 0, 'reasoning': 32}},
+            {'type': 'stop', 'stop': 'tool_use'},
+        ], 'the same as the stream, whole');
+
+        const other = <Ai>.adapters.openai.response(ctx, '{"id":"r","model":"m","status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"I can\'t help with that."}]},{"type":"web_search_call","id":"ws_1","status":"completed"}],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":40,"cache_write_tokens":50},"output_tokens":5}}');
+        assert_eq(other, [
+            {'type': 'start', 'id': 'r', 'model': 'm'},
+            {'type': 'text', 'text': "I can't help with that.", 'phase': null},
+            {'type': 'part', 'part': {'type': 'native', 'format': 'openai', 'data': {'type': 'web_search_call', 'id': 'ws_1', 'status': 'completed'}}},
+            {'type': 'usage', 'usage': {'input': 10, 'output': 5, 'cache_read': 40, 'cache_write': 50, 'reasoning': 0}},
+            {'type': 'stop', 'stop': 'filter'},
+        ], "a refusal as text, a built-in tool's call as a native part, and cache writes out of the input");
+
+        const failed = <Ai>.adapters.openai.response(ctx, '{"id":"r","status":"failed","error":{"code":"server_error","message":"boom"},"output":[]}');
+        assert_eq([failed[0].get('type'), failed[0].get('error').get('kind'), failed[0].get('error').get('message')], ['error', 'server', 'boom']);
+        assert_eq(<Ai>.adapters.openai.response(ctx, 'not json')[0].get('error').get('kind'), 'server');
+    }
+
+    #[test]
+    fn stream_endings() {
+        using request = new { model: 'oa-end/m', messages: [] };
+        using a = self.context('oa-end-a', request);
+        let events = self.feed(a, self.incomplete_stream);
+        assert_eq(events.back(), {'type': 'stop', 'stop': 'max_tokens'});
+        assert_eq(events[1], {'type': 'text', 'text': 'The first ten primes are 2, 3, 5,', 'phase': null});
+
+        using b = self.context('oa-end-b', request);
+        events = self.feed(b, self.failed_stream);
+        assert_eq(events.back().get('type'), 'error');
+        assert_eq([events.back().get('error').get('kind'), events.back().get('error').get('retry')], ['rate_limit', true]);
+
+        using c = self.context('oa-end-c', request);
+        events = self.feed(c, self.stream_error_stream);
+        assert_eq([events.back().get('error').get('kind'), events.back().get('error').get('message')], ['server', 'The server had an error while processing your request.']);
+
+        using d = self.context('oa-end-d', request);
+        const cut = <Ai>.items(self.text_stream);
+        cut.pop_back(); // no response.completed
+        events = self.feed(d, cut);
+        assert_eq([events.back().get('error').get('kind'), events.back().get('error').get('retry')], ['network', true], 'cut off');
+    }
+
+    kit: {
+        #[tool({'description': 'Look up an order'})]
+        fn lookup_order(id: int) -> str { `order ${id}: refunded` }
+    }
+
+    #[test]
+    fn an_agent_sends_reasoning_and_phases_back() {
+        const replay = new ReplayOpenAI {} on self;
+        replay.turns = [self.tools_stream, self.text_stream];
+        self.provider('oa-agent', {'adapter': replay});
+        using request = new { model: 'oa-agent/gpt-5.4', messages: [new { role: 'user', content: 'Where is my refund?' }] };
+        const run = await self.agent(request, self.kit);
+        assert_eq([run.stop, run.turns, run.text], ['end', 2, 'Your refund for order 1042 is on its way.']);
+        assert_eq(run.usage, {'input': 544, 'output': 82, 'cache_read': 256, 'cache_write': 0, 'reasoning': 32});
+
+        const first = run.messages[1].content;
+        assert_eq(first.map((p: obj): str => p.type), ['thinking', 'native', 'text', 'tool_call']);
+        assert_eq(first[0].text, '**Checking the order**\n\nThe user wants their refund status.', 'the summary, to read');
+        assert_eq([first[2].text, first[2].phase], ['Let me look that up.', 'commentary']);
+        assert_eq([first[3].id, first[3].item_id], ['call_8Qm2vL1sXc', 'fc_9d8e7f']);
+        const last = run.messages[3].content;
+        assert_eq(last.map((p: obj): str => p.type), ['native', 'text']);
+        assert_eq(last[1].phase, 'final_answer');
+
+        assert_eq(replay.bodies[1].get('input'), [
+            {'role': 'user', 'content': 'Where is my refund?'},
+            self.reasoning(),
+            {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Let me look that up.'}], 'phase': 'commentary'},
+            {'type': 'function_call', 'call_id': 'call_8Qm2vL1sXc', 'name': 'lookup_order', 'arguments': '{"id":1042}', 'id': 'fc_9d8e7f'},
+            {'type': 'function_call_output', 'call_id': 'call_8Qm2vL1sXc', 'output': 'order 1042: refunded'},
+        ], 'the first turn went back as it came: reasoning, commentary, and the call, in order');
+        drop(replay);
+    }
+
+    #[test]
+    fn a_new_phase_is_a_new_part() {
+        const replay = new ReplayOpenAI {} on self;
+        replay.turns = [[
+            '{"type":"response.created","response":{"id":"r1","model":"m"}}',
+            '{"type":"response.output_item.added","item":{"id":"m1","type":"message","phase":"commentary"}}',
+            '{"type":"response.output_text.delta","item_id":"m1","delta":"Thinking out loud. "}',
+            '{"type":"response.output_item.added","item":{"id":"m2","type":"message","phase":"final_answer"}}',
+            '{"type":"response.output_text.delta","item_id":"m2","delta":"The answer."}',
+            '{"type":"response.completed","response":{"id":"r1","status":"completed"}}',
+        ]];
+        self.provider('oa-phase', {'adapter': replay});
+        using request = new { model: 'oa-phase/m', messages: [new { role: 'user', content: 'hi' }] };
+        const response = await self.chat(request);
+        assert_eq(response.message.content.map((p: obj): str => p.phase), ['commentary', 'final_answer']);
+        assert_eq(response.text, 'Thinking out loud. The answer.');
+        drop(replay);
+    }
+}

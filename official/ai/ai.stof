@@ -17,6 +17,7 @@
 
 // @formata/ai: call AI models, run tools, and run agents from Stof, the same on every host. See README.md.
 import './adapters/mod' as self.AiAdapters;
+import './mcp' as self.AiMcp;
 
 
 #[type]
@@ -57,6 +58,8 @@ Ai: {
     /// name: `<Ai>.adapters.set('mine', new MyAdapter {} on <Ai>.adapters)`.
     obj adapters: {
         OpenAIChatAdapter openai_chat: {}
+        OpenAIResponsesAdapter openai: {}
+        HostAdapter host: {}
         AnthropicAdapter anthropic: {}
         MockAdapter mock: {}
     }
@@ -122,9 +125,14 @@ Ai: {
      * there are #[ai-event] hooks, so they see the answer as it arrives. An error that says trying again can help is
      * tried again (`retries`), then the request's `fallback` models are tried in order (see `attempts`). An error is
      * thrown as a map: `kind`, `message`, `retry`, and `status` (a hook's refusal is the kind 'denied', with its
-     * `reason`).
+     * `reason`). A request given as a map (Ex. JSON from a host) gives the response back as a map, and everything the
+     * call made is dropped when it returns.
      */
-    async fn chat(request: obj, handlers: unknown = null) -> obj {
+    async fn chat(request: unknown, handlers: unknown = null) -> unknown {
+        if (typeof request == 'map') {
+            using owned = <Ai>.owned(request);
+            return <Ai>.plain(await self.chat(owned, handlers));
+        }
         const ctx = await self.attempts(request, <Ai>.hooks(handlers), request);
         if (ctx.error != null) throw(ctx.error);
         ctx.response
@@ -164,9 +172,13 @@ Ai: {
 
     /**
      * The input tokens of a request: the adapter's count when it has one (Ex. a provider's counting endpoint), or else
-     * an estimate (`<Ai>.estimate`), so a hook can check a budget before a call.
+     * an estimate (`<Ai>.estimate`), so a hook can check a budget before a call. The request can be a map.
      */
-    async fn count(request: obj, handlers: unknown = null) -> int {
+    async fn count(request: unknown, handlers: unknown = null) -> int {
+        if (typeof request == 'map') {
+            using owned = <Ai>.owned(request);
+            return await self.count(owned, handlers);
+        }
         using scratch = new {};
         const hooks = <Ai>.hooks(handlers);
         const ctx = new { hooks, request: <Ai>.copy_request(request, hooks, scratch), data: map(), state: map() } on scratch;
@@ -279,9 +291,14 @@ Ai: {
      * answer was cut), 'turns', 'tool_calls', or 'time' (a limit), 'denied' (a hook refused a call), 'cancelled' (a
      * hook set `ctx.run.cancel`), or 'error'. Each turn is tried again and falls back like chat's, and once a model
      * answers, the turns after start with it (`run.model`). A run that stopped can go on: call agent again with
-     * `run.messages`.
+     * `run.messages`. A request given as a map (Ex. JSON from a host) gives the run back as a map, and everything the
+     * run made is dropped when it returns.
      */
-    async fn agent(request: obj, handlers: unknown = null) -> obj {
+    async fn agent(request: unknown, handlers: unknown = null) -> unknown {
+        if (typeof request == 'map') {
+            using owned = <Ai>.owned(request);
+            return <Ai>.plain(await self.agent(owned, handlers));
+        }
         const hooks = <Ai>.hooks(handlers);
         const limits = request.get('limits');
         const max_turns = limits?.get('turns') ?? self.turns;
@@ -434,7 +451,7 @@ Ai: {
     fn estimate(request: obj) -> int {
         let chars = <Ai>.text_of(request.get('system')).char_len();
         for (const message in request.get('messages') ?? []) chars += <Ai>.text_of(message.get('content')).char_len();
-        for (const tool in request.get('tools') ?? []) chars += <Ai>.json(tool).char_len();
+        for (const tool in request.get('tools') ?? []) chars += <Ai>.json({'name': tool.get('name'), 'description': tool.get('description'), 'schema': tool.get('schema')}).char_len();
         Num::ceil(chars / 4.0) as int
     }
 
@@ -657,6 +674,7 @@ Ai: {
             queue: [],
             state: map(),
             http: null,
+            source: null,
             acc: null,
         } on parent;
         ctx.request = <Ai>.copy_request(request, hooks, ctx, run?.messages);
@@ -690,16 +708,23 @@ Ai: {
 
     /**
      * Send a call: streamed (read with `read`) or whole (its events queued). An adapter whose `send` answers gives the
-     * call's events itself; otherwise the request goes over Http.
+     * call's events itself: all of them (a list), or true when it streams them (then `read` asks its `next` for more,
+     * and the first are read here, so an error that's the first thing it gives fails the opening). Otherwise the
+     * request goes over Http.
      */
     async fn open(ctx: obj, stream: bool) {
         const adapter = self.adapter(ctx.provider);
-        ctx.acc = {'id': null, 'model': null, 'parts': [], 'kind': null, 'buffer': [], 'signature': null, 'usage': null, 'stop': null};
+        ctx.acc = {'id': null, 'model': null, 'parts': [], 'kind': null, 'buffer': [], 'signature': null, 'phase': null, 'usage': null, 'stop': null};
         let sent = null;
         try {
             sent = await adapter.send(ctx, stream);
         } catch (e, message) {
             return await self.fail(ctx, typeof e == 'map' ? e : <Ai>.failure('server', <Ai>.reason(message)));
+        }
+        if (sent == true) {
+            ctx.source = adapter;
+            await self.pull(ctx);
+            return;
         }
         if (sent != null) {
             for (const event in sent) ctx.queue.push_back(event);
@@ -744,6 +769,10 @@ Ai: {
                 ctx.queue.push_back({'type': 'error', 'error': <Ai>.failure('network', 'the response ended before the model finished', true)});
                 continue;
             }
+            if (ctx.source != null) {
+                await self.pull(ctx);
+                continue;
+            }
             let sse = null;
             try {
                 sse = await Http::next(ctx.http, 'sse');
@@ -754,6 +783,26 @@ Ai: {
             if (sse == null) ctx.ended = true;
             for (const event in self.adapter(ctx.provider).event(ctx, sse)) ctx.queue.push_back(event);
         }
+    }
+
+    /**
+     * Queue the next events from an adapter that streams them itself (its `next`): null means it's done, and an
+     * error it throws is an error event.
+     */
+    async fn pull(ctx: obj) {
+        let events = null;
+        try {
+            events = await ctx.source.next(ctx);
+        } catch (e, message) {
+            ctx.queue.push_back({'type': 'error', 'error': typeof e == 'map' ? e : <Ai>.failure('server', <Ai>.reason(message))});
+            return;
+        }
+        if (events == null) {
+            ctx.ended = true;
+            return;
+        }
+        if (typeof events == 'map') events = [events];
+        for (const event in events) ctx.queue.push_back(event);
     }
 
     /**
@@ -768,8 +817,9 @@ Ai: {
             acc.insert('id', event.get('id'));
             acc.insert('model', event.get('model'));
         } else if (type == 'text' || type == 'thinking') {
-            if (acc.get('kind') != type) <Ai>.flush(acc);
+            if (acc.get('kind') != type || acc.get('phase') != event.get('phase')) <Ai>.flush(acc);
             acc.insert('kind', type);
+            acc.insert('phase', event.get('phase')); // a message's phase (Ex. OpenAI's commentary or final_answer)
             acc.get('buffer').push_back(event.get('text'));
         } else if (type == 'thinking_signature') {
             acc.insert('signature', event.get('signature')); // the thinking being collected
@@ -780,6 +830,7 @@ Ai: {
             <Ai>.flush(acc);
             const part = {'type': 'tool_call', 'id': event.get('id'), 'name': event.get('name'), 'args': event.get('args')};
             if (event.get('args') == null) part.insert('invalid', event.get('text') ?? '');
+            if (event.get('item_id') != null) part.insert('item_id', event.get('item_id')); // the provider's id for it
             acc.get('parts').push_back(part);
         } else if (type == 'usage') {
             acc.insert('usage', event.get('usage'));
@@ -915,9 +966,12 @@ Ai: {
     /**
      * Call a tool's function with arguments by name: positional up to the last one given (Stof casts each to its
      * parameter's type). A required parameter left out is an error; an optional one left out before one that's given
-     * is null. An async function's result is a promise to await.
+     * is null. An async function's result is a promise to await. An MCP server's tool (`mcp`) runs on its server
+     * (a promise too).
      */
     fn invoke(tool: map, args: unknown) -> unknown {
+        const server = tool.get('mcp');
+        if (server != null) return server.run(tool, args);
         const func = tool.get('fn');
         if (func == null) throw(`the tool '${tool.get('name')}' has no function to run here`);
         if (typeof args != 'map') throw(`the arguments must be an object, not a ${typeof args}`);
@@ -945,6 +999,17 @@ Ai: {
             if (tool.get('name') == name) return tool;
         }
         null
+    }
+
+    #[static]
+    /**
+     * A request given as a map (Ex. JSON from a host), as an object to call with (drop it after: it holds what the
+     * call makes).
+     */
+    fn owned(request: map) -> obj {
+        const owned = new {};
+        for (const (key, value) in request) owned.set(key, value);
+        owned
     }
 
     #[static]
@@ -998,20 +1063,28 @@ Ai: {
         if (kind == null) return;
         const part = {'type': kind, 'text': acc.get('buffer').join('')};
         if (kind == 'thinking' && acc.get('signature') != null) part.insert('signature', acc.get('signature'));
+        if (acc.get('phase') != null) part.insert('phase', acc.get('phase'));
         acc.get('parts').push_back(part);
         acc.insert('kind', null);
         acc.insert('buffer', []);
         acc.insert('signature', null);
+        acc.insert('phase', null);
     }
 
     #[static]
     /**
-     * Close a call's stream, if it has one open.
+     * Close a call's stream, if it has one open (over Http, or an adapter's own).
      */
     fn end_stream(ctx: obj) {
         if (ctx.http != null) {
             Http::close(ctx.http);
             ctx.http = null;
+        }
+        if (ctx.source != null) {
+            const source = ctx.source;
+            ctx.source = null;
+            try source.close(ctx);
+            catch {} // closing is best effort: the call is over either way
         }
     }
 

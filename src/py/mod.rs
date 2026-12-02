@@ -35,6 +35,8 @@ pub struct Doc {
     /// The calls running with an id (call(.., id=...)), so exit(id) can stop one from another thread. Outside the
     /// document's lock, which the running call holds.
     calls: Mutex<FxHashMap<String, CallToken>>,
+    /// The AiHost library's state (ai_provider): its providers and the calls they're running. Made on first use.
+    ai_host: Mutex<Option<Py<PyAny>>>,
 }
 
 /// A call's id while it runs: removed when the call ends, however it ends.
@@ -141,7 +143,7 @@ impl Doc {
         // a new document is an empty object: host paths (get, set, call) start at its main root
         let mut graph = Graph::default();
         graph.ensure_main_root();
-        Self { inner: Mutex::new(DocInner { graph }), owner: AtomicU64::new(0), calls: Default::default() }
+        Self { inner: Mutex::new(DocInner { graph }), owner: AtomicU64::new(0), calls: Default::default(), ai_host: Mutex::new(None) }
     }
 
     #[pyo3(signature = (path, start = None))]
@@ -466,6 +468,33 @@ impl Doc {
     pub fn lib(&self, py: Python<'_>, lib: &str, name: &str, func: Py<PyAny>, is_async: bool) -> PyResult<()> {
         let mut doc = self.lock(py)?;
         set_py_lib_func(&mut doc.graph, lib, name, func, is_async);
+        Ok(())
+    }
+
+
+    #[pyo3(signature = (name, provider))]
+    /// Add a model provider that runs in Python, for the @formata/ai package: a provider with `'adapter': 'host'`
+    /// (and `'host': name`, or the same name) calls it. `provider` takes the call (a dict: `provider`, `model`,
+    /// `stream`, and `request`, the request as the hooks left it) and gives its events in the common format (a list,
+    /// or any iterable, Ex. a generator yielding them as they arrive). An exception is an error of the kind 'server';
+    /// give an error event (`{'type': 'error', 'error': {'kind': .., 'message': .., 'retry': ..}}`) to say more.
+    /// The first call gives the document the AiHost library (open, next, close), which the host adapter uses.
+    pub fn ai_provider(&self, py: Python<'_>, name: &str, provider: Py<PyAny>) -> PyResult<()> {
+        let host = {
+            let mut slot = self.ai_host.lock().map_err(|_| PyRuntimeError::new_err("the AI host state is poisoned"))?;
+            if slot.is_none() {
+                let code = std::ffi::CString::new(include_str!("ai_host.py")).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                let module = PyModule::from_code(py, &code, c"stof_ai_host.py", c"stof_ai_host")?;
+                let host = module.getattr("AiHost")?.call0()?;
+                let mut doc = self.lock(py)?;
+                for func in ["open", "next", "close"] {
+                    set_py_lib_func(&mut doc.graph, "AiHost", func, host.getattr(func)?.unbind(), false);
+                }
+                *slot = Some(host.unbind());
+            }
+            slot.as_ref().map(|host| host.clone_ref(py)).unwrap()
+        };
+        host.bind(py).getattr("providers")?.set_item(name, provider)?;
         Ok(())
     }
 
