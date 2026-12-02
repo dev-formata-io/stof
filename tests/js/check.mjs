@@ -678,6 +678,25 @@ async function browser(url) {
     return response.headers.get('location');
 }
 
+await check('ai: doc.ai() gives the document the AI package, built in (once; import too)', async () => {
+    const doc = await StofDoc.new();
+    await doc.ai();
+    doc.parse(`
+        Ai ai: {}
+        #[init] fn mock() { self.ai.provider('test', {'adapter': 'mock', 'script': [{'text': 'built in'}, {'text': 'again'}]}); }
+        fn ask() -> str { const response = await self.ai.chat({'model': 'test/m', 'messages': []}); response.get('text') }
+    `);
+    assert(await doc.call('ask') === 'built in', 'a call with the package');
+    await doc.ai();
+    doc.parse("import '@formata/ai' as self.again;");
+    assert(await doc.call('ask') === 'again', 'still one package (loading or importing it again is skipped)');
+    assert(doc.get('again.AiAdapters') == null, 'the import after ai() added nothing');
+
+    const other = await StofDoc.new();
+    await other.ai();
+    assert(other.get('AiPackage.AiAdapters') != null, 'each document loads it');
+});
+
 await check('mcp: doc.mcpLogin logs in with OAuth (registration, PKCE, state and issuer checks), and refreshes', async () => {
     const fake = await fakeOAuth();
     try {

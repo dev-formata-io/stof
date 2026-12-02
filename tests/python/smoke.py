@@ -605,6 +605,23 @@ def mcp_login():
     finally:
         fake.close()
 
+def ai_package():
+    doc = Doc()
+    doc.ai()
+    doc.parse("""
+        Ai ai: {}
+        #[init] fn mock() { self.ai.provider('test', {'adapter': 'mock', 'script': [{'text': 'built in'}, {'text': 'again'}]}); }
+        fn ask() -> str { const response = await self.ai.chat({'model': 'test/m', 'messages': []}); response.get('text') }
+    """)
+    assert doc.call('ask') == 'built in'
+    doc.ai()
+    doc.parse("import '@formata/ai' as self.again;")
+    assert doc.call('ask') == 'again', 'still one package'
+    assert doc.get('again.AiAdapters') is None, 'the import after ai() added nothing'
+    other = Doc()
+    other.parse("import '@formata/ai';\nAi ai: {}")
+    assert other.get('AiAdapters') is not None, "import '@formata/ai' without a file"
+
 def keys():
     secret = Doc.generate_key(); public = Doc.public_key(secret)
     assert secret != Doc.generate_key()
@@ -619,7 +636,7 @@ def keys():
     assert doc.call('check', [order, public, signature]) is True
 
 for name, fn in [('empty document', empty_document), ('calls', calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('values', values), ('memory limit', memory_limit),
-                 ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login)]:
+                 ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login), ('AI package', ai_package)]:
     check(name, fn)
 print(f'{failed} failed' if failed else 'all ok')
 raise SystemExit(1 if failed else 0)

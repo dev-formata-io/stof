@@ -144,6 +144,11 @@ pub struct Graph {
     #[serde(skip)]
     pub packages: rustc_hash::FxHashMap<arcstr::ArcStr, crate::model::stof_std::import::PackageState>,
 
+    /// Packages this document has without a file (Ex. "formata/ai", with the "ai" feature): `import '@name'` uses one
+    /// when the package directory (stof/) has no file for it. Never stored in documents.
+    #[serde(skip)]
+    pub builtin_packages: rustc_hash::FxHashMap<arcstr::ArcStr, bytes::Bytes>,
+
     /// Attributes the html format writes only when allowed (`style`, `action`, `formaction`). Set by the host with
     /// `allow_html_attributes`.
     #[serde(skip)]
@@ -197,6 +202,7 @@ impl Default for Graph {
             import_cache: None,
             import_vendor_only: false,
             packages: Default::default(),
+            builtin_packages: Default::default(),
             html_tags: None,
             html_attributes: None,
             keep_source: false,
@@ -204,10 +210,29 @@ impl Default for Graph {
         };
         graph.load_std_formats();
         graph.insert_std_lib();
+        #[cfg(feature = "ai")]
+        graph.register_package("formata/ai", bytes::Bytes::from_static(crate::model::builtin::AI_BSTF));
         graph
     }
 }
 impl Graph {
+    /// Give this document a package without a file: `import '@name'` (Ex. name "formata/ai" for '@formata/ai') parses
+    /// these bytes (bstf: a document compiled with `blobify('bstf', ..)`) when the package directory (stof/) has no
+    /// file for it. A document has a package once: an import after the first is skipped. Registering a name again
+    /// replaces its bytes.
+    pub fn register_package(&mut self, name: &str, bstf: bytes::Bytes) {
+        self.builtin_packages.insert(name.trim_start_matches('@').into(), bstf);
+    }
+
+    #[cfg(feature = "ai")]
+    /// The AI package (@formata/ai, official/ai): `Ai`, `McpServer`, and the adapters, as the root object `AiPackage`
+    /// (once: nothing happens when the document already has it, Ex. from `import '@formata/ai'`). The same as parsing
+    /// `import '@formata/ai' as AiPackage;`.
+    pub fn load_ai(&mut self) -> Result<(), Error> {
+        if self.packages.get("formata/ai").is_some_and(|state| state.loaded) { return Ok(()); }
+        self.parse_stof_src("import '@formata/ai' as AiPackage;", None, Profile::prod())
+    }
+
     /// Create a new graph with an ID.
     pub fn new(id: impl Into<SId>) -> Self {
         Self {

@@ -72,6 +72,69 @@ fn official_packages() {
 }
 
 
+#[cfg(feature = "ai")]
+/// The package built into the crate (official/ai/ai.bstf, the "ai" feature): `import '@formata/ai'` and
+/// Graph::load_ai without a file.
+mod built_in {
+    use stof::{model::{Graph, Profile}, runtime::{Runtime, Val}};
+
+    const CHAT: &str = r#"
+        Ai ai: {}
+        #[init] fn mock() { self.ai.provider('test', {'adapter': 'mock', 'script': [{'text': 'built in'}]}); }
+        fn ask() -> str { const response = await self.ai.chat({'model': 'test/m', 'messages': []}); response.get('text') }
+    "#;
+
+    #[test]
+    fn import_without_a_file() {
+        let mut graph = Graph::default();
+        graph.parse_stof_src(&format!("import '@formata/ai';\n{CHAT}"), None, Profile::prod()).unwrap();
+        assert_eq!(Runtime::call(&mut graph, "ask", vec![]).unwrap(), Val::from("built in"));
+        assert!(graph.find_node_named("root.AiAdapters", None).is_some(), "into the importing object, like a .pkg");
+
+        // a document has it once: another import is skipped (its types are the document's)
+        graph.parse_stof_src("import '@formata/ai' as self.again;", None, Profile::prod()).unwrap();
+        assert_eq!(graph.typemap.get("Ai").map(|types| types.len()), Some(1));
+        graph.load_ai().unwrap();
+        assert!(graph.find_root_named("AiPackage").is_none(), "load_ai does nothing either");
+    }
+
+    /// The names of a document's fields and functions, sorted.
+    fn names(graph: &Graph) -> Vec<String> {
+        let mut names: Vec<String> = graph.data.values().map(|data| data.name.as_ref().to_string()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    /// official/ai/ai.bstf is the package as it is now: every field and function, by name. When this fails, the
+    /// package changed without generating it again: `stof run project.stof -a ai`.
+    fn built_in_is_current() {
+        let mut source = Graph::default();
+        source.allow_system();
+        source.quiet(true);
+        source.parse_stof_src("import pkg './official/ai';", None, Profile::prod()).unwrap();
+        let mut built_in = Graph::default();
+        built_in.parse_stof_src("import '@formata/ai';", None, Profile::prod()).unwrap();
+        let (source, built_in) = (names(&source), names(&built_in));
+        let missing: Vec<&String> = source.iter().filter(|name| !built_in.contains(name)).collect();
+        let extra: Vec<&String> = built_in.iter().filter(|name| !source.contains(name)).collect();
+        assert!(source == built_in, "official/ai/ai.bstf is older than the package (run `stof run project.stof -a ai`): missing {missing:?}, extra {extra:?}");
+    }
+
+    #[test]
+    fn load_ai() {
+        let mut graph = Graph::default();
+        graph.load_ai().unwrap();
+        assert!(graph.find_node_named("AiPackage.AiAdapters", None).is_some(), "the root object AiPackage");
+        graph.parse_stof_src(CHAT, None, Profile::prod()).unwrap();
+        assert_eq!(Runtime::call(&mut graph, "ask", vec![]).unwrap(), Val::from("built in"));
+        graph.load_ai().unwrap();
+        assert_eq!(graph.typemap.get("Ai").map(|types| types.len()), Some(1), "once");
+        assert!(graph.find_node_named("AiPackage.TestAiValues", None).is_none() && graph.find_node_named("TestAiValues", None).is_none(), "without its tests");
+    }
+}
+
+
 #[cfg(feature = "http")]
 /// Calls over HTTP to a local server that plays recorded Chat Completions responses (official/ai/tests/fixtures),
 /// sent in small pieces so the stream is split anywhere, as a real one is.

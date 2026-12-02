@@ -1,0 +1,97 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+// Tests of skills: a SKILL.md as a skill, a request's skills in the system prompt (listed, or whole when inline), and
+// the read_skill tool an agent reads them with.
+
+Ai SkillsTests: {
+    /// A skill's SKILL.md.
+    fn stof_md() -> str {
+        "---\nname: stof\ndescription: 'Write Stof: syntax, types, and the standard library.'\n---\n\n# Stof\n\nUse `self.` for fields.\n"
+    }
+
+    fn stof_skill() -> map {
+        <Ai>.skill(self.stof_md(), {'references/libs/Std.md': '# Std\npln, assert, ...'})
+    }
+
+    #[test]
+    fn a_skill_from_its_text() {
+        const skill = self.stof_skill();
+        assert_eq(skill.get('name'), 'stof');
+        assert_eq(skill.get('description'), 'Write Stof: syntax, types, and the standard library.');
+        assert_eq(skill.get('content'), "# Stof\n\nUse `self.` for fields.\n");
+        assert_eq(skill.get('files').keys().len(), 1);
+
+        let error = null;
+        try <Ai>.skill('# No front matter');
+        catch (e: map) error = e;
+        assert_eq(error.get('kind'), 'bad_request');
+        assert(error.get('message').contains('name'));
+    }
+
+    #[test]
+    fn skills_in_a_request() {
+        self.provider('sk-req', {'adapter': 'mock', 'script': [{'text': 'ok'}, {'text': 'ok'}]});
+        const style = {'name': 'style', 'description': 'House style', 'content': 'Short sentences.', 'inline': true};
+        using request = new { model: 'sk-req/m', system: 'You write Stof.', messages: [], skills: [self.stof_skill(), style] };
+        await self.chat(request);
+        const sent = self.providers.get('sk-req').requests[0];
+        const system = sent.get('system');
+        assert(system.starts_with('You write Stof.'), system);
+        assert(system.contains('<skill name="style">\nShort sentences.\n</skill>'), 'an inline skill is there whole');
+        assert(system.contains('- stof: Write Stof: syntax, types, and the standard library.'), 'the others are listed');
+        assert(!system.contains('Use `self.`'), "a listed skill's content waits for read_skill");
+        const tool = <Ai>.find_tool(sent.get('tools'), 'read_skill');
+        assert_eq(tool.get('schema').get('properties').get('name').get('enum'), ['stof'], 'only the listed skills');
+
+        using inline_only = new { model: 'sk-req/m', messages: [], skills: [style] };
+        await self.chat(inline_only);
+        const second = self.providers.get('sk-req').requests[1];
+        assert_null(<Ai>.find_tool(second.get('tools') ?? [], 'read_skill'), 'no tool when every skill is inline');
+        assert(second.get('system').contains('Short sentences.'));
+    }
+
+    #[test]
+    fn an_agent_reads_a_skill() {
+        self.provider('sk-agent', {'adapter': 'mock', 'script': [
+            {'tool_calls': [
+                {'name': 'read_skill', 'args': {'name': 'stof'}},
+                {'name': 'read_skill', 'args': {'name': 'stof', 'file': 'references/libs/Std.md'}},
+                {'name': 'read_skill', 'args': {'name': 'stof', 'file': 'nope.md'}},
+                {'name': 'read_skill', 'args': {'name': 'python'}},
+            ]},
+            {'text': 'Done.'},
+        ]});
+        using request = new { model: 'sk-agent/m', messages: [{'role': 'user', 'content': 'Write a Stof config.'}], skills: [self.stof_skill()] };
+        const run = await self.agent(request);
+        assert_eq(run.stop, 'end');
+        const results = run.messages[2].content;
+        assert_eq([results[0].content, results[0].error], ["# Stof\n\nUse `self.` for fields.\n", false]);
+        assert_eq(results[1].content, '# Std\npln, assert, ...');
+        assert(results[2].error && results[2].content.contains("no file 'nope.md'") && results[2].content.contains('references/libs/Std.md'), results[2].content);
+        assert(results[3].error && results[3].content.contains("no skill named 'python'"), results[3].content);
+    }
+
+    #[test]
+    fn skills_from_a_host() {
+        self.provider('sk-host', {'adapter': 'mock', 'script': [{'text': 'ok'}]});
+        const response = await self.chat({'model': 'sk-host/m', 'messages': [], 'skills': [{'name': 'notes', 'description': 'Take notes', 'content': 'Bullets.'}]});
+        assert_eq(response.get('text'), 'ok');
+        const sent = self.providers.get('sk-host').requests[0];
+        assert(sent.get('system').contains('- notes: Take notes'));
+    }
+}

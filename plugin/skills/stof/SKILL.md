@@ -735,6 +735,51 @@ await doc.call('plugins.weather.forecast');                       // sees itself
 doc.remove('plugins.weather');                                    // when it's turned off
 ```
 
+## AI: `@formata/ai`
+
+The built-in AI package calls models, runs `#[tool]` functions, and runs agents, with hooks around every step. Read
+`references/ai.md` for every field, event, hook, error, and adapter.
+
+```stof
+import '@formata/ai';   // built in: the CLI, Rust (`ai` feature), Python; TypeScript: `await doc.ai()` first
+
+Ai ai: {}
+
+desk: {
+    #[tool({'description': 'Look up an order', 'params': {'id': 'the order number'}})]
+    fn order(id: int) -> map { {'id': id, 'status': 'shipped'} }
+
+    #[ai-before]                                  // every model call: change ctx.request, or return a refusal
+    fn cap(ctx: obj) -> unknown { if (ctx.request.max_tokens == null) ctx.request.max_tokens = 1000; null }
+}
+
+#[main]
+fn main() {
+    self.ai.provider('anthropic', {'adapter': 'anthropic', 'key': 'anthropic'});   // key: a name the host gave
+    self.ai.provider('test', {'adapter': 'mock', 'script': [{'text': 'Hi!'}]});    // no network
+    using request = new {
+        model: 'anthropic/claude-sonnet-5-5',      // 'provider/model'
+        messages: [new { role: 'user', content: 'Where is order 1042?' }],
+    };
+    const run = await self.ai.agent(request, self.desk);   // run.text, run.stop, run.usage, run.messages
+}
+```
+
+- Adapters: `openai_chat` (default; Chat Completions and compatible servers), `openai` (Responses API), `anthropic`,
+  `host` (the host makes the call: `doc.aiProvider` / `doc.ai_provider`), `mock` (a `script` of replies).
+- `chat(request, handlers)` gives a response (`text`, `message`, `tool_calls`, `stop`, `usage`); `stream` + `next`
+  read events; `agent` loops over tool calls until `stop` is `'end'` or a limit (`limits: {turns, tool_calls, time}`).
+- Hooks on handler objects: `#[ai-before]`, `#[ai-after]`, `#[ai-error]` (before is always paired with after or
+  error), `#[ai-event]` (makes calls stream), `#[ai-approve]` (return non-null to refuse a tool call), `#[ai-result]`.
+  A request's `meta` (never sent) carries who the call is for.
+- `usage`: `input` (not cached), `output`, `cache_read`, `cache_write`, `reasoning`. Errors are thrown maps: `kind`
+  (`auth`, `rate_limit`, `quota`, `overloaded`, `server`, `network`, `bad_request`, `too_long`, `denied`, `cancelled`,
+  `hook`), `message`, `retry`, `status`. Requests can have `retries` and `fallback` models.
+- `McpServer docs: { url: '...', key: 'docs', prefix: 'docs_' }`; `tools: await self.docs.tools()` in a request.
+- Skills: `skills: [<Ai>.skill(skill_md_text, {'path': text})]`; the model reads them with a `read_skill` tool.
+- Hosts give keys with `secret(name, key, hosts)` and allow hosts with `allowHttp`; the document sees only a
+  placeholder. From a host, `doc.call('ai.chat', {..})` takes and gives plain maps (`toPlain` in JS).
+
 ## Standard library reference
 
 Read `references/libs/<file>` for full signatures and examples.

@@ -279,7 +279,7 @@ export interface StofProcOptions {
  * Stof document.
  */
 export class StofDoc {
-    static readonly VERSION = '0.13.0';
+    static readonly VERSION = '0.14.0';
     private static initialized?: Promise<unknown>;
     private static wasmMutex = new WasmMutex();
     stof: Stof;
@@ -296,6 +296,8 @@ export class StofDoc {
     private activeCall: number | null = null;
     /** Providers this host runs for the AI package (aiProvider), and their calls in progress. */
     private aiHost: AiHost | null = null;
+    /** Whether the AI package is loaded (ai()). */
+    private aiRegistered = false;
     private static callCount = 0;
     /** Calls started with call()/callSource() and not done, by id; true once exit() asked to stop one not started yet. */
     private pendingCalls = new Map<string, boolean>();
@@ -519,6 +521,23 @@ export class StofDoc {
             this.aiHost = host;
         }
         this.aiHost.set(name, provider);
+    }
+
+
+    /**
+     * Give this document the AI package (@formata/ai: the Ai type, McpServer, and the adapters; see its README), so
+     * its code can use them: as the root object AiPackage now, and with `import '@formata/ai'` in what you parse after
+     * (a document has it once). The package ships with this SDK, compiled, and is imported only when this is first
+     * called (a module of its own, so bundlers split it off): nothing to install or fetch, in browsers too. Call it
+     * before parsing code that uses its types.
+     * Ex. const doc = await StofDoc.new(); await doc.ai(); doc.parse(`Ai ai: {}`);
+     */
+    async ai(): Promise<void> {
+        if (this.aiRegistered) return;
+        const { aiBstf } = await import('./ai_bstf.js');
+        this.stof.registerPackage('formata/ai', Uint8Array.from(atob(aiBstf), (c) => c.charCodeAt(0)));
+        this.aiRegistered = true;
+        this.parse("import '@formata/ai' as AiPackage;");
     }
 
 

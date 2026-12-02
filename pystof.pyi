@@ -85,6 +85,14 @@ class Doc:
         it can't call back into the document that called it (that raises), but it can call other documents.
         """
 
+    def ai(self) -> None:
+        """
+        Give this document the AI package (@formata/ai: the Ai type, McpServer, and the adapters; see its README), so
+        its code can use them: as the root object AiPackage now, and with `import '@formata/ai'` in what you parse
+        after (a document has it once). It's built into this module: nothing to install or fetch. Call it before
+        parsing code that uses its types.
+        """
+
     def ai_provider(self, name: str, provider: Callable[[Dict[str, Any]], Iterable[Dict[str, Any]]]) -> None:
         """
         Add a model provider that runs in Python, for the @formata/ai package: a provider with `'adapter': 'host'`

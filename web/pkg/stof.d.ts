@@ -80,6 +80,11 @@ export class Stof {
      */
     quiet(quiet?: boolean | null): void;
     /**
+     * Give this document a package without a file (Graph::register_package): `import '@name'` parses these bytes
+     * (bstf) when there's no file for it. The SDK's doc.ai() registers the AI package this way.
+     */
+    registerPackage(name: string, bytes: any): void;
+    /**
      * Remove a field, function, or object by path (Ex. "config.staging"), like drop() in Stof.
      * A field that holds an object drops the object too, unless shallow (then only the field is removed).
      * Returns whether anything was removed.
@@ -290,6 +295,7 @@ export interface InitOutput {
     readonly stof_objImport: (a: number, b: any, c: any) => [number, number, number];
     readonly stof_parse: (a: number, b: number, c: number, d: any, e: number, f: number) => [number, number, number];
     readonly stof_quiet: (a: number, b: number) => [number, number];
+    readonly stof_registerPackage: (a: number, b: number, c: number, d: any) => [number, number];
     readonly stof_remove: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly stof_report: (a: number, b: number) => [number, number, number, number];
     readonly stof_result: (a: number, b: number) => [number, number, number];

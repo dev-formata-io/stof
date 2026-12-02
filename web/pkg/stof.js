@@ -241,6 +241,20 @@ export class Stof {
         }
     }
     /**
+     * Give this document a package without a file (Graph::register_package): `import '@name'` parses these bytes
+     * (bstf) when there's no file for it. The SDK's doc.ai() registers the AI package this way.
+     * @param {string} name
+     * @param {any} bytes
+     */
+    registerPackage(name, bytes) {
+        const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.stof_registerPackage(this.__wbg_ptr, ptr0, len0, bytes);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Remove a field, function, or object by path (Ex. "config.staging"), like drop() in Stof.
      * A field that holds an object drops the object too, unless shallow (then only the field is removed).
      * Returns whether anything was removed.
@@ -1274,7 +1288,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 11399, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 11400, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_3b9afeaa82ee37f3___convert__closures_____invoke___wasm_bindgen_3b9afeaa82ee37f3___JsValue__core_608f92abc48d28da___result__Result_____wasm_bindgen_3b9afeaa82ee37f3___JsError___true_);
             return ret;
         },

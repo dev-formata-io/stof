@@ -994,6 +994,8 @@ Ai: {
     fn invoke(tool: map, args: unknown) -> unknown {
         const server = tool.get('mcp');
         if (server != null) return server.run(tool, args);
+        const skills = tool.get('skills');
+        if (skills != null) return <Ai>.read_skill(skills, args);
         const func = tool.get('fn');
         if (func == null) throw(`the tool '${tool.get('name')}' has no function to run here`);
         if (typeof args != 'map') throw(`the arguments must be an object, not a ${typeof args}`);
@@ -1042,9 +1044,15 @@ Ai: {
     fn copy_request(request: obj, hooks: map, on: obj, messages?: list) -> obj {
         const tools = <Ai>.items(request.get('tools'));
         for (const tool in hooks.get('tools')) tools.push_back(tool);
+        let system = request.get('system');
+        const skills = <Ai>.items(request.get('skills'));
+        if (skills.len() > 0) {
+            system = <Ai>.skills_prompt(system, skills);
+            if (skills.any((skill: unknown): bool => skill.get('inline') != true)) tools.push_back(<Ai>.skills_tool(skills));
+        }
         new {
             model: request.get('model'),
-            system: request.get('system'),
+            system,
             messages: messages ?? request.get('messages') ?? [],
             tools,
             tool_choice: request.get('tool_choice'),
@@ -1058,6 +1066,101 @@ Ai: {
             options: <Ai>.plain_fields(request.get('options')),
             meta: request.get('meta') ?? map(), // the caller's, as given (Ex. who the call is for)
         } on on
+    }
+
+    #[static]
+    /**
+     * A skill from its SKILL.md text: a map with `name` and `description` (from the text's front matter, the YAML
+     * between `---` lines), `content` (the rest), and `files` (other files of the skill by path, Ex.
+     * `{'references/api.md': '...'}`, which the model can read too). Give skills in a request's `skills`.
+     */
+    fn skill(text: str, files: map = null) -> map {
+        let content = text.trim_start();
+        let front = map();
+        if (content.starts_with('---')) {
+            const rest = content.substring(3);
+            const end = rest.index_of('\n---');
+            if (end >= 0) {
+                using holder = new {};
+                parse(rest.substring(0, end), holder, 'yaml');
+                front = <Ai>.plain(holder);
+                content = rest.substring(end + 4).trim_start();
+            }
+        }
+        const name = front.get('name');
+        if (typeof name != 'str' || name == '') throw(<Ai>.failure('bad_request', "a skill's SKILL.md needs a name in its front matter (---\nname: ..\ndescription: ..\n---)"));
+        {'name': name, 'description': (front.get('description') ?? '') as str, 'content': content, 'files': files ?? map()}
+    }
+
+    #[static]
+    /**
+     * The system prompt with a request's skills: each skill's name and description, to read with the read_skill tool
+     * when a task calls for it (a skill with `inline: true` is there whole instead).
+     */
+    fn skills_prompt(system: unknown, skills: list) -> str {
+        const parts = [];
+        const text = system == null ? '' : <Ai>.text_of(system);
+        if (text != '') parts.push_back(text);
+        const listed = [];
+        for (const skill in skills) {
+            if (skill.get('inline') == true) {
+                parts.push_back(`<skill name="${skill.get('name')}">\n${skill.get('content') ?? ''}\n</skill>`);
+            } else {
+                listed.push_back(`- ${skill.get('name')}: ${skill.get('description') ?? ''}`);
+            }
+        }
+        if (listed.len() > 0) {
+            parts.push_back(`You have skills: instructions for kinds of tasks. Before you do a task a skill covers, read the skill with the read_skill tool, and follow it.\n${listed.join('\n')}`);
+        }
+        parts.join('\n\n')
+    }
+
+    #[static]
+    /**
+     * The read_skill tool for a request's skills: the model reads a skill (or one of its files) when it needs it.
+     */
+    fn skills_tool(skills: list) -> map {
+        const names = [];
+        for (const skill in skills) {
+            if (skill.get('inline') != true) names.push_back(skill.get('name'));
+        }
+        {
+            'name': 'read_skill',
+            'description': "Read one of your skills (instructions for a kind of task) before doing that kind of task, or one of a skill's files that it points to.",
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'name': {'type': 'string', 'enum': names, 'description': 'the skill'},
+                    'file': {'type': 'string', 'description': "a file the skill points to (Ex. 'references/api.md'); leave it out for the skill itself"},
+                },
+                'required': ['name'],
+            },
+            'skills': skills,
+        }
+    }
+
+    #[static]
+    /**
+     * What read_skill gives: a skill's content, or one of its files.
+     */
+    fn read_skill(skills: list, args: unknown) -> str {
+        const name = args?.get('name');
+        for (const skill in skills) {
+            if (skill.get('name') != name) continue;
+            const file = args.get('file');
+            if (file == null || file == '' || file == 'SKILL.md') return skill.get('content') ?? '';
+            const files = skill.get('files') ?? map();
+            const found = files.get(file) ?? files.get(file.starts_with('./') ? file.substring(2) : file);
+            if (found == null) {
+                const paths = [];
+                for (const path in files.keys()) paths.push_back(path);
+                throw(`the skill '${name}' has no file '${file}' (its files: ${paths.join(', ')})`);
+            }
+            return found as str;
+        }
+        const names = [];
+        for (const skill in skills) names.push_back(skill.get('name'));
+        throw(`there's no skill named '${name}' (the skills: ${names.join(', ')})`);
     }
 
     #[static]

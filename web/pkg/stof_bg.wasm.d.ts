@@ -28,6 +28,7 @@ export const stof_new: () => number;
 export const stof_objImport: (a: number, b: any, c: any) => [number, number, number];
 export const stof_parse: (a: number, b: number, c: number, d: any, e: number, f: number) => [number, number, number];
 export const stof_quiet: (a: number, b: number) => [number, number];
+export const stof_registerPackage: (a: number, b: number, c: number, d: any) => [number, number];
 export const stof_remove: (a: number, b: number, c: number, d: number) => [number, number, number];
 export const stof_report: (a: number, b: number) => [number, number, number, number];
 export const stof_result: (a: number, b: number) => [number, number, number];

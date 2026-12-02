@@ -472,6 +472,15 @@ impl Doc {
     }
 
 
+    /// Give this document the AI package (@formata/ai: the Ai type, McpServer, and the adapters; see its README), so
+    /// its code can use them: as the root object AiPackage now, and with `import '@formata/ai'` in what you parse
+    /// after (a document has it once). It's built into this module: nothing to install or fetch. Call it before
+    /// parsing code that uses its types.
+    pub fn ai(&self, py: Python<'_>) -> PyResult<()> {
+        let mut doc = self.lock(py)?;
+        doc.graph.load_ai().map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
     #[pyo3(signature = (name, provider))]
     /// Add a model provider that runs in Python, for the @formata/ai package: a provider with `'adapter': 'host'`
     /// (and `'host': name`, or the same name) calls it. `provider` takes the call (a dict: `provider`, `model`,

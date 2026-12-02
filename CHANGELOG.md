@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.14.0
+
+AI in Stof: `@formata/ai`, built in, calls OpenAI, Anthropic, and compatible models, runs `#[tool]` functions and
+MCP servers' tools in agents, and puts hooks around every model and tool call, so a pricing or policy layer (Ex.
+Limitr) can meter, route, and allow them. Under it: streaming HTTP, keys a document can use but never see, and calls
+a host can stop. Also: built-in packages, quiet caught errors, `++`/`--`/`??=`, and destructuring assignment.
 
 ### `@formata/ai`: models, tools, agents, and hooks in Stof
 
@@ -80,9 +85,30 @@ repository's `pkg.stof` imports it, so `stof test` here runs their tests with St
   trade the refresh token for a new one. The host opens the browser (`authorize(url)` gives back the URL it came back
   to). Tested against a fake OAuth server in `tests/js/check.mjs` and `tests/python/smoke.py` (registration, PKCE
   checked by the server, refresh, a forged state, another issuer's answer, another issuer's metadata).
+- **Built in:** the package is compiled (`official/ai/ai.bstf`, made by `stof run project.stof -a ai`, which `main`
+  runs too) and built into Stof, so there's nothing to install. Stof code imports it with `import '@formata/ai'`
+  (the crate's new `ai` feature, part of `full`, so the CLI and the Python module have it); a file in the package
+  directory is used instead when there is one. TypeScript: `await doc.ai()` (the SDK ships it as its own module,
+  `web/ai_bstf.ts`, imported only when `ai()` is first called, so bundlers split it off and browsers load it like any
+  module). Python: `doc.ai()`. Rust: `Graph::load_ai()`. A document has it once: loading or importing it again is
+  skipped. `tests/ai.rs` (`built_in`) checks the built-in package matches the source (every field and function, so a
+  package change without generating it again fails), and the imports.
+- **Skills:** a request's `skills` (`<Ai>.skill(text, files)` makes one from a SKILL.md: its front matter's `name`
+  and `description`, its content, and its files) are listed in the system prompt by name and description, and the
+  model reads the ones a task needs with the `read_skill` tool (a skill or one of its files), through the hooks like
+  any tool; a skill with `inline: true` is in the system prompt whole. Tests: `tests/skills.stof`.
 - **Live checks:** `official/ai/live/mcp.ts` checks the MCP client against DeepWiki's public server (its revision,
   tools, and a call), an agent using its tools (with an Anthropic key), and a server that needs an OAuth login
-  (`MCP_OAUTH_SERVER`, in your browser). `live/package.ts` has what the live scripts share.
+  (`MCP_OAUTH_SERVER`, in your browser). `official/ai/live/openai.ts` checks both OpenAI adapters (`openai_chat` and
+  `openai`) against OpenAI's APIs: a call from the host, streamed events, an agent with a tool, and a wrong key for
+  each, then the Responses API taking back encrypted reasoning, phases, and call item ids across turns, and cached
+  input on a repeated prefix (`OPENAI_API_KEY`, `MODEL`). `live/package.ts` has what the live scripts share.
+- **Guides:** `official/ai/docs/`: getting started, providers, tools and agents, hooks (metering, routing, allowing
+  tools), MCP servers (OAuth included), and hosts (TypeScript, Python, Rust). Their examples run as written (the mock
+  provider stands in for keys). They aren't in the package; the README stays the reference.
+- **The Stof skill knows it:** `SKILL.md` (in `content/` and `plugin/skills/stof/`) has an AI section, and
+  `references/ai.md` is the package's README (`npm run skill` in `web/` copies it, with the library references);
+  `content/stof.zip` is rebuilt from the plugin's skill, and the plugin is 0.14.0.
 - **Numbers from JavaScript hosts:** a JavaScript number is a float in Stof, so `max_tokens: 100` from a TypeScript
   host went out as `100.0`, which Anthropic refuses ("Input should be a valid integer"). Request bodies (`<Ai>.json`)
   now write whole floats as integers, all the way down (`<Ai>.whole`): JSON has one kind of number.
@@ -92,6 +118,13 @@ repository's `pkg.stof` imports it, so `stof test` here runs their tests with St
 - **Tests:** each test file is an Ai of its own. `tests/ai.rs` runs them (also one at a time, failing any that leaves
   objects behind), checks that the prod profile leaves the tests out, and makes calls over HTTP to a local server
   playing recorded Chat Completions and Anthropic responses and MCP servers, modern and legacy (`--features http`).
+
+### Built-in packages, and bstf of one object
+
+- **`Graph::register_package(name, bstf)`** (JS: `registerPackage`): a package without a file. `import '@name'` uses
+  it when the package directory has no file for it (or the document can't read files), once per document.
+- **A bstf of one object** (`blobify('bstf', self.package)`) imported into an object brings that object's contents.
+  Before, nothing came: only a main root was absorbed, and such a bstf has none.
 
 ### Caught errors stay quiet
 

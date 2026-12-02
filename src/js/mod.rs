@@ -686,6 +686,15 @@ impl Stof {
         }
     }
 
+    #[wasm_bindgen(js_name = registerPackage)]
+    /// Give this document a package without a file (Graph::register_package): `import '@name'` parses these bytes
+    /// (bstf) when there's no file for it. The SDK's doc.ai() registers the AI package this way.
+    pub fn register_package(&self, name: &str, bytes: JsValue) -> Result<(), String> {
+        let mut graph = self.graph_mut()?;
+        graph.register_package(name, Bytes::from(Uint8Array::from(bytes).to_vec()));
+        Ok(())
+    }
+
     #[wasm_bindgen(js_name = stringExport)]
     /// String export, using a format of choice.
     pub fn string_export(&self, format: &str, node: JsValue) -> Result<String, String> {
