@@ -71,6 +71,18 @@ repository's `pkg.stof` imports it, so `stof test` here runs their tests with St
   generator. Any adapter can stream a call's events itself the same way: `send` gives true, then `next(ctx)` gives
   events and `close(ctx)` stops it. `official/ai/live/anthropic.ts` checks the package against Anthropic's API from a
   TypeScript host with a real key.
+- **MCP login (OAuth):** `doc.mcpLogin(options)` in TypeScript (`web/mcp.ts`) and `doc.mcp_login(...)` in Python
+  log in to an MCP server as the MCP authorization spec says: the server's protected resource metadata (from its
+  challenge, by asking the server, or the well-known URLs), the authorization server's metadata (RFC 8414 or OpenID
+  Connect, its issuer checked), a client id (pre-registered, a Client ID Metadata Document, or dynamic registration),
+  PKCE (S256, required), the `resource` parameter, the answer's state and issuer checked (RFC 9207), and the code
+  traded for tokens. The document gets the access token as the McpServer's key, and `mcpRefresh` / `mcp_refresh`
+  trade the refresh token for a new one. The host opens the browser (`authorize(url)` gives back the URL it came back
+  to). Tested against a fake OAuth server in `tests/js/check.mjs` and `tests/python/smoke.py` (registration, PKCE
+  checked by the server, refresh, a forged state, another issuer's answer, another issuer's metadata).
+- **Live checks:** `official/ai/live/mcp.ts` checks the MCP client against DeepWiki's public server (its revision,
+  tools, and a call), an agent using its tools (with an Anthropic key), and a server that needs an OAuth login
+  (`MCP_OAUTH_SERVER`, in your browser). `live/package.ts` has what the live scripts share.
 - **Numbers from JavaScript hosts:** a JavaScript number is a float in Stof, so `max_tokens: 100` from a TypeScript
   host went out as `100.0`, which Anthropic refuses ("Input should be a valid integer"). Request bodies (`<Ai>.json`)
   now write whole floats as integers, all the way down (`<Ai>.whole`): JSON has one kind of number.

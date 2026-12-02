@@ -391,15 +391,45 @@ agreed revision. A session the server ended (a 404) is started again once. Which
 a request that fails before it's known (Ex. a bad key) leaves it unknown, so the next one finds out.
 
 **Errors** are thrown as maps like the Ai's: `kind` (auth, bad_request, server, network), `message`, `retry`,
-`status`, and the JSON-RPC `code` and `data` when the server sent an error. A refusal (401, or 403 for a token without the
-scopes a call needs) also has what a host needs to log in with OAuth: `challenge`, the server's WWW-Authenticate
-Bearer parameters (`resource_metadata`, `scope`, `error`, ...), and `resource`, the server's URL (the resource a token
-is asked for). The host runs the login and gives the token as a key; the next request uses it. A server that asks for more input
-(elicitation, sampling) is an error: this client doesn't offer them.
+`status`, and the JSON-RPC `code` and `data` when the server sent an error. A refusal (401, or 403 for a token without
+the scopes a call needs) also has `challenge`, the server's WWW-Authenticate Bearer parameters (`resource_metadata`,
+`scope`, `error`, ...), and `resource`, the server's URL. A server that asks for more input (elicitation, sampling) is
+an error: this client doesn't offer them.
+
+**Logging in (OAuth).** A server that needs a login gets its token from the host, since logging in takes a browser.
+The TypeScript and Python documents do the rest: `doc.mcpLogin` (`doc.mcp_login` in Python) follows the MCP
+authorization spec. It finds the server's authorization server (from the refusal's `challenge`, or by asking the
+server), gets a client id (yours, a Client ID Metadata Document URL, or dynamic registration), sends the user to log in
+with PKCE, checks the answer (its state and issuer), trades the code for tokens, and gives the document the access
+token as the server's key. Your part is `authorize`: open the login page, and give back the URL the browser was sent
+back to.
+
+```stof
+McpServer linear: { url: 'https://mcp.linear.app/mcp', key: 'linear' }
+```
+
+```ts
+const tokens = await doc.mcpLogin({
+    server: 'https://mcp.linear.app/mcp',
+    secret: 'linear',                                  // the McpServer's key
+    redirectUri: 'http://127.0.0.1:8765/callback',
+    authorize: async (url) => openBrowserAndWaitForCallback(url),
+});
+// keep `tokens` (it's secret); later: await doc.mcpRefresh('linear', tokens)
+```
+
+```python
+tokens = doc.mcp_login('https://mcp.linear.app/mcp', 'linear', 'http://127.0.0.1:8765/callback', open_browser_and_wait)
+tokens = doc.mcp_refresh('linear', tokens)
+```
+
+It gives the tokens and what refreshing needs (`accessToken`, `refreshToken`, `expiresAt`, `scope`, the token
+endpoint, and the client); `mcpRefresh` trades the refresh token for a new access token and gives the document that.
+A refusal for missing scopes (a 403 with `error: 'insufficient_scope'`) is a login again with its `challenge` and
+the scopes you need. `live/mcp.ts` shows a whole login with a local callback server.
 
 **Not here:** the stdio transport (servers run as local processes), the deprecated HTTP+SSE transport (2024-11-05),
-the OAuth login itself (the host runs it from the refusal's `challenge`, and gives the token as a key), subscriptions
-(`subscriptions/listen`), and progress and log notifications (they're read and passed over).
+subscriptions (`subscriptions/listen`), and progress and log notifications (they're read and passed over).
 
 ## Retries and fallback
 
@@ -789,7 +819,7 @@ an object above it with that name.
 | `mcp.stof` | `McpServer`: an MCP client |
 | `adapters/` | `AiAdapter`, `OpenAIChatAdapter`, `OpenAIResponsesAdapter`, `AnthropicAdapter`, `HostAdapter`, and `MockAdapter` (`adapters/mod.stof` imports them) |
 | `tests/` | The package's tests (`tests/mod.stof` imports them), and `fixtures/`: recorded responses for the HTTP tests |
-| `live/` | Checks against providers' real APIs with your own key (not in the package): `live/anthropic.ts` |
+| `live/` | Checks against real APIs and servers (not in the package): `live/anthropic.ts`, `live/mcp.ts` |
 
 ## Tests
 
@@ -813,6 +843,10 @@ cents a run): a call from the host, streamed events, token counting, an agent wi
 turns, prompt caching, a wrong key, a provider the host runs, and `doc.exit` stopping a stream. Build `web/dist`, then
 `ANTHROPIC_API_KEY=... node --experimental-strip-types official/ai/live/anthropic.ts`.
 
+`live/mcp.ts` checks the MCP client against real servers: DeepWiki's public server (no key or login), an agent using
+its tools (with `ANTHROPIC_API_KEY`), and a server that needs an OAuth login (with `MCP_OAUTH_SERVER`, logging in
+through your browser). `node --experimental-strip-types official/ai/live/mcp.ts`.
+
 ## Not yet
 
 These are planned and not in this version:
@@ -820,5 +854,5 @@ These are planned and not in this version:
 - **Citations:** Anthropic's citations and OpenAI's annotations come back as text without them for now.
 - **OpenAI extras:** `count` for `openai` estimates (the token counting endpoint isn't used yet), and stored
   conversations (`previous_response_id`) aren't used: every call sends the whole conversation.
-- **MCP extras:** the stdio transport, an OAuth login in the host API, subscriptions, and progress notifications (see [MCP servers](#mcp-servers)).
+- **MCP extras:** the stdio transport, subscriptions, and progress notifications (see [MCP servers](#mcp-servers)).
 - **Provider extras:** fields an adapter doesn't map (Ex. annotations) aren't kept on the response yet.

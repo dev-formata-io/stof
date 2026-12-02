@@ -602,6 +602,114 @@ await check('ai: doc.aiProvider gives the AiHost library: open, next, close (the
     assert((await doc.call('failing', 'nobody')).includes("there's no AI provider named 'nobody'"), 'an unknown provider');
 });
 
+/** A fake MCP server with OAuth: protected resource metadata, an authorization server with registration, and PKCE,
+ * redirect, client, and resource checks on the token request. */
+function fakeOAuth() {
+    const seen = { registered: [], authorized: [], tokens: [], mcp: [] };
+    const codes = new Map();
+    let base = '';
+    const options = { iss: true, metadataIssuer: null };
+    const server = http.createServer(async (req, res) => {
+        const url = new URL(req.url, base);
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        const json = (status, value, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json', ...headers }); res.end(JSON.stringify(value)); };
+        if (url.pathname === '/mcp') {
+            seen.mcp.push(req.headers.authorization ?? null);
+            if (!['Bearer at-1', 'Bearer at-2'].includes(req.headers.authorization)) {
+                return json(401, { error: 'unauthorized' }, { 'www-authenticate': `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp", scope="files:read"` });
+            }
+            return json(200, { jsonrpc: '2.0', id: 1, result: { ok: true } });
+        }
+        if (url.pathname === '/.well-known/oauth-protected-resource/mcp') {
+            return json(200, { resource: `${base}/mcp`, authorization_servers: [`${base}/auth`], scopes_supported: ['files:read', 'files:write'] });
+        }
+        if (url.pathname === '/.well-known/oauth-authorization-server/auth') {
+            return json(200, {
+                issuer: options.metadataIssuer ?? `${base}/auth`,
+                authorization_endpoint: `${base}/auth/authorize`,
+                token_endpoint: `${base}/auth/token`,
+                registration_endpoint: `${base}/auth/register`,
+                code_challenge_methods_supported: ['S256'],
+                authorization_response_iss_parameter_supported: options.iss,
+            });
+        }
+        if (url.pathname === '/auth/register') {
+            seen.registered.push(JSON.parse(body));
+            return json(201, { client_id: 'client-7' });
+        }
+        if (url.pathname === '/auth/authorize') {
+            const p = Object.fromEntries(url.searchParams);
+            seen.authorized.push(p);
+            const code = `code-${seen.authorized.length}`;
+            codes.set(code, p);
+            const back = new URL(p.redirect_uri);
+            back.searchParams.set('code', code);
+            back.searchParams.set('state', options.state ?? p.state);
+            if (options.iss) back.searchParams.set('iss', options.answerIssuer ?? `${base}/auth`);
+            res.writeHead(302, { location: back.toString() });
+            return res.end();
+        }
+        if (url.pathname === '/auth/token') {
+            const p = Object.fromEntries(new URLSearchParams(body));
+            seen.tokens.push(p);
+            if (p.grant_type === 'authorization_code') {
+                const asked = codes.get(p.code);
+                const challenge = createHash('sha256').update(p.code_verifier ?? '').digest('base64url');
+                if (!asked || asked.code_challenge !== challenge || asked.redirect_uri !== p.redirect_uri || asked.client_id !== p.client_id || p.resource !== asked.resource) {
+                    return json(400, { error: 'invalid_grant', error_description: 'PKCE, redirect, client, or resource mismatch' });
+                }
+                return json(200, { access_token: 'at-1', token_type: 'Bearer', expires_in: 3600, refresh_token: 'rt-1', scope: asked.scope });
+            }
+            if (p.grant_type === 'refresh_token' && p.refresh_token === 'rt-1') return json(200, { access_token: 'at-2', token_type: 'Bearer', expires_in: 3600 });
+            return json(400, { error: 'invalid_grant' });
+        }
+        json(404, { error: 'not found' });
+    });
+    return new Promise((resolve) => server.listen(0, '127.0.0.1', () => {
+        base = `http://127.0.0.1:${server.address().port}`;
+        resolve({ base, seen, options, close: () => server.close() });
+    }));
+}
+
+/** The browser's part of a login: follow the login URL to its redirect, and give back where it pointed. */
+async function browser(url) {
+    const response = await fetch(url, { redirect: 'manual' });
+    return response.headers.get('location');
+}
+
+await check('mcp: doc.mcpLogin logs in with OAuth (registration, PKCE, state and issuer checks), and refreshes', async () => {
+    const fake = await fakeOAuth();
+    try {
+        const doc = await StofDoc.new(`fn status() -> int { const resp = await Http::fetch('${fake.base}/mcp', 'post', '{}', null, bearer = Http::secret('docs')); resp.get('status') }`);
+        doc.quiet();
+        doc.allowHttp(['127.0.0.1']);
+        doc.allowPrivateNetwork();
+        const login = { server: `${fake.base}/mcp`, secret: 'docs', redirectUri: 'http://127.0.0.1:9999/callback', authorize: browser };
+        const tokens = await doc.mcpLogin(login);
+        assert(tokens.accessToken === 'at-1' && tokens.refreshToken === 'rt-1' && tokens.clientId === 'client-7', JSON.stringify(tokens));
+        assert(tokens.scope === 'files:read' && tokens.resource === `${fake.base}/mcp` && tokens.expiresAt > Date.now(), JSON.stringify(tokens));
+        const asked = fake.seen.authorized[0];
+        assert(asked.code_challenge_method === 'S256' && asked.resource === `${fake.base}/mcp` && asked.scope === 'files:read', JSON.stringify(asked));
+        assert(fake.seen.registered[0].application_type === 'native' && fake.seen.registered[0].token_endpoint_auth_method === 'none', 'a public native client');
+        assert(await doc.call('status') === 200 && fake.seen.mcp.at(-1) === 'Bearer at-1', 'the document sends the token');
+        const fresh = await doc.mcpRefresh('docs', tokens);
+        assert(fresh.accessToken === 'at-2' && fresh.refreshToken === 'rt-1', JSON.stringify(fresh));
+        assert(await doc.call('status') === 200 && fake.seen.mcp.at(-1) === 'Bearer at-2', 'and the new one after a refresh');
+
+        fake.options.state = 'forged';
+        await rejects(doc.mcpLogin(login), /state doesn't match/);
+        fake.options.state = undefined;
+        fake.options.answerIssuer = 'https://evil.example';
+        await rejects(doc.mcpLogin(login), /answered from 'https:\/\/evil.example'/);
+        fake.options.answerIssuer = undefined;
+        fake.options.metadataIssuer = 'https://evil.example';
+        await rejects(doc.mcpLogin(login), /is for 'https:\/\/evil.example'/);
+    } finally {
+        fake.close();
+    }
+});
+
 await check('crash: the call fails, the process lives, the document says it crashed, others work', async () => {
     const doc = await StofDoc.new(doubling);
     doc.setMaxMemory(null);

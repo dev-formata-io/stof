@@ -94,6 +94,20 @@ class Doc:
         give an error event (`{'type': 'error', 'error': {'kind': .., 'message': .., 'retry': ..}}`) to say more.
         """
 
+    def mcp_login(self, server: str, secret: str, redirect_uri: str, authorize: Callable[[str], str], challenge: Optional[Dict[str, Any]] = None, client_id: Optional[str] = None, client_secret: Optional[str] = None, client_name: str = 'Stof', scope: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Log in to an MCP server with OAuth (for the @formata/ai package's McpServer), and give this document the access
+        token as the key `secret` for that server's host. You open the browser: `authorize(url)` shows the login page
+        and returns the URL the browser was sent back to (Ex. from a local server at `redirect_uri`). It finds the
+        server's authorization server, gets a client id (`client_id` as given, a Client ID Metadata Document URL, or
+        registration), logs in with PKCE, checks the answer, and gets the tokens: a dict (`access_token`,
+        `refresh_token`, `expires_at`, `scope`, and what refreshing needs) to keep (it's secret) and refresh with
+        mcp_refresh. Pass an McpServer auth error's `challenge` if you have one.
+        """
+
+    def mcp_refresh(self, secret: str, tokens: Dict[str, Any]) -> Dict[str, Any]:
+        """Get a new access token with the refresh token in `tokens` (mcp_login's), as the key `secret`."""
+
     # Access (everything is off by default)
 
     def allow_system(self) -> None:

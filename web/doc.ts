@@ -14,17 +14,19 @@
 // limitations under the License.
 //
 
-// The Stof document for JavaScript hosts (StofDoc). The Http library it gives documents is in http.ts, and the AI
-// host providers (aiProvider) in ai.ts.
+// The Stof document for JavaScript hosts (StofDoc). The Http library it gives documents is in http.ts, the AI host
+// providers (aiProvider) in ai.ts, and logging in to MCP servers (mcpLogin) in mcp.ts.
 
 // @deno-types="./pkg/stof.d.ts"
 import init, { Stof, StofFunc, StofTask, stofOutline, stofEdit, stofSign, stofVerify, stofPublicKey, stofGenerateKey } from './pkg/stof.js';
 import { type HostKey, type HostNetwork, HostStreams, KEY_NAME, stofFetch, stofNext, stofStream, streamId } from './http.js';
 import { AiHost, type AiProvider } from './ai.js';
+import { mcpLogin, mcpRefresh, type McpLoginOptions, type McpTokens } from './mcp.js';
 // @deno-types="./pkg/stof.d.ts"
 export * from './pkg/stof.js';
 export { toPlain } from './ai.js';
 export type { AiCall, AiEvent, AiProvider } from './ai.js';
+export type { McpLoginOptions, McpTokens } from './mcp.js';
 
 
 /**
@@ -517,6 +519,25 @@ export class StofDoc {
             this.aiHost = host;
         }
         this.aiHost.set(name, provider);
+    }
+
+
+    /**
+     * Log in to an MCP server with OAuth (for the @formata/ai package's McpServer), and give the document the access
+     * token as the key `options.secret` for that server's host. You open the browser: `authorize(url)` shows the
+     * login page and gives back the URL the browser was sent back to (Ex. from a local server at `redirectUri`). It
+     * finds the server's authorization server, gets a client id (`clientId` as given, a Client ID Metadata Document,
+     * or registration), logs in with PKCE, checks the answer, and gets the tokens. Keep what it gives (it's secret) to
+     * refresh with mcpRefresh. Ex. after an McpServer call fails with the kind 'auth', pass its `challenge`.
+     */
+    async mcpLogin(options: McpLoginOptions): Promise<McpTokens> {
+        return await mcpLogin(options, (name, key, hosts) => this.secret(name, key, hosts));
+    }
+
+
+    /** Get a new access token with the refresh token in `tokens` (mcpLogin's), as the key `secret`. */
+    async mcpRefresh(secret: string, tokens: McpTokens): Promise<McpTokens> {
+        return await mcpRefresh(secret, tokens, (name, key, hosts) => this.secret(name, key, hosts));
     }
 
 

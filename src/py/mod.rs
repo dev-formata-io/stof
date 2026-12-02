@@ -499,6 +499,25 @@ impl Doc {
     }
 
 
+    #[pyo3(signature = (server, secret, redirect_uri, authorize, challenge = None, client_id = None, client_secret = None, client_name = "Stof", scope = None))]
+    /// Log in to an MCP server with OAuth (for the @formata/ai package's McpServer), and give this document the access
+    /// token as the key `secret` for that server's host. You open the browser: `authorize(url)` shows the login page
+    /// and returns the URL the browser was sent back to (Ex. from a local server at `redirect_uri`). It finds the
+    /// server's authorization server, gets a client id (`client_id` as given, a Client ID Metadata Document URL, or
+    /// registration), logs in with PKCE, checks the answer, and gets the tokens: a dict to keep (it's secret) and
+    /// refresh with mcp_refresh. Pass an McpServer auth error's `challenge` if you have one.
+    pub fn mcp_login<'py>(slf: &Bound<'py, Self>, server: &str, secret: &str, redirect_uri: &str, authorize: Py<PyAny>, challenge: Option<Py<PyAny>>, client_id: Option<String>, client_secret: Option<String>, client_name: &str, scope: Option<String>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        mcp_auth(py)?.getattr("login")?.call1((slf, server, secret, redirect_uri, authorize, challenge, client_id, client_secret, client_name, scope))
+    }
+
+    /// Get a new access token with the refresh token in `tokens` (mcp_login's), as the key `secret`.
+    pub fn mcp_refresh<'py>(slf: &Bound<'py, Self>, secret: &str, tokens: Py<PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        mcp_auth(py)?.getattr("refresh")?.call1((slf, secret, tokens))
+    }
+
+
     /*****************************************************************************
      * I/O
      *****************************************************************************/
@@ -812,6 +831,13 @@ impl Doc {
 mod pystof {
     #[pymodule_export]
     use super::Doc;
+}
+
+
+/// The MCP login module (mcp_auth.py, run from the code compiled in).
+fn mcp_auth(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    let code = std::ffi::CString::new(include_str!("mcp_auth.py")).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    PyModule::from_code(py, &code, c"stof_mcp_auth.py", c"stof_mcp_auth")
 }
 
 
