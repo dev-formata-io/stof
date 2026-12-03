@@ -44,7 +44,7 @@ Intent: {
     list checks: [];
 
     /// What the code may use, as its own fields by their names: objects to read, and functions (or objects whose
-    /// functions) to call, which reads them too. Then its libraries (null for any the document has), hosts, and time
+    /// functions, their children's included) to call, which reads them too. Then its libraries (null for any the document has), hosts, and time
     /// for each call.
     list reads: [];
     list calls: [];
@@ -95,6 +95,22 @@ Intent: {
         out
     }
 
+    #[static]
+    /**
+     * The functions an object gives an intent: its own (see `functions_of`), then its children's, each with the path to
+     * it from the object and the object it's called on (Ex. `('api.', fetch, api)`; `''` for its own). Sealed parts (Ex. an intent's code) and Ais aren't
+     * walked into: give one directly to give its functions.
+     */
+    fn functions_in(obj: obj) -> list {
+        const out = [];
+        for (const func in <Intent>.functions_of(obj)) out.push_back(('', func, obj));
+        for (const child in obj.children()) {
+            if (sealed(child) != null || child.instance_of('Ai')) continue;
+            for (const (at, func, on) in <Intent>.functions_in(child)) out.push_back((`${child.name()}.${at}`, func, on));
+        }
+        out
+    }
+
     /// The objects the code may read: its reads, and the objects it may call functions of.
     fn readable() -> list {
         const out = <Ai>.items(self.reads);
@@ -102,12 +118,12 @@ Intent: {
         out
     }
 
-    /// The functions the code may call (its gates): its functions, and every function of its objects.
+    /// The functions the code may call (its gates): its functions, and every function in its objects.
     fn gates() -> list {
         const out = [];
         for (const item in self.calls) {
             if (typeof item == 'fn') out.push_back(item);
-            else for (const func in <Intent>.functions_of(item)) out.push_back(func);
+            else for (const (at, func, on) in <Intent>.functions_in(item)) out.push_back(func);
         }
         out
     }
@@ -234,8 +250,9 @@ Intent: {
             } else if (typeof item == 'fn') {
                 text += `\nIt can call \`${<Ai>.intent_signature(item)}\` as self.${item.name()}(..)\n`;
             } else {
-                const funcs = <Intent>.functions_of(item).map((func: fn): str => `\`${<Ai>.intent_signature(func)}\``);
-                text += `\nIt can call self.${item.name()}'s functions, as self.${item.name()}.name(..): ${funcs.join(', ')}. And read its fields (as JSON): ${stringify('json', item)}\n`;
+                const funcs = [];
+                for (const (at, func, on) in <Intent>.functions_in(item)) funcs.push_back(`\`${<Ai>.intent_signature(func)}\` as self.${item.name()}.${at}${func.name()}(..)`);
+                text += `\nIt can call self.${item.name()}'s functions: ${funcs.join(', ')}. And read its fields (as JSON): ${stringify('json', item)}\n`;
             }
         }
         if (self.libs == null) {
@@ -261,7 +278,7 @@ Intent: {
      * docs: production builds don't have them). The task itself says what this function may use.
      */
     fn system() -> str {
-        """You write Stof functions. Stof is JSON with functions, run in a sandbox. Write only the function asked for (helpers next to it are fine), plainly.
+        """You write Stof functions. Stof is JSON with functions, run in a sandbox. Write only the function asked for (helpers next to it are fine), plainly, as the code itself: no `intent fn`, and no functions without bodies.
 
 Functions
 - `fn name(a: int, b: str = 'x') -> str { ... }`. Its value is the last expression without a `;`, or `return x;` (the `;` is needed).

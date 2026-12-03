@@ -106,9 +106,11 @@ fn price(fruit: str) -> int { fruit == 'apples' ? 2 : 4 }
 intent fn total() -> int { 'The cost of all the fruit in the catalog.' }
 ```
 
-To grant a whole API at once, give `#[calls]` an object: its code calls every function the object has (its type's
-included) as `self.billing.charge(..)`, and reads its fields. Each runs unconfined, as itself, so grant objects whose
-every function you'd let a stranger call.
+To grant a whole API at once, give `#[calls]` an object: its code calls every function in it (its own, its type's,
+and its children's) as `self.billing.charge(..)` or `self.billing.rules.discount(..)`, and reads everything in it.
+`#[calls(root)]` grants the whole document, apart from Ais and sealed parts inside it (give those directly). The code
+can't change the document itself: the functions it calls do that, so they're what you're granting. Each runs
+unconfined, as itself, so grant objects whose every function you'd let a stranger call.
 
 ```stof
 billing: {
@@ -174,8 +176,7 @@ next call write it again.
 
 When an intent's text changes (Ex. it describes data the document fetched, and the data's shape changed), it's
 written again once, for the new text. If its text changes on every call (Ex. it uses an argument), it's written again
-on every call, which is slow and costs a model call each time; after three calls in a row, the Ai warns once. That's
-what `#[each]` is for.
+on every call, which is slow and costs a model call each time: that's what `#[each]` is for.
 
 `self.writer.intent_source(self.price)` is the code the model wrote, to read, review, or keep.
 

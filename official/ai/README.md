@@ -652,8 +652,9 @@ through a gate, `self.call_given(f, [args])`, since the function is outside its 
   (a path to anything else finds nothing), and it changes only its own object.
 - **Reads:** the objects in `#[reads]` (and `#[calls]` objects), read only, as fields of its own object
   (`self.catalog`).
-- **Calls:** the functions in `#[calls]` (and every function of a `#[calls]` object, its type's included) are its
-  only way to do anything else. They run unconfined, as themselves, so grant what you'd let a stranger call.
+- **Calls:** the functions in `#[calls]` (and every function in a `#[calls]` object: its own, its type's, and its
+  children's) are its only way to do anything else, and the only way it changes the document. They run unconfined,
+  as themselves, so grant what you'd let a stranger call.
 - **Libraries:** the pure ones always (Std, Str, Num, List, Map, Set, Tup, Time, Ver, Obj: no network, files, or
   environment), plus `#[libs]`. Even with `Std`, it can't read the environment or exit. `#[libs('all')]` allows any
   library the document has, the host's included: for development; list them for production.
@@ -690,8 +691,8 @@ fn intents_pass() { self.writer.check_intents(); }
 `writer.intent_source(func)` is the code a model wrote for an intent (null until it's written), and
 `writer.forget_intent(func)` drops it, so the next call writes it again (Ex. after a check it uses changed: checks are
 named, not hashed). When the model stops before its checks pass, the call throws an `intent` error and nothing is
-kept. When an intent's text changes, it's written again once for the new text; when it differs on every call (Ex. it
-uses an argument), it's written again for each, and after three calls in a row the Ai warns once.
+kept. When an intent's text changes, it's written again for the new text, so text that differs on every call (Ex. it
+uses an argument) is written on every call: that's what `#[each]` is for.
 
 **Every call.** With `#[each]`, there's nothing to write: a model does the intent on every call, with its text
 (worked out with this call's arguments) as the prompt, the intent's `calls` and `tools` as tools, and its `reads` as

@@ -211,30 +211,7 @@ Ai IntentTests: {
         for (const work in self.intents.children()) if (work.at == <Ai>.intent_at(self.twice)) kept += 1;
         assert_eq(kept, 1, 'the old one is dropped');
         assert_eq(self.intent_source(self.twice), 'fn twice(n: int) -> int { n + n }');
-        assert(!self.memo.get(<Ai>.intent_at(self.twice)).get('warned'), 'text that changed, then stayed, is not written per call');
         assert(self.forget_intent(self.twice));
-    }
-
-    #[ai(self)]
-    #[model('intent-churn/m')]
-    intent fn shout(word: str) -> str { `${word} in capital letters` }
-
-    #[test]
-    fn text_that_changes_every_call_is_written_every_call() {
-        const script = [];
-        for (const word in ['a', 'b', 'c']) {
-            script.push_back(self.define(`fn shout(word: str) -> str { word.upper() }`));
-            script.push_back({'text': 'Done.'});
-        }
-        self.mock('intent-churn', script);
-        const at = <Ai>.intent_at(self.shout);
-        assert_eq(self.shout('a'), 'A');
-        assert_eq(self.shout('b'), 'B');
-        assert(!self.memo.get(at).get('warned'));
-        assert_eq(self.shout('c'), 'C');
-        assert_eq(self.calls('intent-churn'), 6, 'written again for each call');
-        assert(self.memo.get(at).get('warned'), 'three calls in a row with different text: warned');
-        assert(self.forget_intent(self.shout));
     }
 
     built: {
@@ -330,7 +307,10 @@ Ai IntentTests: {
     billing: {
         int rate: 3
         fn charge(units: int) -> int { units * self.rate }
-        fn discount(total: int) -> int { total > 10 ? total - 1 : total }
+
+        rules: {
+            fn discount(total: int) -> int { total > 10 ? total - 1 : total }
+        }
     }
 
     #[ai(self)]
@@ -342,15 +322,32 @@ Ai IntentTests: {
     #[test]
     fn a_whole_object_to_call() {
         self.mock('intent-api', [
-            self.define('fn bill(units: int) -> int { self.billing.discount(self.billing.charge(units)) }'),
+            self.define('fn bill(units: int) -> int { self.billing.rules.discount(self.billing.charge(units)) }'),
             {'text': 'Done.'},
         ]);
-        assert_eq(self.bill(5), 14, 'its functions, with the object as self');
+        assert_eq(self.bill(5), 14, "its functions and its children's, each with its own object as self");
         assert_eq(self.bill(2), 6);
         const prompt = self.providers.get('intent-api').requests[0].get('messages')[0].get('content');
-        assert(prompt.contains("It can call self.billing's functions, as self.billing.name(..): `fn charge(units: int) -> int`, `fn discount(total: int) -> int`"), prompt);
+        assert(prompt.contains("It can call self.billing's functions: `fn charge(units: int) -> int` as self.billing.charge(..), `fn discount(total: int) -> int` as self.billing.rules.discount(..)"), prompt);
         assert(prompt.contains('"rate":3'), 'and read its fields');
         self.forget_intent(self.bill);
+    }
+
+    #[ai(self)]
+    #[each]
+    #[model('intent-api-each/m')]
+    #[calls(self.billing)]
+    intent fn quote(units: int) -> int { 'charge for the units, then the discount' }
+
+    #[test]
+    fn a_whole_object_as_tools() {
+        self.mock('intent-api-each', [
+            {'tool_calls': [{'name': 'charge', 'args': {'units': 5}}]},
+            {'tool_calls': [{'name': 'rules_discount', 'args': {'total': 15}}]},
+            {'text': '14'},
+        ]);
+        assert_eq(self.quote(5), 14);
+        assert_eq(self.results('intent-api-each'), ['15', '14'], "a child's function is a tool named by its path");
     }
 
     #[ai(self)]

@@ -796,7 +796,7 @@ fn main() {
   (`Http::secret('anthropic', key, ['api.anthropic.com'])` in the document, or the host's `secret(..)`).
 - Intents (`intent fn`, below) run with an Ai as the executor (`#[intents] Ai writer: { intent_model: '..' }`): its
   model writes the function in Stof on the first call, in a sandbox: it reads only `#[reads(obj)]`, calls only
-  `#[calls(fn or obj)]` (an object grants all its functions), uses the pure libraries plus `#[libs([..])]` (`'all'` for
+  `#[calls(fn or obj)]` (an object grants every function in it, its children's included), uses the pure libraries plus `#[libs([..])]` (`'all'` for
   any, in development), reaches only `#[hosts]`, for `#[time]` per call. It must pass its
   `#[examples([([args], result)])]` and `#[checks(fn)]`; later calls run it with no model. `#[each]` has the model
   answer on every call instead. `writer.build_intents()` (from a `#[load]` function) writes them ahead;

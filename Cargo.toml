@@ -4,11 +4,11 @@
 name = "stof"
 version = "0.14.0"
 authors = ["CJ Cummings <cj@formata.io>"]
-description = "JSON that runs: JSON with functions, run in a sandbox that can only touch what you hand it. In Rust, JavaScript, and Python."
+description = "Just-in-time software: data and logic together, in one document that runs anywhere, travels anywhere, and builds itself as it goes. Sandboxed, in Rust, JavaScript, and Python."
 license = "Apache-2.0"
 repository = "https://github.com/dev-formata-io/stof"
 homepage = "https://stof.dev"
-keywords = ["ai-agents", "sandbox", "json", "rules-engine", "dsl"]
+keywords = ["ai-agents", "llm", "sandbox", "json", "runtime"]
 categories = ["wasm", "encoding", "config", "development-tools", "compilers"]
 exclude = ["content/*", "web/*", "docs/*", "stof/*", ".github/*", ".vscode/*", "*.gif", "*.png"]
 edition = "2024"

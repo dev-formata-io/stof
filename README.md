@@ -15,124 +15,150 @@
     <a href="https://crates.io/crates/stof"><img src="https://img.shields.io/crates/l/stof?color=maroon"></a>
 </h1>
 
-<h3 align="center">JSON that runs.</h3>
+<h3 align="center">Just-in-time software.</h3>
 
 <p align="center">
-    Stof is JSON with functions. Put the logic next to the data, and your app runs the document in a sandbox that can only touch what you hand it. In Rust, JavaScript, and Python.
+    Data and logic together. Runs anywhere, travels anywhere, builds itself as it goes.
 </p>
 
 <p align="center">
-    <a href="https://stof.dev/playground">Try it in your browser</a> · <a href="https://stof.dev">Docs</a> · <a href="https://discord.gg/Up5kxdeXZt">Discord</a>
+    <a href="https://stof.dev/playground">Try it in your browser</a> · <a href="https://stof.dev">Docs</a> · <a href="https://discord.gg/Up5kxdeXZt">Discord</a> · <a href="https://x.com/cjcbuilds">@cjcbuilds</a>
 </p>
 
-## JSON, plus a function
+## Intent Programming
 
-```rust
-// acme.stof: one customer's pricing
-{
-    "customer": "acme",
-    "plan": { "rate": 0.02, "included": 1000 },
+```js
+intent fn hello() 'print hello world to the console'
 
-    fn price(units: int) -> float {
-        const billable = units - self.plan.included;
-        if (billable <= 0) return 0;
-        billable * self.plan.rate
-    }
-}
+fn caller() { self.hello(); }
 ```
+
+AI writes the function body to satisfy the intent as it runs. The first call has a model write it, test it, and keep it. Every call after that is plain code without the model (unless the intent changes). Give the doc an Ai with a model, make sure it has keys, and it'll do the rest:
+
+```js
+import '@formata/ai';
+
+#[intents]
+Ai ai: { intent_model: "anthropic/claude-sonnet-5-5" }
+
+async intent fn fix_my_shit(data: str) -> obj """
+    take this unstructured data we got and shape it into an object
+    shaped like { name, email, company } that can be transformed and stringified
+    back to my app as JSON.
+    """
+```
+
+Read about how it works, adding skills, tools, an agent that lives in the doc, executors, and more:
+
+[Intents →](https://stof.dev/ai/intents)
+
+## Anywhere JSON goes
+
+Stof is data with its logic inside (everything-as-data), and it goes where JSON already does: into your TypeScript,
+Python, or Rust app, running in-process, in a sandbox. Parse it from anything, combine it, split it, and export it back
+out.
 
 ```typescript
 import { StofDoc } from '@formata/stof';
 
-const doc = await StofDoc.new(source);   // acme.stof
-await doc.call('price', 5000);           // 80
+const doc = await StofDoc.new(`
+    plan: { rate: 0.02, included: 1000 }
+    fn price(units: int) -> float { max(0, units - self.plan.included) * self.plan.rate }
+`);
+
+await doc.call('price', 5000);   // 80
+doc.stringify('yaml');           // and it's still data: JSON, YAML, TOML, and more
 ```
 
 ```python
 from pystof import Doc
 
 doc = Doc()
-doc.parse(source)                         # acme.stof
-doc.call('price', 5000)                   # 80.0
+doc.parse(open('pricing.stof').read())
+doc.call('price', 5000)          # 80.0
 ```
 
-Any JSON is already a Stof document. Add a function where the logic belongs, and your app calls it the way it reads a
-field. The document runs inside your process: no server, no container, and it can't reach anything you didn't give it.
+[Using Stof in your app →](https://stof.dev/start/using-stof)
 
-## What else a document can hold
+## Every user gets their own software
 
-```rust
-// server.stof
-ms timeout: 5min + 30s        // 330000
-MiB memory: 2GB               // about 1907.35
-
-#[type]
-Server: {
-    #[schema((v: int): bool => v > 0 && v < 65536)]
-    int port: 8080
-}
-
-config: { port: 70000 }
-
-fn valid() -> bool { <Server>.schemafy(self.config) }
-
-#[test]
-fn config_is_valid() { assert(self.valid()); }
-```
-
-- **Units** are part of the number, and math between them converts. No more `"timeout": "5m"` for someone to parse later.
-- **Types** carry rules for their fields. Point one at any object to check it: this config fails, because 70000 isn't a port.
-- **Tests** live next to what they check. `stof test server.stof` fails here until the port is fixed.
-
-There's more: destructuring, async, attributes, and imports and exports for JSON, YAML, TOML, and compact binary.
-
-## It can only touch what you hand it
+The code that runs and the page that renders don't have to be the same for everyone. Give every account, user, or
+dashboard its own doc, and what runs in it can be generated for them, just in time:
 
 ```typescript
-const doc = await StofDoc.new(`
-    fn greet(name: str) -> str { Host::greet(name) }
-    fn leak() -> str { fs::read('/etc/passwd') }
-`);
+const doc = await StofDoc.new(account, 'json');   // this account's data, straight from your DB
 
-doc.lib('Host', 'greet', (name) => `hello, ${name}`);
+const view = await llm('a usage dashboard for this account', { skills: ['our-ui'] });   // your model + your components
+doc.parse(view, 'stof', 'dashboard', 'untrusted');
 
-await doc.call('greet', 'world');   // 'hello, world'
-await doc.call('leak');
-// throws: 'fs::read' isn't available: this host hasn't given documents file system access
+res.send(doc.stringify('html', 'dashboard'));     // their page, made just for them
 ```
 
-The same in Python:
+The model writes a template with your UI components:
 
-```python
-doc.lib('Host', 'greet', lambda name: f'hello, {name}')
-
-doc.call('greet', 'world')   # 'hello, world'
-doc.call('leak')             # raises ValueError: 'fs::read' isn't available: ...
+```js
+#[tag('ui-card')]
+usage: {
+    #[attr] title: 'Your API usage'
+    #[tag('ui-meter')] calls: { #[attr] label: 'API calls', #[attr] value: 1200, #[attr] max: 5000 }
+    #[tag('ui-meter')] seats: { #[attr] label: 'Seats', #[attr] value: 42, #[attr] max: 50 }
+}
 ```
 
-A document sees itself and the functions your app registers. There's no file system, network, or environment unless
-you turn them on, and network access can be limited to the hosts you list (`doc.allowHttp(['api.example.com'])` in
-JavaScript, `doc.allow_http_hosts(['api.example.com'])` in Python).
-Every call has a time and memory limit. You can also seal the parts you trust, so nothing can change them, and confine
-code from somewhere else so it sees only what you list. See [Security and the Sandbox](https://stof.dev/start/security).
+And `doc.stringify` turns it into the page:
 
-## What it's for
+```html
+<ui-card title="Your API usage">
+    <ui-meter label="API calls" value="1200" max="5000"></ui-meter>
+    <ui-meter label="Seats" value="42" max="50"></ui-meter>
+</ui-card>
+```
 
-- **Logic someone else writes.** A model, a user, or a customer gives you rules, filters, transforms, scoring, or
-  agent tools. Check them, test them, and run them in-process on every request.
-- **Behavior per customer.** One document per customer holds their rules, limits, and state. An agent can edit it, a
-  person reviews a one-line diff, and your app behaves differently for that customer with no deploy.
-- **Config that checks itself.** Validate and compute values in the config, and still export plain JSON, YAML, or TOML.
-- **The rules engine or DSL you were about to build.** Describe your domain in Stof instead.
-- **Logic that has to run everywhere.** Send a document, functions included, as text or compact binary, and get the
-  same answer in the browser, on a server, or in a worker.
+Every doc is its own sandbox, personalized at runtime, for AI-driven interfaces and a lot more.
 
-Each one has a runnable example in the [playground](https://stof.dev/playground). Use something else for your own
-application code, heavy compute, or long-running services: write those in your main language and give them to
-documents as functions.
+[Formats →](https://stof.dev/learn/formats)
 
-Stof is the engine behind [Limitr](https://limitr.dev), where every customer's pricing is a Stof document, evaluated
-in-process on every call.
+## Seal what you trust. Cage what you don't.
+
+Lock down your own code so nothing can touch it, and put the model's code in a box:
+
+```js
+seal(<Pricing>);   // mine: nothing in the doc can change this now
+
+seal(self.rules, reads = [self.usage], libs = ['Std', 'Num'], hosts = [], time = 50ms);   // the model's
+```
+
+Now let the model's code try something:
+
+```js
+parse('fn price(units: int) -> float { 0 }', <Pricing>);   // nope: sealed
+await Http::fetch('https://exfil.example.com');            // nope: no network
+root.secrets                                               // null: it can't even see it
+while (true) {}                                            // killed at 50ms
+```
+
+That's the default for anything you didn't write: no files, no network, no env, a time and memory limit on every
+call, and it only sees what you hand it. It's exactly how intent code runs, too.
+
+[Security and the sandbox →](https://stof.dev/start/security)
+
+## Send logic, not just data
+
+Pack a doc up, functions and all, and ship it:
+
+```js
+const blob = blobify('bstf', self.acme);   // compact binary
+await Http::fetch('https://edge.example.com/pricing/acme', 'put', blob);
+```
+
+On the other end it's a fresh sandbox. It can't do anything you don't allow, and it gives the same answer (doc *is* the heap, portable between hosts):
+
+```typescript
+const acme = await StofDoc.new(blob, 'bstf');
+await acme.call('price', 5000);   // 80
+```
+
+[Import and export →](https://stof.dev/learn/import-and-export)
 
 ## Install
 
@@ -142,13 +168,18 @@ cargo add stof          # Rust
 pip install stof        # Python (import pystof)
 ```
 
-The `stof` command line (`stof run`, `stof test`, and the language server) is prebuilt for macOS, Linux, and Windows. See [stof-cli](https://github.com/dev-formata-io/stof-cli#install), or on macOS and Linux:
+## The CLI
+
+`stof run`, `stof test`, packages, and the language server. Prebuilt for macOS, Linux, and Windows (see
+[stof-cli](https://github.com/dev-formata-io/stof-cli#install)), or on macOS and Linux:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/dev-formata-io/stof-cli/releases/latest/download/stof-cli-installer.sh | sh
 ```
 
-**TypeScript**
+## Embedding
+
+**TypeScript / JavaScript**
 
 ```typescript
 import { stofAsync } from '@formata/stof';
@@ -188,52 +219,66 @@ skill in `node_modules/@formata/stof/skill/stof`.
 
 ## FAQ
 
-**Is it safe to run a document a model wrote?**
-That's what it's built for. A document can only see itself and the functions your app gives it. File system,
-environment, file imports, and network are off by default in every language, and network access never reaches
-localhost or your private network unless you list those hosts. Each call has a time limit (2 minutes by default) and a
-memory limit (256 MB by default), so a runaway document fails its call instead of your app. For code from somewhere
-else, parse it as untrusted (nothing runs while it's parsed) and seal it confined to what you list. The `stof` CLI
-turns access on, since it runs your own files.
+**Does every intent call a model?**
+Nope. By default an intent gets written once, then it's plain code from there on. It only gets rewritten when its text
+or attributes change. If you *want* a model on every call, give the intent `#[each]`.
+
+**How do I trust the code it wrote?**
+You can read it (`ai.intent_source(self.fix_my_shit)`), it's only kept once it passes your `#[examples]` and
+`#[checks]`, and it runs sealed, with only the reads, calls, and libraries you gave the intent. Don't like it?
+`ai.forget_intent(...)` and the next call writes it again.
+
+**Where does the written code live?**
+In the doc, with the Ai. Save the doc and the code goes with it; start over from your original source and it gets
+written again on the first call. For production, write them all ahead of time (`ai.build_intents(...)`, in CI) and
+ship that doc.
+
+**What does the first call cost?**
+One model run while it writes and checks the code: usually seconds, and a handful of model calls. After that it's
+plain Stof, so a call takes milliseconds or less, with no model.
+
+**Is it actually safe to run a doc a model wrote?**
+That's the whole point. A doc sees itself and whatever functions your app hands it, and nothing else. Files, env,
+imports, and network are off by default in every language, and even with network on it can't reach localhost or your
+private network unless you list them. Every call has a time limit (2 minutes by default) and a memory limit (256 MB by
+default), so a runaway doc fails its own call, not your app. For code from somewhere else, parse it as untrusted and
+seal it. (The `stof` CLI turns access on, since it's running your own files.)
 
 **Can models write Stof?**
-Yes. It reads like JSON and JavaScript, which every model already knows, and errors give the exact line and a plain
-explanation, so a model can fix its own mistakes. The [skill](https://github.com/dev-formata-io/stof/blob/main/content/SKILL.md)
-helps.
+Yep. It reads like JSON and JavaScript, which every model already knows, and errors point at the exact line with a
+plain explanation, so a model can fix its own mistakes. The
+[skill](https://github.com/dev-formata-io/stof/blob/main/content/SKILL.md) helps.
 
 **Why not have the model write Python and run it in a container?**
-You can, but that's infrastructure, startup time, and a lot of access to lock down, and what a person reviews is a
-program. Stof runs inside your process, starts instantly, has no access by default, and a change is a diff to a document.
+You can, but now you've got infrastructure, startup time, and a lot of access to lock down, and someone's reviewing a
+program. Stof runs in your process, starts instantly, has no access by default, and a change is a diff to a doc.
 
 **Why not Lua?**
-Lua is a great language for scripting your own app. Stof is for documents that carry logic. With Lua, the data lives
-somewhere else, each host language needs its own Lua binding, and schemas, units, tests, and the sandbox are yours to
-build. A Stof document holds the data and its logic together, runs the same in Rust, JavaScript, and Python, and starts
-with no access. Any JSON is already a Stof document, so there's nothing to migrate.
+Lua's great for scripting your own app. Stof is for docs that carry their own logic. With Lua the data lives somewhere
+else, every host language needs its own binding, and schemas, units, tests, and the sandbox are on you. Stof keeps
+data and logic together, runs the same in Rust, JavaScript, and Python, and starts with no access. And any JSON is
+already Stof, so there's nothing to migrate.
 
 **Why not CEL or JSONLogic?**
-Expression languages are safe because they're small: one expression, no functions of your own, no state. That's
-enough for a single condition, and it runs out quickly for pricing, scoring, or an agent's tools. Stof has functions,
-types, and tests, inside the same kind of sandbox.
+Expression languages are safe because they're tiny: one expression, no functions, no state. Fine for a single
+condition, but you hit the wall fast on pricing, scoring, or an agent's tools. Stof gives you functions, types, and
+tests in the same kind of sandbox.
 
 **Why not WebAssembly?**
-WebAssembly needs a compiler toolchain, and its binaries are large to send. Stof is readable, small, and travels with
-the data it works on. (The Stof runtime itself is compiled to WebAssembly for browsers.)
+Wasm needs a compiler toolchain, and the binaries are big to ship around. Stof is readable, small, and travels with
+its data. (The Stof runtime itself is compiled to Wasm for the browser, though.)
 
-**How fast is it?**
-A small document parses and runs in under a millisecond, and calls after that take microseconds.
+**Can a doc depend on other docs, or on remote data?**
+Yes, with one pinned line that works the same everywhere, browser included. The host calls `load()` after parsing, and
+the doc fetches what it needs through the host's own network rules, checks the sha256, and parses it in: Stof, a
+package, JSON, CSV, an image, any file. Packages are versioned (the highest one required wins), and the CLI pins,
+installs, and updates them:
 
-**Can a document depend on other documents, or on remote data?**
-Yes, with one pinned line that works the same in every host, the browser included. The host calls `load()` after
-parsing, and the document fetches what it depends on through the host's own network rules, checks it against its
-sha256, and parses it in: Stof, a package, JSON, CSV, an image, any file. Packages have versions (the highest one
-required wins), and the `stof` CLI pins, installs, and updates them:
-
-```rust
-#[load] fn intent() { await import('https://github.com/formata/intent/releases/download/v1.4.0/intent.pkg', '9f2c...', '@formata/intent@1.4.0'); }
+```js
+#[load] fn dependency() { await import('https://github.com/example/package/releases/download/v1.4.0/dependency.pkg', '9f2c...', '@example/dep@1.4.0'); }
 ```
 
-**Do I have to replace JSON, YAML, or TOML?**
+**Do I have to give up JSON, YAML, or TOML?**
 No. Stof imports and exports them, so you can add logic to the data you already have.
 
 ## Learn more
@@ -242,6 +287,7 @@ No. Stof imports and exports them, so you can add logic to the data you already 
 - [Playground](https://stof.dev/playground): try Stof in the browser
 - [Limitr](https://limitr.dev): Stof in production
 - [Discord](https://discord.gg/Up5kxdeXZt): questions and discussion
+- [@cjcbuilds on X](https://x.com/cjcbuilds): what's coming, as it's built
 - [Changelog](https://github.com/dev-formata-io/stof/blob/main/CHANGELOG.md) and [issues](https://github.com/dev-formata-io/stof/issues)
 
 ## License

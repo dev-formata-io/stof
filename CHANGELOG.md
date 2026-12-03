@@ -6,7 +6,7 @@ AI in Stof: `@formata/ai`, built in, calls OpenAI, Anthropic, and compatible mod
 MCP servers' tools in agents, and puts hooks around every model and tool call, so a pricing or policy layer (Ex.
 Limitr) can meter, route, and allow them. And intents: functions declared by what they should do
 (`intent fn price(seats: int) -> int { 'the monthly price for this many seats' }`), which an executor makes work. The
-AI package's has a model write them in Stof the first time they're called, in a sandbox, checked by your examples and
+AI package has a model write them in Stof the first time they're called, in a sandbox, checked by your examples and
 checks, and runs them with no model after. Under it: streaming HTTP, keys a document can use but never see, and calls
 a host can stop. Also: functions without bodies, built-in packages, quiet caught errors, `++`/`--`/`??=`, and
 destructuring assignment.
@@ -62,8 +62,10 @@ intent fn price(seats: int) -> int {
   function, which throw when it's wrong) must pass, or the model sees why and defines it again. Every call after runs
   the written code with no model.
 - **The sandbox:** the code reads only the intent's `#[reads]` (objects, read only, as `self.<name>`) and calls only
-  its `#[calls]`: functions (`self.<name>(..)`) or objects, which grant every function they have (their type's
-  included) and reading their fields (`self.billing.charge(..)`). It uses the pure libraries (Std, Str, Num, List, Map,
+  its `#[calls]`: functions (`self.<name>(..)`) or objects, which grant every function in them (their own, their
+  type's, and their children's, but not an Ai's or a sealed part's inside them) and reading everything in them
+  (`self.billing.charge(..)`, `self.billing.rules.discount(..)`; with `#[each]`, a child's function is a tool named by
+  its path, Ex. `rules_discount`). It uses the pure libraries (Std, Str, Num, List, Map,
   Set, Tup, Time, Ver, Obj: no network, files, or environment) plus its `#[libs]` (`'all'` for any library the document
   has, for development), reaches only its `#[hosts]` (none by default), and runs at most `#[time]` per call (1s).
 - **What the model sees:** a short guide to writing Stof well (the language, its rules that trip people up, and the
@@ -73,8 +75,8 @@ intent fn price(seats: int) -> int {
 - **Kept until the intent changes:** the written code stays in the document (an `Intent` under the Ai's `intents`),
   and is written again when the intent's text, signature, or attributes change; the old code is dropped once the new
   one passes. A call finds the code by the intent's text and attributes as it last ran (no hashing per call). An
-  intent whose text changes is written again for the new text; one whose text differs on three calls in a row is
-  being written per call, and the Ai warns once (that's what `#[each]` is for).
+  intent whose text changes is written again for the new text (so text that differs on every call is written on every
+  call: that's what `#[each]` is for).
 - **Other attributes:** `#[model]`, `#[tools]` and `#[handlers]` (tools and hooks for its model's calls, Ex. a meter;
   each request's `meta.intent` names the intent), `#[skills]`, `#[turns]`, and `#[intent_with(obj)]` (defaults for any
   of these from an object's fields, Ex. a type with house defaults).

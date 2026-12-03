@@ -1,12 +1,12 @@
 [project]
 name = "stof"
 version = "0.14.0"
-description = "JSON that runs: JSON with functions, run in a sandbox that can only touch what you hand it. In Rust, JavaScript, and Python."
+description = "Just-in-time software: data and logic together, in one document that runs anywhere, travels anywhere, and builds itself as it goes. Sandboxed, in Rust, JavaScript, and Python."
 license = "Apache-2.0"
 readme = "README.md"
 requires-python = ">=3.8"
 classifiers = ["Programming Language :: Rust", "Programming Language :: Python :: Implementation :: CPython", "Programming Language :: Python :: Implementation :: PyPy", "License :: OSI Approved :: Apache Software License", "Operating System :: OS Independent", "Topic :: Software Development :: Interpreters", "Topic :: Scientific/Engineering :: Artificial Intelligence"]
-keywords = ["sandbox", "json", "rules-engine", "ai-agents", "llm", "wasm", "scripting", "embedded", "dsl"]
+keywords = ["sandbox", "json", "intents", "ai-agents", "llm", "codegen", "rules-engine", "wasm", "scripting", "embedded", "dsl"]
 
 [[project.authors]]
 name = "CJ Cummings"

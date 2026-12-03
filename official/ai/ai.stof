@@ -1511,10 +1511,6 @@ Ai: {
         parts.join('; ')
     }
 
-    #[static]
-    /// Calls in a row with different text before an intent is said to be written again per call.
-    fn intent_churn() -> int { 3 }
-
     /// The model for an intent: its own, or the Ai's `intent_model`.
     fn intent_model_of(spec: map) -> str {
         const model = spec.get('model') ?? self.intent_model;
@@ -1533,21 +1529,7 @@ Ai: {
         const attrs = <Ai>.intent_attrs(func);
         const seen = `${text}\n${attrs}`;
         const memo = self.memo.get(at);
-        if (memo != null && memo.get('seen') == seen && memo.get('work').exists()) {
-            if (memo.get('streak') > 1) memo.insert('streak', 1);
-            return memo.get('work');
-        }
-
-        // its text changed (its attributes didn't) on calls in a row: it's being written again per call, so say so once
-        // (text that changes with the document's data, then stays, is an intent doing its job)
-        let streak = 1;
-        if (memo != null && memo.get('attrs') == attrs && memo.get('text') != text) {
-            streak = memo.get('streak') + 1;
-            if (streak == <Ai>.intent_churn() && !memo.get('warned')) {
-                err(`warning: the intent ${at} has had different text on ${streak} calls in a row, so it's written again for each: give it #[each] to have a model do it on every call instead`);
-                memo.insert('warned', true);
-            }
-        }
+        if (memo != null && memo.get('seen') == seen && memo.get('work').exists()) return memo.get('work');
 
         const key = self.intent_key(func, text, spec);
         let work = null;
@@ -1558,7 +1540,7 @@ Ai: {
             if (!self.write) throw(<Ai>.failure('intent', `the intent ${at} isn't written for what it says now, and this Ai doesn't write intents (write: false)`));
             work = await self.write_intent(func, text, spec, key, at);
         }
-        self.memo.insert(at, {'seen': seen, 'text': text, 'attrs': attrs, 'work': work, 'streak': streak, 'warned': memo?.get('warned') ?? false});
+        self.memo.insert(at, {'seen': seen, 'work': work});
         work
     }
 
@@ -1620,8 +1602,9 @@ Ai: {
 
     #[static]
     /// A function an every-call intent's model may call, as a tool (on an object it was granted with, when it's given).
-    fn intent_tool(func: fn, on: obj) -> map {
+    fn intent_tool(func: fn, on: obj, name: str = null) -> map {
         const tool = <Ai>.tool(func, func.attributes().get('tool') ?? {'description': `${func.name()}: a function you can call`});
+        if (name != null) tool.insert('name', name);
         if (on != null) tool.insert('on', on);
         tool
     }
@@ -1642,7 +1625,8 @@ Ai: {
             if (typeof call == 'fn') {
                 tools.push_back(<Ai>.intent_tool(call, null));
             } else {
-                for (const func in <Intent>.functions_of(call)) tools.push_back(<Ai>.intent_tool(func, call));
+                // a child's function is named by its path (Ex. api_fetch), and called on that child
+                for (const (at, func, on) in <Intent>.functions_in(call)) tools.push_back(<Ai>.intent_tool(func, on, at == '' ? null : `${at.replace('.', '_')}${func.name()}`));
             }
         }
         const handlers = [];
