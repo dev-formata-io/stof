@@ -96,6 +96,9 @@ function checkHost(url: URL, allowed: Set<string> | null, privateNetwork: boolea
 /** A key the host gave for HTTP requests (StofDoc.secret): the key, and the hosts it may go to. */
 export interface HostKey { key: string; hosts: Set<string>; }
 
+/** Keys the document gave itself (Http::secret(name, key, hosts)), by name: Stof adds them to its requests. */
+export type DocumentKeys = Record<string, { key: string; hosts: string[] }>;
+
 /** The start and end of a key's placeholder (what Http.secret(name) gives document code). */
 const SECRET_OPEN = '{{stof.secret:';
 const SECRET_CLOSE = '}}';
@@ -106,7 +109,7 @@ export const KEY_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
  * to `url`. Returns the value and whether it carries a key. A key that isn't there, or isn't for this URL's host,
  * is an error (the same as the native runtime).
  */
-function fillSecrets(value: string, url: URL, keys: Map<string, HostKey>): [string, boolean] {
+function fillSecrets(value: string, url: URL, keys: (name: string) => HostKey | undefined): [string, boolean] {
     if (!value.includes(SECRET_OPEN)) return [value, false];
     let out = '';
     let rest = value;
@@ -118,8 +121,8 @@ function fillSecrets(value: string, url: URL, keys: Map<string, HostKey>): [stri
         const end = after.indexOf(SECRET_CLOSE);
         if (end < 0) { out += rest.slice(start); rest = ''; break; }
         const name = after.slice(0, end);
-        const key = keys.get(name);
-        if (!key) throw new Error(`no key named '${name}' for Http::secret (the host gives keys with secret(..))`);
+        const key = keys(name);
+        if (!key) throw new Error(`no key named '${name}' for Http::secret (the host gives keys with secret(..), or the document with Http::secret(name, key, hosts))`);
         if (!hostAllowed(url, key.hosts)) throw new Error(`the key '${name}' may not go to ${url.href} (the host gave it for other hosts)`);
         out += key.key;
         rest = after.slice(end + SECRET_CLOSE.length);
@@ -137,7 +140,8 @@ function hostAndPort(url: URL): string {
 export interface HostNetwork {
     allowed: () => Set<string> | null;
     privateNetwork: () => boolean;
-    keys: () => Map<string, HostKey>;
+    /** The key the host gave with this name (StofDoc.secret). */
+    keys: (name: string) => HostKey | undefined;
 }
 
 /**
@@ -155,9 +159,14 @@ async function sendRequest(
     query: StofHeaders,
     bearer: string | null,
     scopes: string[][] | null,
+    documentKeys: DocumentKeys | null,
 ): Promise<Response> {
     const hosts = network.allowed();
-    const keys = network.keys();
+    // the host's key wins over the document's own with the same name
+    const keys = (name: string): HostKey | undefined => {
+        const own = documentKeys?.[name];
+        return network.keys(name) ?? (own ? { key: own.key, hosts: new Set(own.hosts) } : undefined);
+    };
     const confined = (scopes ?? []).map((list) => new Set(list.map((host) => host.toLowerCase())));
     const entries = (values: StofHeaders): [string, string][] => {
         if (!values) return [];
@@ -243,6 +252,7 @@ function responseHead(response: Response): Map<string, unknown> {
  * max (bytes) = null) -> map { status, ok, headers, content_type, bytes }. A response larger than max (by default the
  * call's memory limit) isn't read: the map is { error } instead.
  * From a confined sealed part, Stof adds the host lists it may reach (`scopes`): each must allow every hop.
+ * When the document gave itself keys (Http::secret(name, key, hosts)), Stof adds them too (`documentKeys`).
  */
 export async function stofFetch(
     network: HostNetwork,
@@ -255,8 +265,9 @@ export async function stofFetch(
     bearer: string | null = null,
     max: number | null = null,
     scopes: string[][] | null = null,
+    documentKeys: DocumentKeys | null = null,
 ): Promise<Map<string, unknown>> {
-    const response = await sendRequest(network, url, method, body, headers, timeout, query, bearer, scopes);
+    const response = await sendRequest(network, url, method, body, headers, timeout, query, bearer, scopes, documentKeys);
     const bytes = await readBody(response, max);
     if (typeof bytes === 'string') return new Map<string, unknown>([['error', bytes]]); // too large: not read
     const result = responseHead(response);
@@ -341,8 +352,9 @@ export async function stofStream(
     max: number | null = null,
     idle: number | null = null,
     scopes: string[][] | null = null,
+    documentKeys: DocumentKeys | null = null,
 ): Promise<Map<string, unknown>> {
-    const response = await sendRequest(network, url, method, body, headers, timeout, query, bearer, scopes);
+    const response = await sendRequest(network, url, method, body, headers, timeout, query, bearer, scopes, documentKeys);
     const id = streams.add({
         reader: response.body ? response.body.getReader() : null,
         sse: null,

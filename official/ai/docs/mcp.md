@@ -18,7 +18,6 @@ McpServer wiki: {
 
 #[main]
 fn main() {
-    self.ai.provider('anthropic', {'adapter': 'anthropic', 'key': 'anthropic'});
     using request = new {
         model: 'anthropic/claude-sonnet-5-5',
         messages: [new { role: 'user', content: 'In the dev-formata-io/stof repo, what is a #[type]?' }],

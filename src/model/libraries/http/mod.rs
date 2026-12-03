@@ -208,6 +208,33 @@ pub fn secret_placeholder(name: &str) -> String {
     format!("{SECRET_OPEN}{name}{SECRET_CLOSE}")
 }
 
+/// A document's own key (`Http::secret(name, key, hosts)`): kept unless the host gave a key with that name.
+fn document_secret(graph: &mut Graph, name: &str, key: &str, hosts: Val) -> Result<(), Error> {
+    if !graph.confined.is_empty() {
+        return Err(Error::HttpArgs("a confined sealed part can't give keys".into()));
+    }
+    let mut listed = Vec::new();
+    if let Val::List(items) = hosts {
+        for item in *items {
+            match &*item.read() {
+                Val::Str(host) if !host.trim().is_empty() => listed.push(host.to_string()),
+                _ => return Err(Error::HttpArgs("Http::secret's hosts must be host names (Ex. ['api.openai.com'])".into())),
+            }
+        }
+    }
+    if listed.is_empty() {
+        return Err(Error::HttpArgs(format!("the key '{name}' needs the hosts it may go to (Ex. Http::secret('{name}', key, ['api.example.com']))")));
+    }
+    if graph.http_secrets.as_ref().and_then(|secrets| secrets.get(name)).is_some_and(|secret| !secret.document) {
+        return Ok(()); // the host's key wins
+    }
+    graph.http_secret(name, key, listed);
+    if let Some(secret) = graph.http_secrets.as_mut().and_then(|secrets| Arc::make_mut(secrets).get_mut(name)) {
+        secret.document = true;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "http")]
 /// Put the host's keys in place of their placeholders in a header value (or bearer token) for a request to `url`.
 /// Returns the value and whether it carries a key. A key that isn't there, or isn't for this URL's host, is an error.
@@ -226,7 +253,7 @@ fn fill_secrets(value: &str, url: &str, graph: &Graph) -> Result<(String, bool),
         let name = &after[..end];
         let secret = graph.http_secrets.as_ref().and_then(|secrets| secrets.get(name));
         let Some(secret) = secret else {
-            return Err(Error::HttpSendError(format!("no key named '{name}' for Http::secret (the host gives keys with secret(..))")));
+            return Err(Error::HttpSendError(format!("no key named '{name}' for Http::secret (the host gives keys with secret(..), or the document with Http::secret(name, key, hosts))")));
         };
         let allowed = reqwest::Url::parse(url).is_ok_and(|parsed| host_allowed(&parsed, &Some(Arc::new(secret.hosts.clone()))));
         if !allowed {
@@ -262,18 +289,23 @@ const USER_AGENT: &str = concat!("stof/", env!("CARGO_PKG_VERSION"));
 
 /// Insert the Http library into a graph.
 pub fn insert_http_lib(graph: &mut Graph) {
-    // Http.secret(name: str) -> str
+    // Http.secret(name: str, key: str = null, hosts: list = null) -> str
     graph.insert_libfunc(LibFunc {
         library: HTTP_LIB.clone(),
         name: "secret".into(),
         is_async: false,
-        docs: r#"# Http::secret(name: str) -> str
-A placeholder for a key the host gave (Ex. an API key), to use in a request's headers or `bearer`. When the request is sent, the host puts the key in place of the placeholder, but only for the hosts it gave that key for: a request that carries it anywhere else fails, and it follows redirects only on the same host. Code never sees the key itself: printing, storing, or sending the placeholder anywhere else gives the placeholder. Hosts give keys with `secret(name, key, hosts)` (`StofDoc.secret`, `Doc.secret`, `Graph::http_secret`).
+        docs: r#"# Http::secret(name: str, key: str = null, hosts: list = null) -> str
+A placeholder for a key (Ex. an API key), to use in a request's headers or `bearer`. When the request is sent, the key goes in place of the placeholder, but only for the hosts it was given for: a request that carries it anywhere else fails, and it follows redirects only on the same host. Printing, storing, or sending the placeholder anywhere else gives the placeholder.
+
+Hosts give keys with `secret(name, key, hosts)` (`StofDoc.secret`, `Doc.secret`, `Graph::http_secret`), and code never sees them. A document can give its own too, with `key` and `hosts` (Ex. from an environment variable when the CLI runs it): it has the key then, so this is for your own documents. A key the host gave with that name wins (the document's is ignored), so an app can always give its own. A confined sealed part can't give keys.
 ```rust
 const resp = await Http::fetch('https://api.anthropic.com/v1/models', headers = { 'x-api-key': Http::secret('anthropic') });
+Http::secret('openai', env('OPENAI_API_KEY'), ['api.openai.com']); // the document's own key
 ```"#.into(),
         params: crate::params![
             Param { name: "name".into(), param_type: Type::Str, default: None },
+            Param { name: "key".into(), param_type: Type::Str, default: Some(Arc::new(Base::Literal(Val::Null))) },
+            Param { name: "hosts".into(), param_type: Type::List, default: Some(Arc::new(Base::Literal(Val::Null))) },
         ],
         return_type: None,
         unbounded_args: false,
@@ -1206,12 +1238,19 @@ impl Instruction for HttpIns {
     fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
         match self {
             Self::Secret => {
+                let hosts = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+                let key = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
                 let name = match env.stack.pop().map(|var| var.get()) {
                     Some(Val::Str(name)) => name,
                     _ => return Err(Error::HttpArgs("Http::secret needs the key's name (a string)".into())),
                 };
                 if !secret_name(&name) {
                     return Err(Error::HttpArgs(format!("'{name}' isn't a key name (letters, digits, '_', '-', and '.')")));
+                }
+                match key {
+                    Val::Null | Val::Void => {},
+                    Val::Str(key) => document_secret(graph, &name, &key, hosts)?,
+                    _ => return Err(Error::HttpArgs("Http::secret's key must be a string".into())),
                 }
                 env.stack.push(Variable::val(Val::Str(secret_placeholder(&name).into())));
             },
@@ -1948,6 +1987,92 @@ mod tests {
         let other_seen = other_seen.lock();
         assert_eq!(other_seen.len(), 1, "only the request without a key reached the other host");
         assert!(!other_seen[0].contains("sk-123"));
+    }
+
+    #[test]
+    fn document_secret_goes_to_its_host() {
+        let (port, seen) = script_server(|_| Reply::ok("hi"));
+        let mut graph = Graph::default();
+        graph.allow_http_hosts(["127.0.0.1"]);
+        let res = run(&mut graph, &format!(r#"
+            fn own() -> str {{
+                const placeholder = Http::secret('own', 'sk-doc-1', ['127.0.0.1:{port}']);
+                await Http::fetch('http://127.0.0.1:{port}/', bearer = Http::secret('own'));
+                Http::secret('own', 'sk-doc-2', ['127.0.0.1:{port}']); // its own key, replaced
+                await Http::fetch('http://127.0.0.1:{port}/', headers = {{ 'x-api-key': placeholder }});
+                placeholder
+            }}
+        "#));
+        assert_eq!(res, Val::from("{{stof.secret:own}}"), "the placeholder, as for a host's key");
+        let seen = seen.lock();
+        assert!(seen[0].contains("authorization: Bearer sk-doc-1\r\n"), "{}", seen[0]);
+        assert!(seen[1].contains("x-api-key: sk-doc-2\r\n"), "{}", seen[1]);
+        assert!(graph.http_secrets.as_ref().unwrap().get("own").unwrap().document);
+    }
+
+    #[test]
+    fn document_secret_keeps_its_hosts() {
+        let (port, seen) = script_server(|_| Reply::ok("hi"));
+        let mut graph = Graph::default();
+        graph.allow_http_hosts(["127.0.0.1"]);
+        let res = run(&mut graph, &format!(r#"
+            fn elsewhere() -> str {{
+                Http::secret('own', 'sk-doc', ['api.example.com']);
+                try {{ await Http::fetch('http://127.0.0.1:{port}/', bearer = Http::secret('own')); 'sent' }}
+                catch (e, message) {{ message }}
+            }}
+        "#)).to_string();
+        assert!(res.contains("the key 'own' may not go to") && !res.contains("sk-doc"), "{res}");
+        assert!(seen.lock().is_empty(), "nothing was sent");
+
+        for (call, expected) in [
+            ("Http::secret('own', 'sk-doc')", "needs the hosts it may go to"),
+            ("Http::secret('own', 'sk-doc', [])", "needs the hosts it may go to"),
+            ("Http::secret('own', 'sk-doc', [42])", "must be host names"),
+        ] {
+            let res = run(&mut graph, &format!("fn bad() -> str {{ try {{ {call}; 'given' }} catch (e, message) {{ message }} }}")).to_string();
+            assert!(res.contains(expected), "{call}: {res}");
+        }
+    }
+
+    #[test]
+    fn host_secret_wins() {
+        let (port, seen) = script_server(|_| Reply::ok("hi"));
+        let mut graph = keyed_graph(port);
+        run(&mut graph, &format!(r#"
+            fn shadow() {{
+                Http::secret('api', 'sk-doc', ['127.0.0.1:{port}']);
+                await Http::fetch('http://127.0.0.1:{port}/', bearer = Http::secret('api'));
+            }}
+        "#));
+        assert!(seen.lock()[0].contains("authorization: Bearer sk-123\r\n"), "the host's key, not the document's");
+        assert!(!graph.http_secrets.as_ref().unwrap().get("api").unwrap().document);
+
+        // and a host's key replaces a document's
+        run(&mut graph, &format!(r#"fn own() {{ Http::secret('later', 'sk-doc', ['127.0.0.1:{port}']); }}"#));
+        graph.http_secret("later", "sk-host", [format!("127.0.0.1:{port}")]);
+        run(&mut graph, &format!(r#"fn again() {{ Http::secret('later', 'sk-doc', ['127.0.0.1:{port}']); await Http::fetch('http://127.0.0.1:{port}/', bearer = Http::secret('later')); }}"#));
+        assert!(seen.lock()[1].contains("authorization: Bearer sk-host\r\n"), "{}", seen.lock()[1]);
+    }
+
+    #[test]
+    fn confined_part_cant_give_secrets() {
+        let mut graph = Graph::default();
+        graph.allow_http_hosts(["api.example.com"]);
+        let res = run(&mut graph, r#"
+            fn confined() -> str {
+                seal(self.plugin, hosts = ['api.example.com']);
+                self.plugin.give()
+            }
+            plugin: {
+                fn give() -> str {
+                    try { Http::secret('own', 'sk-plugin', ['api.example.com']); 'given' }
+                    catch (e, message) { message }
+                }
+            }
+        "#).to_string();
+        assert!(res.contains("a confined sealed part can't give keys"), "{res}");
+        assert!(graph.http_secrets.is_none(), "no key");
     }
 
     #[test]

@@ -183,3 +183,33 @@ fn attributes_decide_what_runs() {
     func.remove_attribute('fn_attr_test_event');
     assert_eq(funcs('fn_attr_test_event').len(), 0);
 }
+
+
+#[type]
+CallOnGreeter: {
+    str name: 'none'
+    fn greet(greeting: str = 'Hi') -> str { `${greeting}, ${self.name}` }
+}
+#[type]
+#[extends('CallOnGreeter')]
+CallOnFriend: {}
+CallOnGreeter call_on_ada: { name: 'Ada' }
+CallOnFriend call_on_grace: { name: 'Grace' }
+call_on_other: { name: 'Other' }
+
+#[test]
+fn call_on() {
+    const greet = self.call_on_ada.prototype().greet;
+    assert_eq(greet.call_on(self.call_on_ada), 'Hi, Ada', 'self is the object it was called on');
+    assert_eq(greet.call_on(self.call_on_ada, 'Hello'), 'Hello, Ada');
+    assert_eq(greet.call_expanded_on(self.call_on_ada, ['Hey']), 'Hey, Ada');
+    assert_eq(greet.call_on(self.call_on_grace), 'Hi, Grace', "a type's type's function");
+    assert_eq(self.expand_call.call_on(self), null, 'its own function');
+}
+
+#[test]
+#[errors]
+fn call_on_an_object_without_the_function() {
+    const greet = self.call_on_ada.prototype().greet;
+    greet.call_on(self.call_on_other); // not its function: it would read another object as self
+}

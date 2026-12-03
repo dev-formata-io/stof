@@ -205,6 +205,21 @@ ever has one). `(-3).abs()` calls the library as a method through the value's ty
 when the library or function doesn't exist (Ex. an optional host library). Standard library functions (`pln`,
 `assert_eq`, `parse`, `copy`, `seal`, ...) are called bare.
 
+**Intents and functions without bodies:** `intent fn` declares a function by what it should do; its body (any
+expression, worked out on each call with `self` and the parameters) is the intent's text, and the function gives it
+to the document's intent executor: the intent's `#[ai(obj)]`, or the one object declared `#[intents]`, which is any
+object with `fn intent(func: fn, text: str, args: list)` (Ex. the AI package's `Ai`). No executor: null. `intent fn f(x:
+int) -> T { .. }` is `#[intent] fn f(x: int) -> T { await intent(this, <the body>, [x]) }`. `fn noop();` declares a
+function without a body, which gives null.
+
+```stof
+#[intents]
+echo: { fn intent(func: fn, text: str, args: list) -> str { `${func.name()}: ${text}` } }
+
+#[each]
+intent fn reply(ticket: str, tone: str) -> str { `Reply in a ${tone} tone: ${ticket}` }
+```
+
 **Null-safe access:** `self.a?.b`, `self.obj?.func()`, `?self.maybe_missing()` return null instead of throwing.
 `a ?? b` gives `b` only when `a` is null (`false ?? 'x'` is `false`).
 
@@ -777,6 +792,17 @@ fn main() {
   `hook`), `message`, `retry`, `status`. Requests can have `retries` and `fallback` models.
 - `McpServer docs: { url: '...', key: 'docs', prefix: 'docs_' }`; `tools: await self.docs.tools()` in a request.
 - Skills: `skills: [<Ai>.skill(skill_md_text, {'path': text})]`; the model reads them with a `read_skill` tool.
+- `anthropic` and `openai` set themselves up: a model named `'anthropic/..'` needs only a key named `anthropic`
+  (`Http::secret('anthropic', key, ['api.anthropic.com'])` in the document, or the host's `secret(..)`).
+- Intents (`intent fn`, below) run with an Ai as the executor (`#[intents] Ai writer: { intent_model: '..' }`): its
+  model writes the function in Stof on the first call, in a sandbox: it reads only `#[reads(obj)]`, calls only
+  `#[calls(fn or obj)]` (an object grants all its functions), uses the pure libraries plus `#[libs([..])]` (`'all'` for
+  any, in development), reaches only `#[hosts]`, for `#[time]` per call. It must pass its
+  `#[examples([([args], result)])]` and `#[checks(fn)]`; later calls run it with no model. `#[each]` has the model
+  answer on every call instead. `writer.build_intents()` (from a `#[load]` function) writes them ahead;
+  `write: false` only runs what was written; `writer.intent_source(self.f)` is the code.
+- A type's `#[tool]` and `#[ai-*]` functions work for its instances (self is the instance); `Fn::call_on(func, obj, ..)`
+  calls a function an object has (its own or its type's) with that object as `self`.
 - Hosts give keys with `secret(name, key, hosts)` and allow hosts with `allowHttp`; the document sees only a
   placeholder. From a host, `doc.call('ai.chat', {..})` takes and gives plain maps (`toPlain` in JS).
 

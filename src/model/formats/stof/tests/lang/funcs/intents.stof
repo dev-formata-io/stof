@@ -1,0 +1,145 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * Intents and functions without bodies. An intent is a function declared by what it should do; Stof finds the
+ * document's executor (#[intents], or the intent's #[ai(obj)]) and hands it the function, its text (worked out on each
+ * call), and its arguments. These executors are plain objects: no model, no package.
+ * Scope: root.Lang.Funcs.Intents
+ */
+
+/// The document's executor: it answers with what it was asked, so the tests see what Stof hands it.
+#[intents]
+echo: {
+    list calls: []
+
+    fn intent(func: fn, text: str, args: list) -> unknown {
+        self.calls.push_back((func.name(), text, args));
+        if (func.return_type() == 'int') return args.len();
+        `${func.name()}: ${text}`
+    }
+}
+
+/// Another executor, for one intent.
+loud: {
+    fn intent(func: fn, text: str, args: list) -> str { text.upper() }
+}
+
+/// An executor that's an instance of a type: its type's `intent` runs with it as self.
+#[type]
+Counting: {
+    int count: 0
+    async fn intent(func: fn, text: str, args: list) -> int {
+        self.count += 1;
+        self.count
+    }
+}
+Counting counting: {}
+
+intent fn greet(name: str) -> str { 'a greeting for the name' }
+
+intent fn reply(ticket: str, tone: str) -> str {
+    """Reply in a ${tone} tone: ${ticket}"""
+}
+
+intent fn count(a: int, b: int) -> int 'how many arguments'
+
+intent fn log(message: str) { 'log the message' }
+
+#[ai(self.loud)]
+intent fn shout(text: str) -> str { 'shout ' + text }
+
+#[ai(self.counting)]
+intent fn counted() -> int { 'count the calls' }
+
+async intent fn say_hi() -> str { 'print hello world' }
+intent async fn say_bye() -> str { 'print goodbye' }
+
+fn noop();
+fn nothing() -> str;
+fn defaults(a: int = 1) -> int;
+
+#[test]
+fn an_intent_runs_with_the_executor() {
+    assert_eq(self.greet('Ada'), 'greet: a greeting for the name');
+    assert_eq(self.echo.calls.back(), ('greet', 'a greeting for the name', ['Ada']), 'the function, its text, and its arguments');
+    assert(self.greet.attributes().contains('intent'), '`intent fn` is #[intent] and its body');
+}
+
+#[test]
+fn its_text_is_worked_out_on_each_call() {
+    assert_eq(self.reply('the app crashed', 'calm'), 'reply: Reply in a calm tone: the app crashed');
+    assert_eq(self.reply('thanks!', 'warm'), 'reply: Reply in a warm tone: thanks!', 'with its arguments');
+}
+
+#[test]
+fn an_expression_body() {
+    assert_eq(self.count(1, 2), 2);
+}
+
+#[test]
+fn an_intent_that_returns_nothing() {
+    assert_eq(self.log('hi'), null);
+    assert_eq(self.echo.calls.back(), ('log', 'log the message', ['hi']));
+}
+
+#[test]
+fn an_intent_can_name_its_executor() {
+    assert_eq(self.shout('hey'), 'SHOUT HEY');
+}
+
+#[test]
+fn a_function_without_a_body_gives_null() {
+    assert_eq(self.noop(), null);
+    assert_eq(self.nothing(), null);
+    assert_eq(self.defaults(), null);
+}
+
+#[test]
+fn intent_is_still_a_name() {
+    const intent = 3;   // only a keyword right before fn
+    assert_eq(intent, 3);
+}
+
+#[test]
+fn an_intents_executor() {
+    assert_eq(intent_executor(self.greet), self.echo);
+    assert_eq(intent_executor(self.shout), self.loud, 'its own');
+}
+
+#[test]
+fn an_executor_can_be_a_type_and_async() {
+    const before = self.counting.count;
+    assert_eq(self.counted(), before + 1);
+    assert_eq(self.counted(), before + 2);
+}
+
+#[test]
+fn an_intent_written_out() {
+    // what `intent fn` does, by hand: its text, then the executor (here, to change its answer)
+    const said = intent(self.greet, 'a greeting, by hand', ['Grace']);
+    assert_eq(said, 'greet: a greeting, by hand');
+}
+
+#[test]
+fn an_async_intent() {
+    const hi = self.say_hi();   // async: a promise, either way it's written
+    const bye = self.say_bye();
+    assert_eq(typeof hi, 'Promise<str>');
+    assert_eq(await hi, 'say_hi: print hello world');
+    assert_eq(await bye, 'say_bye: print goodbye');
+    assert(self.say_hi.is_async() && self.say_hi.attributes().contains('intent'));
+}

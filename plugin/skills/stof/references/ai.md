@@ -38,7 +38,9 @@ fn main() {
 ```
 
 The host allows the provider's host and gives the key. The document never sees the key: `key: 'openai'` names it,
-and the host puts it in the request's header for the hosts it allowed it for.
+and the host puts it in the request's header for the hosts it allowed it for. (The CLI has no host: a document run
+there gives its own, Ex. `Http::secret('openai', env('OPENAI_API_KEY'), ['api.openai.com'])`, and a host's key with
+the same name wins.)
 
 ```typescript
 doc.allowHttp(['api.openai.com', 'api.anthropic.com']);
@@ -84,6 +86,7 @@ importing it again is skipped. In this repo, `import pkg './official/ai'` uses t
 - [MCP servers](#mcp-servers)
 - [Retries and fallback](#retries-and-fallback)
 - [Agents](#agents)
+- [Intents](#intents)
 - [Hooks](#hooks)
 - [Errors](#errors)
 - [Adapters](#adapters)
@@ -113,9 +116,13 @@ const scratch = new Ai {} on self;               // in code (drop it when you're
 | `retries` | `2` | Times a call is tried again after an error that says trying again can help, unless a request's `retries` says otherwise |
 | `retry_delay` | `500ms` | The wait before the first retry (each after waits twice as long, with jitter) |
 | `max_delay` | `30s` | The longest wait before a retry, a server's `retry-after` included |
+| `intent_model` | `''` | The model intents use when theirs doesn't name one |
+| `intents` | `{}` | The intents this Ai wrote (see Intents) |
+| `write` | `true` | Whether it writes intents (with false, it only runs what was written) |
 
 Functions that use an Ai's providers or settings are called on it: `provider`, `chat`, `stream`, `next`, `close`,
-`count`, `run_tools`, and `agent` (Ex. `self.ai.chat(request)`). The rest don't need an instance, so they're static,
+`count`, `run_tools`, `agent`, `intent`, `build_intents`, `check_intents`, `intent_source`, and `forget_intent` (Ex.
+`self.ai.chat(request)`). The rest don't need an instance, so they're static,
 called on the type: `<Ai>.hooks(..)`, `<Ai>.tools(..)`, `<Ai>.tool(..)`, `<Ai>.schema_of(..)`, `<Ai>.plain(..)`,
 `<Ai>.json(..)`, `<Ai>.parse_json(..)`, `<Ai>.usage(..)`, `<Ai>.estimate(..)`, and `<Ai>.failure(..)`.
 
@@ -158,7 +165,7 @@ Give `config` as a map. These fields are read:
 |---|---|
 | `adapter` | `'openai_chat'` (the default), `'openai'`, `'anthropic'`, `'mock'`, the name of another adapter in `<Ai>.adapters`, or an adapter object (see Adapters) |
 | `url` | The API's base URL (`openai_chat` and `openai`: `https://api.openai.com/v1`, `anthropic`: `https://api.anthropic.com`, by default) |
-| `key` | The name of a key the host gave (`secret(name, key, hosts)`), sent the way the API wants it (a bearer token, or `x-api-key`). Null for none |
+| `key` | The name of a key the host gave (`secret(name, key, hosts)`), or the document gave itself (`Http::secret(name, key, hosts)`), sent the way the API wants it (a bearer token, or `x-api-key`). Null for none |
 | `headers` | Headers added to every request (a map) |
 | `options` | Fields added to every request body (a map), Ex. `{'store': false}` |
 | `timeout` | The longest a request may take (Ex. `2min`); a request's own `timeout` wins |
@@ -171,6 +178,22 @@ Give `config` as a map. These fields are read:
 
 The provider object stays in the Ai's `providers` (Ex. `self.ai.providers.get('openai')`). Hooks can read its fields as
 `ctx.provider`.
+
+**Known providers set themselves up.** A model naming `anthropic` or `openai` (Ex. `'anthropic/claude-sonnet-5-5'`)
+when the Ai has no provider by that name configures it the first time: the provider's adapter (`anthropic`, or
+`openai` for the Responses API), and the key of the same name. So a key is all they need:
+
+```stof
+Ai ai: {}
+
+#[init]
+fn key() { Http::secret('anthropic', env('ANTHROPIC_API_KEY'), ['api.anthropic.com']); }   // or the host's secret(..)
+
+// then any call to 'anthropic/claude-sonnet-5-5'
+```
+
+Configure one yourself (`provider('anthropic', {..})`) to change it (Ex. another URL or key name).
+`<Ai>.known_providers()` is the list.
 
 ## Requests
 
@@ -547,6 +570,142 @@ The run (made on the request) has:
 A run that stopped still has everything so far, with a result for every tool call. To go on, call `agent` again
 with `messages: run.messages`.
 
+## Intents
+
+An intent is a function declared by what it should do. Stof gives it to the document's intent executor, and an `Ai`
+is one: the first time the intent is called, the Ai's model writes it in Stof; every call after runs what it wrote,
+with no model.
+
+```stof
+import '@formata/ai';
+
+#[intents]
+Ai writer: { intent_model: 'anthropic/claude-sonnet-5-5' }
+
+#[init]
+fn key() { Http::secret('anthropic', env('ANTHROPIC_API_KEY'), ['api.anthropic.com']); }   // or the host's secret(..)
+
+#[examples([([10], 100), ([50], 400)])]
+intent fn price(seats: int) -> int {
+    'The monthly price for this many seats: $10 each, 20% off at 50 or more.'
+}
+
+#[main]
+fn main() {
+    pln(self.price(5));     // written now
+    pln(self.price(80));    // runs what was written
+}
+```
+
+**What Stof does:** `intent fn` is a function with an `#[intent]` attribute, whose body works out the intent's text
+(the body you wrote, on each call, with `self` and its parameters) and calls `intent(this, text, [seats])`. That finds
+the executor (the intent's `#[ai(obj)]`, else the one object declared with `#[intents]`) and calls its
+`intent(func, text, args)`. Any object with that function is an executor; with none, an intent gives null. See
+`Std::intent`.
+
+**Written once, in a sandbox, checked.** The Ai's model writes the function with a `define` tool (and tries it with
+`attempt`), as many times as it takes: what it defines is parsed as untrusted (declarations only), must have the
+intent's signature, and is sealed and confined (see The sandbox, below). Then the intent's
+examples run, then its checks, and all of them must pass before it's kept. The written code stays in the document
+(`writer.intents`), and is written again only when the intent changes: its text, signature, or attributes.
+
+```stof
+catalog: { apples: 3, pears: 5 }
+
+fn price(fruit: str) -> int { fruit == 'apples' ? 2 : 4 }
+
+fn costs_something(total: fn) {
+    assert(total() > 0, 'the fruit costs something');
+}
+
+#[reads(self.catalog)]            // self.catalog to its code
+#[calls(self.price)]              // self.price(..) to its code
+#[examples([([], 26)])]           // must give these
+#[checks(self.costs_something)]   // must pass (each is given the written function)
+intent fn total() -> int { 'The cost of all the fruit in the catalog: each count times its price.' }
+```
+
+| Attribute | Default | What |
+|---|---|---|
+| `#[each]` | | A model does it on every call (below), instead of writing it once |
+| `#[examples([([args], result), ..])]` | none | Arguments and the results they must give |
+| `#[checks(fn or list)]` | none | Functions given the written function, which throw when it's wrong. A check can be an intent too |
+| `#[reads(obj or list)]` | none | Objects its code may read (not change), as `self.<name>` |
+| `#[calls(fn, obj, or a list)]` | none | Functions its code may call, as `self.<name>(..)`, or objects whose functions it may call (and fields read), as `self.<obj>.<name>(..)`. They run outside the sandbox, as themselves |
+| `#[libs([..])]` | the pure ones | Libraries its code may use besides the pure ones (Std, Str, Num, List, Map, Set, Tup, Time, Ver, Obj), Ex. `['Http']` or a host's library; `'all'` for any library the document has (for development) |
+| `#[hosts([..])]` | none | Hosts its code may reach with `Http` (add `'Http'` to `libs` too) |
+| `#[time(..)]` | `1s` | The longest one call of its code may run |
+| `#[model('..')]` | the Ai's `intent_model` | The model that writes it (or does it, with `#[each]`) |
+| `#[tools(obj or list)]` | none | Objects whose `#[tool]` functions its model may use |
+| `#[handlers(obj or list)]` | none | Hooks for its model's calls (Ex. a meter: an intent's model calls go through hooks like any) |
+| `#[skills([..])]` | none | Skills for its model (Ex. the Stof skill) |
+| `#[turns(..)]` | `12` | Model calls to write it |
+| `#[intent_with(obj)]` | none | Defaults for any of these, from an object's fields (Ex. an instance of a type with your house defaults) |
+| `#[ai(obj)]` | the `#[intents]` object | Its executor |
+
+An intent's code that's given a function (a parameter of type `fn`, Ex. a check given the code it checks) calls it
+through a gate, `self.call_given(f, [args])`, since the function is outside its sandbox.
+
+**The sandbox.** What a model writes for an intent can do nothing the intent doesn't grant:
+
+- **Its own object:** its function, and helpers it writes next to it. It can't reach anything else in the document
+  (a path to anything else finds nothing), and it changes only its own object.
+- **Reads:** the objects in `#[reads]` (and `#[calls]` objects), read only, as fields of its own object
+  (`self.catalog`).
+- **Calls:** the functions in `#[calls]` (and every function of a `#[calls]` object, its type's included) are its
+  only way to do anything else. They run unconfined, as themselves, so grant what you'd let a stranger call.
+- **Libraries:** the pure ones always (Std, Str, Num, List, Map, Set, Tup, Time, Ver, Obj: no network, files, or
+  environment), plus `#[libs]`. Even with `Std`, it can't read the environment or exit. `#[libs('all')]` allows any
+  library the document has, the host's included: for development; list them for production.
+- **Network:** none, unless `#[hosts([..])]` lists hosts (and `Http` is in its libraries). The document's own allowlist
+  still applies.
+- **Time:** `#[time(..)]` per call (1s by default), wall-clock from entering.
+
+It's a sealed, confined part (see `Std::seal`), parsed as untrusted (declarations only: nothing runs while it's
+parsed), and removable, so it's dropped when it's written again or forgotten.
+
+**What the model sees.** Writing an intent is an agent run (through the intent's `#[handlers]`, like any call). Its
+system prompt is a short guide to writing Stof well (`<Intent>.system()`: the language, its rules that trip people up,
+and the pure libraries' functions; there are no docs to send, since production builds don't have them). Its message is
+the task (`Intent.prompt()`): the signature, the intent's text, the examples, the checks' names, what it may read (as
+JSON) and call (as signatures), and its libraries, with the signatures of any beyond the pure ones (`Std::lib_funcs`).
+Its tools are `define` (the code: checked, sandboxed, and run against the examples and checks) and `attempt` (runs
+the last code with arguments it picks), plus the intent's `#[tools]`, and its `#[skills]` if any.
+
+**Writing ahead, and not at all.** `writer.build_intents()` writes every intent the Ai runs that isn't written yet,
+without running them: call it from a `#[load]` function, and they're written when the document loads (`doc.load()`,
+or `stof run`, which loads first). Then an Ai with `write: false` only runs what was written (an intent that isn't
+written for what it says now is an `intent` error), so a document can be built in CI and shipped with no model at
+runtime. `writer.check_intents()` checks what was written against the intents' examples and checks again (Ex. from a
+`#[test]`).
+
+```stof
+#[load]
+fn intents() { await self.writer.build_intents(); }
+
+#[test]
+fn intents_pass() { self.writer.check_intents(); }
+```
+
+`writer.intent_source(func)` is the code a model wrote for an intent (null until it's written), and
+`writer.forget_intent(func)` drops it, so the next call writes it again (Ex. after a check it uses changed: checks are
+named, not hashed). When the model stops before its checks pass, the call throws an `intent` error and nothing is
+kept. When an intent's text differs from call to call (Ex. it uses an argument), it's written again for each, and the
+Ai warns once.
+
+**Every call.** With `#[each]`, there's nothing to write: a model does the intent on every call, with its text
+(worked out with this call's arguments) as the prompt, the intent's `calls` and `tools` as tools, and its `reads` as
+JSON. Its answer is the result (text for a `str`, else JSON, cast to the return type by the function):
+
+```stof
+#[each]
+intent fn reply(ticket: str, tone: str) -> str {
+    """Reply to this support ticket in a ${tone} tone, in two sentences or fewer:
+
+    ${ticket}"""
+}
+```
+
 ## Hooks
 
 Hooks are attributed functions on handler objects, the way `#[test]` and `#[main]` work. Pass an object, or a list
@@ -562,8 +721,9 @@ functions are collected once per call (once per run for an agent).
 | `#[ai-approve]` | `fn (ctx: obj, call: obj) -> unknown` | before each tool call | change `call.args`; return anything but null to refuse (the refusal is the model's error result) |
 | `#[ai-result]` | `fn (ctx: obj, call: obj)` | after each tool call (and after a refusal) | read `call.content`, `call.error`, `call.time`; change the result |
 
-Hooks run in the order of the objects, then in the order they're written. Any hook can be async. Only an object's
-own functions count (a prototype's functions would run with the prototype as `self`, not your object).
+Hooks run in the order of the objects, then in the order they're written. Any hook can be async. A type's hooks and
+tools count for its instances, with the instance as `self` (an instance's own function replaces its type's with the
+same name), so a `#[type] Meter` can be every customer's handler: `new Meter { account: ... }`.
 
 `ctx` is the model call:
 
@@ -677,6 +837,7 @@ try {
 | `denied` | a before hook refused (`reason` is its refusal) | no |
 | `cancelled` | the call was closed early, or the run was cancelled | no |
 | `hook` | a before hook threw | no |
+| `intent` | an intent wasn't written (its writer stopped before its checks passed), or its answer wasn't its type | no |
 
 ## Adapters
 
@@ -860,11 +1021,12 @@ an object above it with that name.
 | `pkg.stof` | The package: imports `ai.stof` |
 | `ai.stof` | The `Ai` type; imports the adapters, `mcp.stof`, and the tests (with the test profile) |
 | `mcp.stof` | `McpServer`: an MCP client |
+| `intent.stof` | `Intent`: an intent a model wrote, and the workspace it writes it in |
 | `ai.bstf` | The package compiled (generated by `stof run project.stof -a ai`): built into the crate and the SDKs |
 | `adapters/` | `AiAdapter`, `OpenAIChatAdapter`, `OpenAIResponsesAdapter`, `AnthropicAdapter`, `HostAdapter`, and `MockAdapter` (`adapters/mod.stof` imports them) |
 | `tests/` | The package's tests (`tests/mod.stof` imports them), and `fixtures/`: recorded responses for the HTTP tests |
-| `live/` | Checks against real APIs and servers (not in the package): `live/anthropic.ts`, `live/openai.ts`, `live/mcp.ts` |
-| `docs/` | Guides: getting started, providers, agents and tools, hooks, MCP, and hosts (not in the package) |
+| `live/` | Checks against real APIs and servers (not in the package): `live/anthropic.ts`, `live/openai.ts`, `live/mcp.ts`, `live/intent.ts` |
+| `docs/` | Guides: getting started, providers, agents and tools, intents, hooks, MCP, and hosts (not in the package) |
 
 ## Tests
 
@@ -892,6 +1054,10 @@ turns, prompt caching, a wrong key, a provider the host runs, and `doc.exit` sto
 a call from the host, streamed events, an agent with a tool, and a wrong key for each, then the Responses API taking
 back encrypted reasoning, phases, and call item ids across turns, and cached input on a repeated prefix.
 `OPENAI_API_KEY=... node --experimental-strip-types official/ai/live/openai.ts` (`MODEL` picks the model).
+
+`live/intent.ts` has a real model write intents (with `ANTHROPIC_API_KEY`): one with an example, one with grants, an
+example, and a check, one whose check is an intent too, and one on every call, printing the code it wrote.
+`node --experimental-strip-types official/ai/live/intent.ts`.
 
 `live/mcp.ts` checks the MCP client against real servers: DeepWiki's public server (no key or login), an agent using
 its tools (with `ANTHROPIC_API_KEY`), and a server that needs an OAuth login (with `MCP_OAUTH_SERVER`, logging in

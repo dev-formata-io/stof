@@ -149,6 +149,15 @@ pub struct Graph {
     #[serde(skip)]
     pub builtin_packages: rustc_hash::FxHashMap<arcstr::ArcStr, bytes::Bytes>,
 
+    /// The field holding the document's intent executor (the object declared with #[intents]), found when an intent
+    /// first runs, and again when the field is gone or a new #[intents] field is parsed (see Std.intent).
+    #[serde(skip)]
+    pub intent_executor: Option<DataRef>,
+
+    /// Whether an intent already ran with no executor (warned once). Never stored in documents.
+    #[serde(skip)]
+    pub intent_unexecuted: bool,
+
     /// Attributes the html format writes only when allowed (`style`, `action`, `formaction`). Set by the host with
     /// `allow_html_attributes`.
     #[serde(skip)]
@@ -203,6 +212,8 @@ impl Default for Graph {
             import_vendor_only: false,
             packages: Default::default(),
             builtin_packages: Default::default(),
+            intent_executor: None,
+            intent_unexecuted: false,
             html_tags: None,
             html_attributes: None,
             keep_source: false,
@@ -571,7 +582,7 @@ impl Graph {
     pub fn http_secret(&mut self, name: &str, key: &str, hosts: impl IntoIterator<Item = impl AsRef<str>>) {
         let mut secrets = self.http_secrets.as_deref().cloned().unwrap_or_default();
         let hosts = hosts.into_iter().map(|host| host.as_ref().trim().to_lowercase()).collect();
-        secrets.insert(name.to_string(), HttpSecret { key: key.to_string(), hosts });
+        secrets.insert(name.to_string(), HttpSecret { key: key.to_string(), hosts, document: false });
         self.http_secrets = Some(Arc::new(secrets));
     }
 
@@ -2676,14 +2687,17 @@ mod tests {
 
 
 #[derive(Clone)]
-/// A key the host gave for HTTP requests (see `Graph::http_secret`): the key, and the hosts it may go to.
+/// A key for HTTP requests (see `Graph::http_secret`): the key, and the hosts it may go to.
 pub struct HttpSecret {
     pub key: String,
     pub hosts: FxHashSet<String>,
+    /// Given by the document (`Http::secret(name, key, hosts)`), not the host: a host's key replaces it, never the
+    /// other way around.
+    pub document: bool,
 }
 impl std::fmt::Debug for HttpSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // never the key, even in a debug print of the graph
-        f.debug_struct("HttpSecret").field("hosts", &self.hosts).finish_non_exhaustive()
+        f.debug_struct("HttpSecret").field("hosts", &self.hosts).field("document", &self.document).finish_non_exhaustive()
     }
 }

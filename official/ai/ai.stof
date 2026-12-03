@@ -18,6 +18,7 @@
 // @formata/ai: call AI models, run tools, and run agents from Stof, the same on every host. See README.md.
 import './adapters/mod' as self.AiAdapters;
 import './mcp' as self.AiMcp;
+import './intent' as self.AiIntent;
 
 
 #[type]
@@ -52,6 +53,23 @@ Ai: {
 
     /// The longest wait before a retry, the server's `retry-after` included.
     ms max_delay: 30s;
+
+    /// The model intents use when theirs doesn't name one (Ex. 'anthropic/claude-sonnet-5-5').
+    str intent_model: '';
+
+    /// Intents this Ai wrote: an `Intent` for each, with the code a model wrote and the sandbox it runs in.
+    obj intents: {};
+
+    /// Whether this Ai writes intents (has its model write one that isn't written for what it says now). With false,
+    /// it only runs what was written (Ex. written by `build_intents` when the document loaded, then shipped).
+    bool write: true;
+
+    /// The intents being written without running them now (`build_intents`), by where they're declared.
+    list building: [];
+
+    /// What each intent ran last, by where it's declared, so a call finds its code without a hash: its text and
+    /// attributes as seen, and its `Intent`.
+    memo: null;
 
     #[type_ignore]
     /// Adapters by name, for every Ai: a provider's `adapter` names one (or is an adapter object). Add your own by
@@ -97,9 +115,28 @@ Ai: {
         const at = model?.index_of('/') ?? -1;
         if (at < 1) throw(<Ai>.failure('bad_request', `a model is named 'provider/model' (Ex. 'openai/gpt-5'), not '${model}'`));
         const name = model.substring(0, at);
-        const provider = self.providers.get(name);
-        if (provider == null) throw(<Ai>.failure('bad_request', `no provider named '${name}' (add it with provider('${name}', ..))`));
+        let provider = self.providers.get(name);
+        if (provider == null) {
+            // a provider everyone knows sets itself up the first time it's used (see known_providers)
+            const known = <Ai>.known_providers().get(name);
+            if (known == null) throw(<Ai>.failure('bad_request', `no provider named '${name}' (add it with provider('${name}', ..))`));
+            provider = self.provider(name, known);
+        }
         (provider, model.substring(at + 1))
+    }
+
+    #[static]
+    /**
+     * Providers that set themselves up the first time a model names them, when this Ai has none by that name: each
+     * with its adapter, and the key of the same name (so `Http::secret('anthropic', key, ['api.anthropic.com'])` or
+     * the host's `secret('anthropic', ..)` is all `'anthropic/claude-sonnet-5-5'` needs). Configure one yourself
+     * (`provider(name, ..)`) to change it.
+     */
+    fn known_providers() -> map {
+        {
+            'anthropic': {'adapter': 'anthropic', 'key': 'anthropic'},
+            'openai': {'adapter': 'openai', 'key': 'openai'},
+        }
     }
 
     /**
@@ -360,6 +397,114 @@ Ai: {
 
 
     /*****************************************************************************
+     * Intents.
+     *****************************************************************************/
+
+    /**
+     * Run an intent: an Ai is an intent executor. Stof calls this for a function declared by what it should do
+     * (`intent fn greet(name: str) -> str { 'a greeting for the name' }`) when this Ai is the document's executor
+     * (`#[intents] Ai writer: {}`) or the intent's own (`#[ai(self.writer)]`), with the function, its text (worked
+     * out on this call), and its arguments.
+     *
+     * By default, a model writes the function in Stof the first time it's called: in a sandbox (sealed and confined:
+     * only what the intent grants), checked by its examples and checks, which must pass. Every call after runs what it
+     * wrote, with no model, until the intent changes (its text, signature, or attributes): then it's written again.
+     * With `#[each]`, a model does it on every call instead, and its answer is the result.
+     *
+     * An intent's attributes: `#[each]`, `#[examples([([args], result), ..])]`, `#[checks(fn or list)]` (functions
+     * given the written function, which throw when it's wrong), `#[reads(obj or list)]` and `#[calls(fn or list)]`
+     * (what its code may use, as `self.<name>`), `#[libs([..])]`, `#[hosts([..])]`, `#[time(2s)]`, `#[model('..')]`,
+     * `#[skills([..])]`, `#[tools(obj or list)]` (tools for its model), `#[handlers(obj or list)]` (hooks for its
+     * model's calls, Ex. a meter), `#[turns(12)]`, and `#[intent_with(obj)]` (defaults for any of these, from an
+     * object's fields, Ex. one of a type that has your house defaults).
+     */
+    fn intent(func: fn, text: str, args: list = []) -> unknown {
+        const spec = <Ai>.intent_spec(func);
+        let result = null;
+        if (spec.get('each')) {
+            result = await self.ask_intent(func, text, spec, args);
+        } else {
+            const work = await self.written(func, text, spec);
+            if (!self.building.contains(<Ai>.intent_at(func))) result = await work.call(args);
+        }
+        result
+    }
+
+    /**
+     * Write every intent this Ai runs that isn't written yet (in an object and the objects in it, or the whole
+     * document), without running them. Not `#[each]` ones: they have nothing to write. Call it from a #[load] function
+     * to have them written when the document loads, before anything calls them (Ex. in CI, then ship the document with
+     * what was written, to an Ai with `write: false`). Their text is worked out with null arguments. Returns how many
+     * it wrote.
+     */
+    fn build_intents(within: obj = null) -> int {
+        let wrote = 0;
+        for (const func in funcs(attributes = 'intent')) {
+            if (intent_executor(func) != self || <Ai>.intent_spec(func).get('each')) continue;
+            if (within != null && func.obj() != within && !within.is_parent(func.obj())) continue;
+            const at = <Ai>.intent_at(func);
+            const before = self.memo?.get(at)?.get('work');
+            const args = [];
+            for (const param in func.params()) args.push_back(null);
+            self.building.push_back(at);   // written, not run (see intent)
+            try {
+                await func.call_expanded(args);
+            } catch (e) {
+                self.building.remove(self.building.index_of(at));
+                throw(e);
+            }
+            self.building.remove(self.building.index_of(at));
+            if (self.memo.get(at).get('work') != before) wrote += 1;
+        }
+        wrote
+    }
+
+    /**
+     * Check what this Ai wrote for its intents (in an object and the objects in it, or the whole document) against
+     * their examples and checks again (Ex. from a #[test]: `stof test` then checks what was written). Throws listing
+     * the ones that fail; returns how many it checked.
+     */
+    fn check_intents(within: obj = null) -> int {
+        const failures = [];
+        let checked = 0;
+        const prefix = within == null ? '' : within.path() + '.';
+        for (const work in self.intents.children()) {
+            if (!work.accepted || work.code == null || !work.at.starts_with(prefix)) continue;
+            checked += 1;
+            const failed = await work.check(work.code.get(work.name));
+            if (failed != null) failures.push_back(`${work.at}: ${failed}`);
+        }
+        if (failures.len() > 0) throw(<Ai>.failure('intent', `intents fail their checks:\n${failures.join('\n')}`));
+        checked
+    }
+
+    /**
+     * The code a model wrote for an intent, as it last ran (null until it's written).
+     */
+    fn intent_source(func: fn) -> str {
+        const work = self.memo?.get(<Ai>.intent_at(func))?.get('work');
+        work != null && work.exists() ? work.source : null
+    }
+
+    /**
+     * Forget what models wrote for an intent: the next call writes it again (Ex. after a check it uses changed:
+     * checks are named, not hashed, in its key). Returns whether there was anything.
+     */
+    fn forget_intent(func: fn) -> bool {
+        const at = <Ai>.intent_at(func);
+        let forgot = false;
+        for (const work in self.intents.children()) {
+            if (work.at == at) {
+                drop(work);
+                forgot = true;
+            }
+        }
+        self.memo?.remove(at);
+        forgot
+    }
+
+
+    /*****************************************************************************
      * Hooks.
      *****************************************************************************/
 
@@ -369,7 +514,8 @@ Ai: {
      * #[ai-after], #[ai-error], #[ai-event], #[ai-approve], and #[ai-result] functions, in the order they're written,
      * and their #[tool] functions as tools. Returns a map (before, after, error, event, approve, result, tools) that
      * every call takes in place of the objects, so a caller making many calls collects them once. A map is returned
-     * as it is. Only an object's own functions count (a prototype's would run with the prototype as self).
+     * as it is. An object's type's functions count too (and its type's type's), running with the object as self, so
+     * instances of a type can be handlers; an object's own function replaces its type's with the same name.
      */
     fn hooks(handlers: unknown = null) -> map {
         if (typeof handlers == 'map') return handlers;
@@ -378,15 +524,27 @@ Ai: {
         for (const handler in objects) {
             if (handler == null) continue;
             if (typeof handler != 'obj') throw(<Ai>.failure('bad_request', `handlers are objects (or a list of them), not a ${typeof handler}`));
-            for (const func in handler.funcs()) {
-                for (const (name, value) in func.attributes()) {
-                    if (name == 'tool') hooks.get('tools').push_back(<Ai>.tool(func));
-                    else if (name.starts_with('ai-')) {
-                        const list = hooks.get(name.substring(3));
-                        if (list == null) throw(<Ai>.failure('bad_request', `unknown hook #[${name}] on ${func.name()}: one of #[ai-before], #[ai-after], #[ai-error], #[ai-event], #[ai-approve], #[ai-result]`));
-                        list.push_back(func);
+            // its own functions, then its type's (and their types'), the way `handler.name()` finds one: a type's
+            // function runs with the handler as self, so instances of a type can be handlers
+            const seen = set();
+            let from = handler;
+            while (from != null) {
+                for (const func in from.funcs()) {
+                    if (seen.contains(func.name())) continue;
+                    seen.insert(func.name());
+                    for (const (name, value) in func.attributes()) {
+                        if (name == 'tool') {
+                            const tool = <Ai>.tool(func);
+                            if (from != handler) tool.insert('on', handler);
+                            hooks.get('tools').push_back(tool);
+                        } else if (name.starts_with('ai-')) {
+                            const list = hooks.get(name.substring(3));
+                            if (list == null) throw(<Ai>.failure('bad_request', `unknown hook #[${name}] on ${func.name()}: one of #[ai-before], #[ai-after], #[ai-error], #[ai-event], #[ai-approve], #[ai-result]`));
+                            list.push_back(from == handler ? func : (func, handler));
+                        }
                     }
                 }
+                from = from.prototype();
             }
         }
         hooks
@@ -708,7 +866,7 @@ Ai: {
         for (const hook in hooks.get('before')) {
             let refusal = null;
             try {
-                refusal = await hook(ctx);
+                refusal = await <Ai>.run_hook(hook, [ctx]);
             } catch (e, message) {
                 await self.fail(ctx, <Ai>.failure('hook', `a before hook failed: ${<Ai>.reason(message)}`));
                 return ctx;
@@ -955,7 +1113,7 @@ Ai: {
             } else {
                 let refusal = null;
                 for (const hook in ctx.hooks.get('approve')) {
-                    refusal = await hook(ctx, call);
+                    refusal = await <Ai>.run_hook(hook, [ctx, call]);
                     if (refusal != null) break;
                 }
                 if (refusal != null) {
@@ -971,7 +1129,7 @@ Ai: {
             call.content = self.cap(<Ai>.reason(message));
         }
         call.time = Time::now() - started;
-        for (const hook in ctx.hooks.get('result')) await hook(ctx, call);
+        for (const hook in ctx.hooks.get('result')) await <Ai>.run_hook(hook, [ctx, call]);
         await <Ai>.event(ctx, {'type': 'tool_end', 'call': call});
     }
 
@@ -1010,7 +1168,10 @@ Ai: {
             if (value == null && !param.get('default')) throw(`missing the argument '${param.get('name')}'`);
             if (index <= through) values.push_back(value);
         }
-        const result = func.call_expanded(values); // a function that returns nothing gives null here
+        const on = tool.get('on');   // a type's function, for an instance (see hooks)
+        let result = null;           // a function that returns nothing gives null here
+        if (on == null) result = func.call_expanded(values);
+        else result = func.call_expanded_on(on, values);
         result
     }
 
@@ -1165,10 +1326,25 @@ Ai: {
 
     #[static]
     /**
+     * Call a hook with its arguments: a function, or a type's function and the instance it runs on (see hooks).
+     */
+    fn run_hook(hook: unknown, args: list) -> unknown {
+        let result = null;   // a hook that returns nothing gives null here
+        if (typeof hook == 'fn') {
+            result = hook.call_expanded(args);
+        } else {
+            const (func, on) = hook;
+            result = func.call_expanded_on(on, args);
+        }
+        result
+    }
+
+    #[static]
+    /**
      * Run hooks that take the call (before hooks have their own loop: they can refuse).
      */
     async fn run_hooks(hooks: list, ctx: obj) {
-        for (const hook in hooks) await hook(ctx);
+        for (const hook in hooks) await <Ai>.run_hook(hook, [ctx]);
     }
 
     #[static]
@@ -1176,7 +1352,7 @@ Ai: {
      * Give an event to the event hooks.
      */
     async fn event(ctx: obj, event: map) {
-        for (const hook in ctx.hooks.get('event')) await hook(ctx, event);
+        for (const hook in ctx.hooks.get('event')) await <Ai>.run_hook(hook, [ctx, event]);
     }
 
     #[static]
@@ -1245,6 +1421,241 @@ Ai: {
         }
         error
     }
+
+    /*****************************************************************************
+     * Intents (internal).
+     *****************************************************************************/
+
+    #[static]
+    /// A value as a list: a list's items, nothing for null, or the value alone.
+    fn many(value: unknown) -> list {
+        if (value == null) return [];
+        if (typeof value == 'list') return <Ai>.items(value);
+        [value]
+    }
+
+    #[static]
+    /**
+     * An intent's settings, from its attributes, over its #[intent_with(obj)] object's fields: each, examples, checks,
+     * reads, calls, libs, hosts, time, model, skills, tools, handlers, turns.
+     */
+    fn intent_spec(func: fn) -> map {
+        const attrs = func.attributes();
+        const spec = map();
+        const defaults = attrs.get('intent_with');
+        for (const name in ['examples', 'checks', 'reads', 'calls', 'libs', 'hosts', 'time', 'model', 'skills', 'tools', 'handlers', 'turns']) {
+            let value = defaults?.get(name);
+            if (attrs.contains(name)) value = attrs.get(name);
+            if (value != null) spec.insert(name, value);
+        }
+        if (attrs.contains('each') || defaults?.get('each') == true) spec.insert('each', true);
+        for (const name in ['examples', 'checks', 'reads', 'calls', 'skills', 'tools', 'handlers']) spec.insert(name, <Ai>.many(spec.get(name)));
+        spec
+    }
+
+    #[static]
+    /// Where an intent is declared (the path of its function), to find what was written for it.
+    fn intent_at(func: fn) -> str {
+        `${func.obj().path()}.${func.name()}`
+    }
+
+    #[static]
+    /// An intent's function as text (Ex. `fn hello(name: str) -> str`), for the model and the key.
+    fn intent_signature(func: fn) -> str {
+        const params = [];
+        for (const param in func.params(true)) params.push_back(`${param.get('name')}: ${param.get('type')}`);
+        `fn ${func.name()}(${params.join(', ')}) -> ${func.return_type()}`
+    }
+
+    /**
+     * What an intent's writing depends on, as a hash: change any of it and it's written again. Its checks are named
+     * (where they are), not hashed: `forget_intent` after a check changes.
+     */
+    fn intent_key(func: fn, text: str, spec: map) -> str {
+        const paths = (items: list): list => items.map((item: unknown): str => typeof item == 'fn' ? <Ai>.intent_at(item) : item.path());
+        const examples = [];
+        for (const example in spec.get('examples')) {
+            const (args, expect) = example;
+            examples.push_back([args, expect]);
+        }
+        sha256(<Ai>.json({
+            'text': text,
+            'signature': <Ai>.intent_signature(func),
+            'examples': examples,
+            'checks': paths(spec.get('checks')),
+            'reads': paths(spec.get('reads')),
+            'calls': paths(spec.get('calls')),
+            'libs': spec.get('libs'),
+            'hosts': spec.get('hosts'),
+            'time': str(spec.get('time')),
+            'model': self.intent_model_of(spec),
+        }))
+    }
+
+    #[static]
+    /**
+     * An intent's attributes as text, to see whether they changed: objects and functions by where they are (not
+     * their contents, which can be large and change without changing the intent).
+     */
+    fn intent_attrs(func: fn) -> str {
+        const describe = (value: unknown): str => {
+            switch (typeof value) {
+                case 'obj': return value.path();
+                case 'fn': return <Ai>.intent_at(value);
+                case 'list': return `[${value.map((item: unknown): str => describe(item)).join(', ')}]`;
+                default: return str(value);
+            }
+        };
+        const parts = [];
+        for (const (name, value) in func.attributes()) parts.push_back(`${name}: ${describe(value)}`);
+        parts.join('; ')
+    }
+
+    /// The model for an intent: its own, or the Ai's `intent_model`.
+    fn intent_model_of(spec: map) -> str {
+        const model = spec.get('model') ?? self.intent_model;
+        if (model == null || model == '') throw(<Ai>.failure('bad_request', "an intent needs a model: give it one (#[model('..')]), or set the Ai's intent_model"));
+        model
+    }
+
+    /**
+     * An intent's written function (as an `Intent`), writing it first when it isn't written for the intent as it is
+     * now. A call finds it by the intent's text and attributes alone (no hash), and what was written for an older
+     * version of the intent is dropped once the new one passes.
+     */
+    fn written(func: fn, text: str, spec: map) -> obj {
+        const at = <Ai>.intent_at(func);
+        if (self.memo == null) self.memo = map();
+        const attrs = <Ai>.intent_attrs(func);
+        const seen = `${text}\n${attrs}`;
+        const memo = self.memo.get(at);
+        if (memo != null && memo.get('seen') == seen && memo.get('work').exists()) return memo.get('work');
+
+        // its text changed but its attributes didn't: once, say that it's being written again per call
+        if (memo != null && !memo.get('warned') && memo.get('attrs') == attrs && memo.get('text') != text) {
+            err(`warning: the intent ${at} has different text on different calls, so it's written again for each: give it #[each] to have a model do it on every call instead`);
+            memo.insert('warned', true);
+        }
+
+        const key = self.intent_key(func, text, spec);
+        let work = null;
+        for (const found in self.intents.children()) {
+            if (found.key == key && found.accepted) work = found;
+        }
+        if (work == null) {
+            if (!self.write) throw(<Ai>.failure('intent', `the intent ${at} isn't written for what it says now, and this Ai doesn't write intents (write: false)`));
+            work = await self.write_intent(func, text, spec, key, at);
+        }
+        self.memo.insert(at, {'seen': seen, 'text': text, 'attrs': attrs, 'work': work, 'warned': memo?.get('warned') ?? false});
+        work
+    }
+
+    /// Have the intent's model write it (see `Intent.define`), and keep it once it passes.
+    fn write_intent(func: fn, text: str, spec: map, key: str, at: str) -> obj {
+        const params = [];
+        const calls = spec.get('calls');
+        for (const param in func.params(true)) {
+            params.push_back(param.get('name'));
+            // functions it's given are called through a gate (they're outside its sandbox)
+            if (param.get('type') == 'fn' && !calls.contains(<Intent>.call_given)) calls.push_back(<Intent>.call_given);
+        }
+        const work = new Intent {
+            key: key,
+            at: at,
+            name: func.name(),
+            goal: text,
+            signature: <Ai>.intent_signature(func),
+            params: params,
+            returns: func.return_type(),
+            examples: spec.get('examples'),
+            checks: spec.get('checks'),
+            reads: spec.get('reads'),
+            calls: calls,
+            libs: <Intent>.libs_for(spec.get('libs')),
+            hosts: spec.get('hosts') ?? [],
+            time: spec.get('time') ?? 1s,
+        } on self.intents;
+
+        const handlers = [work];
+        for (const handler in spec.get('tools')) handlers.push_back(handler);
+        for (const handler in spec.get('handlers')) handlers.push_back(handler);
+
+        using request = new {
+            model: self.intent_model_of(spec),
+            system: <Intent>.system(),
+            messages: [new { role: 'user', content: work.prompt() }],
+            skills: spec.get('skills'),
+            limits: {'turns': spec.get('turns') ?? 12},
+            meta: {'intent': at},
+        };
+        let run = null;
+        try {
+            run = await self.agent(request, handlers);
+        } catch (e) {
+            drop(work);
+            throw(e);
+        }
+        if (!work.accepted) {
+            const why = work.failure ?? `the model stopped (${run.stop}) before define passed`;
+            drop(work);
+            throw(<Ai>.failure('intent', `the intent ${func.name()} wasn't written: ${why}`));
+        }
+        for (const old in self.intents.children()) {
+            if (old.at == at && old.key != key) drop(old);
+        }
+        work
+    }
+
+    #[static]
+    /// A function an every-call intent's model may call, as a tool (on an object it was granted with, when it's given).
+    fn intent_tool(func: fn, on: obj) -> map {
+        const tool = <Ai>.tool(func, func.attributes().get('tool') ?? {'description': `${func.name()}: a function you can call`});
+        if (on != null) tool.insert('on', on);
+        tool
+    }
+
+    /**
+     * An intent with #[each]: a model does it now, its text (worked out with this call's arguments) as the prompt, and
+     * its answer is the result (JSON for anything but a string). It can call the intent's `calls` and `tools` as tools,
+     * and sees its `reads` as JSON.
+     */
+    fn ask_intent(func: fn, text: str, spec: map, args: list) -> unknown {
+        const given = [];
+        for (const param in func.params(true)) given.push_back(`${param.get('name')} = ${<Ai>.json(args.len() > index ? args[index] : null)}`);
+        let content = `${text}\n\nYou are the function \`${<Ai>.intent_signature(func)}\`, called with:\n${given.join('\n')}\n`;
+        for (const item in spec.get('reads')) content += `\n${item.name()} (data you can use): ${stringify('json', item)}\n`;
+        content += `\nAnswer with only the return value (${func.return_type()}) as JSON, nothing else.`;
+        const tools = [];
+        for (const call in spec.get('calls')) {
+            if (typeof call == 'fn') {
+                tools.push_back(<Ai>.intent_tool(call, null));
+            } else {
+                for (const func in <Intent>.functions_of(call)) tools.push_back(<Ai>.intent_tool(func, call));
+            }
+        }
+        const handlers = [];
+        for (const handler in spec.get('tools')) handlers.push_back(handler);
+        for (const handler in spec.get('handlers')) handlers.push_back(handler);
+        using request = new {
+            model: self.intent_model_of(spec),
+            messages: [new { role: 'user', content: content }],
+            tools: tools,
+            skills: spec.get('skills'),
+            limits: {'turns': spec.get('turns') ?? 12},
+            meta: {'intent': <Ai>.intent_at(func)},
+        };
+        const run = await self.agent(request, handlers);
+        if (run.stop != 'end') throw(<Ai>.failure('intent', `the intent ${func.name()} wasn't done: the model stopped (${run.stop})`));
+        let answer = run.text.trim();
+        if (answer.starts_with('```')) {
+            const lines = answer.split('\n');
+            lines.pop_front();
+            if (lines.len() > 0 && lines.back().trim().starts_with('```')) lines.pop_back();
+            answer = lines.join('\n').trim();
+        }
+        <Intent>.value(answer, func.return_type())
+    }
+
 }
 
 

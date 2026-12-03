@@ -20,7 +20,7 @@ use arcstr::{literal, ArcStr};
 use imbl::{vector, OrdMap, Vector};
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
-use crate::{model::{ASYNC_FUNC_ATTR, Func, Graph, function::ops::fn_bind, libraries::function::ops::{fn_attributes, fn_set_attribute, fn_remove_attribute, fn_call, fn_data, fn_exp_call, fn_has_attr, fn_id, fn_is_async, fn_name, fn_obj, fn_objs, fn_params, fn_return_type}}, runtime::{Error, Val, Variable, instruction::{Instruction, Instructions}, instructions::{Base, call::FuncCall}, proc::ProcEnv}};
+use crate::{model::{ASYNC_FUNC_ATTR, Func, Graph, Prototype, function::ops::fn_bind, libraries::function::ops::{fn_attributes, fn_set_attribute, fn_remove_attribute, fn_call, fn_call_on, fn_data, fn_exp_call, fn_exp_call_on, fn_has_attr, fn_id, fn_is_async, fn_name, fn_obj, fn_objs, fn_params, fn_return_type}}, runtime::{Error, Val, Variable, instruction::{Instruction, Instructions}, instructions::{Base, call::FuncCall}, proc::ProcEnv}};
 mod ops;
 
 
@@ -44,6 +44,8 @@ pub fn insert_fn_lib(graph: &mut Graph) {
     graph.insert_libfunc(fn_objs());
     graph.insert_libfunc(fn_is_async());
     graph.insert_libfunc(fn_call());
+    graph.insert_libfunc(fn_call_on());
+    graph.insert_libfunc(fn_exp_call_on());
     graph.insert_libfunc(fn_exp_call());
 }
 
@@ -81,6 +83,8 @@ pub enum FuncIns {
     IsAsync,
     Call(usize),
     ExpandCall(usize),
+    /// Call with self as the given object (arg count, expand collections).
+    CallOn(usize, bool),
     // new variants go last: BSTF stores the variant's index
     SetAttribute,
     RemoveAttribute,
@@ -284,6 +288,54 @@ impl Instruction for FuncIns {
                     }
                 }
                 Err(Error::FnCall)
+            },
+            Self::CallOn(stack_count, expand) => {
+                // the stack: func, on, then the arguments
+                let mut vars = Vec::new();
+                for _ in 0..stack_count.saturating_sub(2) {
+                    if let Some(var) = env.stack.pop() { vars.push(var); }
+                }
+                vars.reverse();
+                let on = env.stack.pop().and_then(|var| var.try_obj());
+                let func = env.stack.pop().and_then(|var| var.try_func());
+                let (Some(on), Some(dref)) = (on, func) else {
+                    return Err(Error::Custom(literal!("Fn::call_on needs a function and the object to call it on")));
+                };
+                // only a function the object has: its own, or its type's (as `on.name(..)` would call)
+                let mut has = Prototype::prototype_nodes(graph, &on, true);
+                has.push(on.clone());
+                if !dref.data_nodes(graph).iter().any(|node| has.contains(node)) {
+                    return Err(Error::Custom(literal!("Fn::call_on: the object doesn't have that function (its own, or its type's)")));
+                }
+                let mut args: Vector<Arc<dyn Instruction>> = vector![];
+                for var in vars {
+                    if *expand {
+                        match var.read().deref() {
+                            Val::List(items) => {
+                                for item in items.iter() { args.push_back(Arc::new(Base::Variable(Variable::from_item(item.clone())))); }
+                                continue;
+                            },
+                            Val::Set(items) => {
+                                for item in items { args.push_back(Arc::new(Base::Variable(Variable::from_item(item.clone())))); }
+                                continue;
+                            },
+                            _ => {},
+                        }
+                    }
+                    args.push_back(Arc::new(Base::Variable(var)));
+                }
+                let mut instructions = Instructions::default();
+                instructions.push(Arc::new(FuncCall {
+                    as_ref: false,
+                    cnull: false,
+                    func: Some(dref),
+                    search: None,
+                    stack: false,
+                    args,
+                    oself: Some(Arc::new(Base::Literal(Val::Obj(on)))),
+                    site: Default::default(),
+                }));
+                Ok(Some(instructions))
             },
             Self::ExpandCall(stack_count) => {
                 let mut args: Vector<Arc<dyn Instruction>> = vector![];

@@ -477,7 +477,7 @@ export class StofDoc {
         const network: HostNetwork = {
             allowed: () => this.httpHosts,
             privateNetwork: () => this.privateNetwork,
-            keys: () => this.keys,
+            keys: (name: string) => this.keys.get(name),
         };
         const hostFetch = (...args: unknown[]) => (stofFetch as Function)(network, ...args);
         this.lib('Http', 'fetch', hostFetch, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max']);

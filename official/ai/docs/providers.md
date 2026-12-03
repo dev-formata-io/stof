@@ -15,6 +15,10 @@ fn providers() {
 
 Configuring a provider with a name that's taken replaces it. Each `Ai` has its own providers.
 
+`anthropic` and `openai` set themselves up: a model naming one, when the Ai has no provider by that name, configures
+it the first time, with its adapter (`anthropic`, or `openai` for the Responses API) and the key of the same name. So
+`model: 'anthropic/claude-sonnet-5-5'` needs only a key named `anthropic`. Configure one yourself to change it.
+
 ## Which adapter
 
 | Adapter | API | Use it for |
@@ -41,6 +45,10 @@ doc.secret('anthropic', process.env.ANTHROPIC_API_KEY, ['api.anthropic.com']);
 
 Document code sees a placeholder, never the key: printing it, storing it, or sending it to another host gives the
 placeholder, and a request that would carry it anywhere else fails. A local server needs no key (leave `key` out).
+
+A document can give its own keys, for the CLI (which has no host to give them) or your own scripts:
+`Http::secret('openai', env('OPENAI_API_KEY'), ['api.openai.com'])`. It has the key then. A key the host gave with the
+same name wins, so an app can always give its own.
 
 ## Settings
 

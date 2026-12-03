@@ -4,8 +4,105 @@
 
 AI in Stof: `@formata/ai`, built in, calls OpenAI, Anthropic, and compatible models, runs `#[tool]` functions and
 MCP servers' tools in agents, and puts hooks around every model and tool call, so a pricing or policy layer (Ex.
-Limitr) can meter, route, and allow them. Under it: streaming HTTP, keys a document can use but never see, and calls
-a host can stop. Also: built-in packages, quiet caught errors, `++`/`--`/`??=`, and destructuring assignment.
+Limitr) can meter, route, and allow them. And intents: functions declared by what they should do
+(`intent fn price(seats: int) -> int { 'the monthly price for this many seats' }`), which an executor makes work. The
+AI package's has a model write them in Stof the first time they're called, in a sandbox, checked by your examples and
+checks, and runs them with no model after. Under it: streaming HTTP, keys a document can use but never see, and calls
+a host can stop. Also: functions without bodies, built-in packages, quiet caught errors, `++`/`--`/`??=`, and
+destructuring assignment.
+
+### Intents (the language)
+
+- **`intent fn name(..) -> T { what it should do }`:** a function declared by what it should do. Its body is
+  worked out on each call, like any body (with `self` and its parameters: a string, a `"""` string, or any
+  expression), and the function gives it to the document's intent executor with the function and its arguments. It
+  has an `#[intent]` attribute and the body `await intent(this, text, [args])` (`intent` is a keyword only before
+  `fn`; it's still a name anywhere else). An intent needs a body. `async intent fn` (or `intent async fn`) is async
+  like any `async fn`: a call gives a promise.
+- **`Std::intent(func, text, args)`:** runs an intent with its executor: the intent's `#[ai(obj)]`, or else the one
+  object declared with `#[intents]` (more than one is an error; a confined sealed part can't declare itself the
+  executor). An executor is any object with `fn intent(func: fn, text: str, args: list)`, its own or its type's,
+  async or not. With no executor, an intent gives null, and Stof warns once. Stof keeps where the executor is, and
+  looks again when it's gone or another `#[intents]` field is parsed (`Graph::intent_executor`).
+- **`Std::intent_executor(func)`:** the executor an intent runs with, or null.
+- **`Std::lib_funcs(lib)`:** a library's functions as signatures (Ex. `Str::split(val: str, sep: str = ..)`), from the
+  functions themselves, so they're there in every build (docs aren't). Test: `lib_funcs`.
+- **Functions without bodies:** `fn noop();` declares a function without a body. It gives null (any return type that
+  takes null), until something gives it a body. A function without a body and without the `;` is still an error.
+- **Tests:** `lang/funcs/intents.stof` (executors that are plain objects, types, and async; async intents; text
+  worked out on each call; an intent's own executor; intents that return nothing; functions without bodies; `intent` as a name) and
+  `intents_and_functions_without_bodies` (no executor, two executors, an executor that's gone, an intent without a
+  body).
+
+### Known providers set themselves up (`@formata/ai`)
+
+A model naming `anthropic` or `openai` (Ex. `'anthropic/claude-sonnet-5-5'`), when the Ai has no provider by that
+name, configures it the first time: its adapter (`anthropic`, or `openai` for the Responses API) and the key of the
+same name. So a key is all they need. A provider configured with `provider(name, ..)` is used as it is.
+`<Ai>.known_providers()` lists them. Test: `known_providers_set_themselves_up`.
+
+### Intents (`@formata/ai`)
+
+An `Ai` is an intent executor (`#[intents] Ai writer: { intent_model: '..' }`; the README's Intents section and
+`official/ai/docs/intents.md`):
+
+```stof
+#[intents]
+Ai writer: { intent_model: 'anthropic/claude-sonnet-5-5' }
+
+#[examples([([10], 100), ([50], 400)])]
+intent fn price(seats: int) -> int {
+    'The monthly price for this many seats: $10 each, 20% off at 50 or more.'
+}
+```
+
+- **Written once (the default):** the first call has the Ai's model write the function in Stof, with a `define` tool
+  (and `attempt` to try it). What it defines is parsed as untrusted source, must have the declared signature, and is
+  sealed and confined. Then its `#[examples([([args], result), ..])]` and `#[checks]` (functions given the written
+  function, which throw when it's wrong) must pass, or the model sees why and defines it again. Every call after runs
+  the written code with no model.
+- **The sandbox:** the code reads only the intent's `#[reads]` (objects, read only, as `self.<name>`) and calls only
+  its `#[calls]`: functions (`self.<name>(..)`) or objects, which grant every function they have (their type's
+  included) and reading their fields (`self.billing.charge(..)`). It uses the pure libraries (Std, Str, Num, List, Map,
+  Set, Tup, Time, Ver, Obj: no network, files, or environment) plus its `#[libs]` (`'all'` for any library the document
+  has, for development), reaches only its `#[hosts]` (none by default), and runs at most `#[time]` per call (1s).
+- **What the model sees:** a short guide to writing Stof well (the language, its rules that trip people up, and the
+  pure libraries' functions; no docs, which production builds don't have), the task (signature, text, examples,
+  checks, what it may read and call, and the signatures of its libraries beyond the pure ones, from
+  `Std::lib_funcs`), and its tools. The README's Intents section has it all.
+- **Kept until the intent changes:** the written code stays in the document (an `Intent` under the Ai's `intents`),
+  and is written again when the intent's text, signature, or attributes change; the old code is dropped once the new
+  one passes. A call finds the code by the intent's text and attributes as it last ran (no hashing per call). An
+  intent whose text changes from call to call is written again for each, and the Ai warns once.
+- **Other attributes:** `#[model]`, `#[tools]` and `#[handlers]` (tools and hooks for its model's calls, Ex. a meter;
+  each request's `meta.intent` names the intent), `#[skills]`, `#[turns]`, and `#[intent_with(obj)]` (defaults for any
+  of these from an object's fields, Ex. a type with house defaults).
+- **Checks can be intents:** an intent's code given a function (a parameter of type `fn`) calls it through a gate,
+  `self.call_given(f, [args])`, since it's outside its sandbox.
+- **Every call (`#[each]`):** a model does the intent on each call, its text (worked out with the call's arguments) as
+  the prompt, the intent's `calls` and `tools` as tools and `reads` as JSON, and its answer is the result (text for a
+  `str`, else JSON).
+- **Ahead of time, and with no model:** `build_intents(within)` writes the intents an Ai runs without running them
+  (from a `#[load]` function: when the document loads, after the host gave it network and keys); `write: false` has an
+  Ai only run what was written (an unwritten intent is an `intent` error), so a document can be built in CI and
+  shipped with no model at runtime; `check_intents(within)` checks what was written again (Ex. from a `#[test]`).
+  `intent_source(func)` is the code; `forget_intent(func)` drops it.
+- **Live:** `official/ai/live/intent.ts` has a real model (Anthropic) write intents and prints what it wrote.
+- **Tests:** `tests/intent.stof`, with a mock model (written once and run without a model, examples and checks that
+  must pass, a check that's an intent, grants and the sandbox, a changed intent, built ahead and run without writing,
+  an Ai that doesn't write, every-call intents, defaults from an object, a whole object to call, libraries beyond the
+  defaults, errors).
+
+### Types as handlers: `Fn::call_on`
+
+- **`Fn::call_on(func, on, ..)`** and **`Fn::call_expanded_on(func, on, ..)`:** call a function with `self` as `on`,
+  when `on` has it (its own, or its type's, or theirs), the same as `on.name(..)` would. Anything else is an error, so
+  it can't run a function against an object it doesn't belong to. Tests: `call_on`,
+  `call_on_an_object_without_the_function`.
+- **`@formata/ai`: a type's hooks and tools work for its instances,** with the instance as `self` (an instance's own
+  function replaces its type's with the same name), so a `#[type] Meter` can be every customer's handler. Before, only
+  an object's own functions counted. `<Ai>.hooks` keeps a type's hook as `(func, instance)`, and `<Ai>.run_hook` calls
+  either kind. Test: `a_types_hooks_and_tools_run_for_its_instances`.
 
 ### `@formata/ai`: models, tools, agents, and hooks in Stof
 
@@ -118,6 +215,22 @@ repository's `pkg.stof` imports it, so `stof test` here runs their tests with St
 - **Tests:** each test file is an Ai of its own. `tests/ai.rs` runs them (also one at a time, failing any that leaves
   objects behind), checks that the prod profile leaves the tests out, and makes calls over HTTP to a local server
   playing recorded Chat Completions and Anthropic responses and MCP servers, modern and legacy (`--features http`).
+
+### A document can give its own keys
+
+`Http::secret(name, key, hosts)` gives the document a key of its own, for the CLI (which has no host to give keys) and
+your own scripts: `Http::secret('openai', env('OPENAI_API_KEY'), ['api.openai.com'])`. It goes only to its hosts, like
+a host's key, and the placeholder is the same, so `key: 'openai'` on an AI provider works either way. A key the host
+gave with that name wins (the document's is ignored, and a host's key given later replaces it), so the same document
+runs in an app with the app's key. The document has the key, so this is for documents you wrote; a confined sealed part
+can't give keys. Like the rest of `Http`, it's there once the host allows `Http`: the CLI does before it
+parses (so an `#[init]` function can give keys), and an app gives a document its keys after `allowHttp`. `Http::secret(name)` is unchanged.
+
+- **Rust:** `HttpSecret` has `document` (whether the document gave it).
+- **TypeScript:** Stof adds the document's keys to `Http.fetch` and `Http.stream` calls (after the confined part's
+  hosts), and the SDK uses them when the host gave no key with that name.
+- **Tests:** `document_secret_goes_to_its_host`, `document_secret_keeps_its_hosts`, `host_secret_wins`,
+  `confined_part_cant_give_secrets`, and a check.mjs check.
 
 ### Built-in packages, and bstf of one object
 

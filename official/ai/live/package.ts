@@ -91,7 +91,7 @@ export function zip(files: [string, Uint8Array][]): Uint8Array {
 
 /** The package's files, as `stof pkg` would take them (its include list, without the tests). */
 export function packageFiles(dir: string): [string, Uint8Array][] {
-    const include = [/^pkg\.stof$/, /^ai\.stof$/, /^mcp\.stof$/, /^adapters\/[^/]+\.stof$/];
+    const include = [/^pkg\.stof$/, /^ai\.stof$/, /^mcp\.stof$/, /^intent\.stof$/, /^adapters\/[^/]+\.stof$/];
     const out: [string, Uint8Array][] = [];
     const walk = (at: string) => {
         for (const name of readdirSync(at)) {

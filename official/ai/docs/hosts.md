@@ -14,8 +14,6 @@ const doc = await StofDoc.new();
 await doc.ai();                                   // the package (a module of its own, loaded now)
 doc.parse(`
     Ai ai: {}
-    #[init]
-    fn providers() { self.ai.provider('anthropic', {'adapter': 'anthropic', 'key': 'anthropic'}); }
 `);
 doc.allowHttp(['api.anthropic.com']);
 doc.secret('anthropic', process.env.ANTHROPIC_API_KEY!, ['api.anthropic.com']);
@@ -42,8 +40,6 @@ doc = Doc()
 doc.ai()
 doc.parse("""
     Ai ai: {}
-    #[init]
-    fn providers() { self.ai.provider('anthropic', {'adapter': 'anthropic', 'key': 'anthropic'}); }
 """)
 doc.allow_http_hosts(['api.anthropic.com'])
 doc.secret('anthropic', os.environ['ANTHROPIC_API_KEY'], ['api.anthropic.com'])
@@ -64,8 +60,6 @@ let mut graph = Graph::default();
 graph.load_ai()?;
 graph.parse_stof_src(r#"
     Ai ai: {}
-    #[init]
-    fn providers() { self.ai.provider('anthropic', {'adapter': 'anthropic', 'key': 'anthropic'}); }
     fn ask(question: str) -> str {
         const response = await self.ai.chat({'model': 'anthropic/claude-sonnet-5-5', 'messages': [{'role': 'user', 'content': question}]});
         response.get('text')

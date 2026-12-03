@@ -1,0 +1,309 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+#[type]
+/**
+ * One intent written by a model (see `Ai.intent`): what it should do, what its code may use, and the code itself,
+ * sealed in a sandbox. While it's being written, it's the model's workspace: its `define` tool takes the model's
+ * code, checks it (the signature, then the examples and checks, which must pass), and `attempt` runs it. An Ai keeps
+ * the ones it wrote under its `intents`.
+ */
+Intent: {
+    /// What its writing depends on, hashed (see `Ai.intent_key`): the same key, the same code.
+    str key: '';
+
+    /// Where the intent is declared (its function's path).
+    str at: '';
+
+    /// The function's name, and what it should do.
+    str name: '';
+    str goal: '';
+
+    /// The function as declared (Ex. `fn hello(name: str) -> str`): what the model writes must match it.
+    str signature: '';
+    list params: [];
+    str returns: 'unknown';
+
+    /// Arguments and the results they must give (`[([args], result)]`), and functions given the code (checks), which
+    /// throw when it's wrong.
+    list examples: [];
+    list checks: [];
+
+    /// What the code may use, as its own fields by their names: objects to read, and functions (or objects whose
+    /// functions) to call, which reads them too. Then its libraries (null for any the document has), hosts, and time
+    /// for each call.
+    list reads: [];
+    list calls: [];
+    libs: null;
+    list hosts: [];
+    ms time: 1s;
+
+    /// The code it was given last, whether it passed, and why not.
+    str source: '';
+    bool accepted: false;
+    failure: null;
+
+    /// The sealed object holding the code (its function, and any helpers next to it).
+    code: null;
+
+    #[static]
+    /// The libraries an intent's code may always use (no network, files, or environment): `#[libs([..])]` adds to them.
+    fn default_libs() -> list {
+        ['Std', 'Str', 'Num', 'List', 'Map', 'Set', 'Tup', 'Time', 'Ver', 'Obj']
+    }
+
+    #[static]
+    /**
+     * The libraries for an intent's `#[libs(..)]`: the default ones and the ones it lists, or null (any library the
+     * document has, the host's included) for 'all', which is for development: list them for production.
+     */
+    fn libs_for(libs: unknown) -> unknown {
+        if (libs == 'all') return null;
+        const out = <Intent>.default_libs();
+        for (const lib in <Ai>.many(libs)) if (!out.contains(lib)) out.push_back(lib);
+        out
+    }
+
+    #[static]
+    /// An object's functions, its own and then its type's (and theirs), once each by name: what `obj.name()` finds.
+    fn functions_of(obj: obj) -> list {
+        const out = [];
+        const seen = set();
+        let from = obj;
+        while (from != null) {
+            for (const func in from.funcs()) {
+                if (seen.contains(func.name())) continue;
+                seen.insert(func.name());
+                out.push_back(func);
+            }
+            from = from.prototype();
+        }
+        out
+    }
+
+    /// The objects the code may read: its reads, and the objects it may call functions of.
+    fn readable() -> list {
+        const out = <Ai>.items(self.reads);
+        for (const item in self.calls) if (typeof item == 'obj') out.push_back(item);
+        out
+    }
+
+    /// The functions the code may call (its gates): its functions, and every function of its objects.
+    fn gates() -> list {
+        const out = [];
+        for (const item in self.calls) {
+            if (typeof item == 'fn') out.push_back(item);
+            else for (const func in <Intent>.functions_of(item)) out.push_back(func);
+        }
+        out
+    }
+
+    #[static]
+    /**
+     * The gate an intent's code calls functions it's given with (a parameter of type fn, Ex. a check given the code it
+     * checks): `self.call_given(f, [args])`. Its code can't call them directly (they're outside its sandbox), and it can
+     * only hand this what it was given or has. They run in their own sandbox, if they have one.
+     */
+    fn call_given(func: fn, args: list = []) -> unknown {
+        let result = null;
+        result = await func.call_expanded(args);
+        result
+    }
+
+    #[tool({'description': 'Define the function, as Stof source: the whole function (helper functions next to it are fine). It replaces what you defined before, and is checked: the signature, then the examples and checks, which must pass.', 'params': {'code': 'the Stof source'}})]
+    /**
+     * Take the model's code: parse it (as untrusted: declarations only) into a new object, check the function's
+     * signature, give it what it may use, seal it, and check it. Returns what the model should know.
+     */
+    fn define(code: str) -> str {
+        if (self.code != null) drop(self.code);
+        self.code = null;
+        self.accepted = false;
+        self.source = code;
+        const made = new {} on self;
+        try {
+            parse(code, made, 'stof', 'untrusted');
+        } catch (e, message) {
+            drop(made);
+            self.failure = `it didn't parse: ${<Ai>.reason(message)}`;
+            return self.failure;
+        }
+        const func = made.get(self.name);
+        if (typeof func != 'fn') {
+            drop(made);
+            self.failure = `there's no function named ${self.name} in it`;
+            return self.failure;
+        }
+        const signature = <Ai>.intent_signature(func);
+        if (signature != self.signature) {
+            drop(made);
+            self.failure = `its signature is \`${signature}\`, not \`${self.signature}\``;
+            return self.failure;
+        }
+
+        // what it may use, as its own fields; then it's sealed: confined to them, its libraries, hosts, and time
+        for (const item in self.reads) made[item.name()] = item;
+        for (const item in self.calls) made[item.name()] = item;
+        seal(made, removable = true, reads = self.readable(), hosts = self.hosts, libs = self.libs, time = self.time, calls = self.gates());
+        self.code = made;
+
+        const failed = await self.check(func);
+        if (failed != null) {
+            self.failure = failed;
+            return `defined, but ${failed}. Fix it and define it again.`;
+        }
+        self.accepted = true;
+        self.failure = null;
+        'defined, and it passed: reply that you are done.'
+    }
+
+    #[tool({'description': 'Call the function you defined last, with these arguments, and see what it gives.', 'params': {'args': 'its arguments, in order'}})]
+    /// Run the code being written, for the model.
+    fn attempt(args: list) -> str {
+        if (self.code == null) return 'nothing is defined yet';
+        try {
+            const result = await self.code.get(self.name).call_expanded(args);
+            return `it gave ${<Ai>.json(result)}`;
+        } catch (e, message) {
+            return `it threw: ${<Ai>.reason(message)}`;
+        }
+    }
+
+    /// The examples, then the checks: why the code fails, or null when it passes.
+    fn check(func: fn) -> unknown {
+        for (const example in self.examples) {
+            const (args, expect) = example;
+            let got = null;
+            try {
+                got = await func.call_expanded(args);
+            } catch (e, message) {
+                return `with ${<Ai>.json(args)} it threw: ${<Ai>.reason(message)}`;
+            }
+            if (got != expect) return `with ${<Ai>.json(args)} it gave ${<Ai>.json(got)}, not ${<Ai>.json(expect)}`;
+        }
+        for (const check in self.checks) {
+            try {
+                await check(func);
+            } catch (e, message) {
+                return `the check ${check.name()} failed: ${<Ai>.reason(message)}`;
+            }
+        }
+        null
+    }
+
+    /// Run the written code.
+    fn call(args: list) -> unknown {
+        let result = null;
+        result = await self.code.get(self.name).call_expanded(args);
+        result
+    }
+
+    /// What the model is asked to write.
+    fn prompt() -> str {
+        let text = `Write this Stof function: \`${self.signature}\`\n\nIt should: ${self.goal}\n`;
+        if (self.examples.len() > 0) {
+            text += '\nThese arguments must give these results (as JSON):\n';
+            for (const example in self.examples) {
+                const (args, expect) = example;
+                text += `- ${<Ai>.json(args)} -> ${<Ai>.json(expect)}\n`;
+            }
+        }
+        if (self.checks.len() > 0) {
+            const names = [];
+            for (const check in self.checks) names.push_back(check.name());
+            text += `\nThese checks must pass (each is given your function, and throws when it's wrong): ${names.join(', ')}\n`;
+        }
+        for (const item in self.reads) text += `\nIt can read self.${item.name()}, an object (its fields, as JSON): ${stringify('json', item)}\n`;
+        for (const item in self.calls) {
+            if (item == <Intent>.call_given) {
+                text += '\nCall a function you are given (a parameter of type fn) with self.call_given(f, [its arguments]): calling it directly is refused.\n';
+            } else if (typeof item == 'fn') {
+                text += `\nIt can call \`${<Ai>.intent_signature(item)}\` as self.${item.name()}(..)\n`;
+            } else {
+                const funcs = <Intent>.functions_of(item).map((func: fn): str => `\`${<Ai>.intent_signature(func)}\``);
+                text += `\nIt can call self.${item.name()}'s functions, as self.${item.name()}.name(..): ${funcs.join(', ')}. And read its fields (as JSON): ${stringify('json', item)}\n`;
+            }
+        }
+        if (self.libs == null) {
+            const names = [];
+            for (const lib in libs()) names.push_back(lib);
+            text += `\nIt can use any library the document has: ${names.join(', ')}`;
+        } else {
+            text += `\nIt can use the libraries ${self.libs.join(', ')}`;
+            for (const lib in self.libs) {
+                if (<Intent>.default_libs().contains(lib)) continue;
+                text += `\n${lib} has: ${lib_funcs(lib).join(', ')}`;
+            }
+        }
+        if (self.hosts.len() > 0) text += `\nIt can reach the hosts ${self.hosts.join(', ')} with Http`;
+        text += `\nEach call runs for at most ${self.time}.\n\n`;
+        text += "Define it with the define tool: it checks the code and tells you what failed. attempt runs it with arguments you choose. When define says it passed, reply that you're done.";
+        text
+    }
+
+    #[static]
+    /**
+     * What every intent's model is told about Stof: what writing a function well takes, in a few hundred tokens (no
+     * docs: production builds don't have them). The task itself says what this function may use.
+     */
+    fn system() -> str {
+        """You write Stof functions. Stof is JSON with functions, run in a sandbox. Write only the function asked for (helpers next to it are fine), plainly.
+
+Functions
+- `fn name(a: int, b: str = 'x') -> str { ... }`. Its value is the last expression without a `;`, or `return x;` (the `;` is needed).
+- Types: bool, int, float, str, list, map, set, tup ((a, b)), obj, fn, unknown, and units (Ex. ms, s, kb). Arguments are cast to their parameter types.
+- `self` is the object your function is in: helpers next to it are `self.helper(..)`, and what you're given is `self.<name>`. A function sees only its parameters and locals; arrow functions `(x: int): int => x * 2` also see the variables where they're written.
+
+Values
+- `const x = 1;` (no reassigning) and `let total = 0;`. Initialize accumulators: arithmetic with null throws (use `x ?? 0`); comparing with null doesn't.
+- `int / int` is integer division (`7 / 2 == 3`): write `7 / 2.0` or `(n as float) / 2` (parenthesize casts). Casts: `x as int`, `x as float`, `str(x)`, `'3.5' as float`.
+- Strings: 'single' or "double"; templates in backticks: `Hello, \${name}!`. Number methods return a new value (`x.round(2)` doesn't change x).
+- Lists `[1, 2]`, maps `{'a': 1}` (quote string keys: `{ a: 1 }` uses the variable a), `map()` for an empty map (`{}` is an empty set), sets `set()`, tuples `(a, b)`. `l[0]`, `m['k']`; destructure with `const (k, v) = pair;` and `const [a, b] = list;`.
+- Collections are shared, not copied, when declared from another or passed: `const s = list; s.push_back(1)` changes list too. Use `copy(x)` for an independent one, and never change a list or map you were given unless that's the task.
+- In place (change the list, give nothing back): sort, sort_by, reverse, push_back, push_front, pop_back, pop_front, insert, remove, clear, append. New values: map, filter, reversed, join, and every string and number method.
+
+Control
+- if/else, `while (c) { }`, `for (let i = 0; i < n; i++) { }`, `for (const x in list) { }` (with `index`), `for (const (k, v) in map) { }`, `break`, `continue`, `switch`.
+- Errors: `throw('why')`; `try { } catch (e, message) { }` (message is readable). `a ?? b` defaults null; `obj?.field` and `obj?.f()` give null instead of throwing.
+
+Library functions (call as methods: `text.split(',')`, or `Str::split(text, ',')`)
+- Str: len, trim, trim_start, trim_end, split(sep = ' '), contains, starts_with, ends_with, index_of, replace(find, with), upper, lower, substring(start, end), chars, matches(regex), find_matches(regex)
+- List: len, empty, at, front, back, contains, index_of, join(sep), map(fn), filter(fn), any(fn), reversed, and the in-place ones above. `sort_by((a, b): int => ..)` takes < 0, 0, > 0.
+- Map: len, empty, get, insert, remove, contains, keys (a set), values (a list), first, last
+- Set: len, contains, insert, remove, union, intersection, difference
+- Num: abs, round(places), floor, ceil, trunc, sqrt, pow(to), min(..), max(..), log(base), signum
+- Std: pln(..), copy(x), str(x), min(..), max(..), throw(x), assert(c, msg), assert_eq(a, b, msg)
+- Obj (for objects you're given): fields() as (name, value) tuples, get(name), contains(name), len(), name()
+- No network, files, or environment unless the task says so."""
+    }
+
+    #[static]
+    /// A model's answer as the result of an intent that returns this type: text for a string, else JSON.
+    fn value(text: str, type: str) -> unknown {
+        if (type == 'str' && !text.starts_with('"')) return text;
+        using wrapper = new {};
+        try {
+            parse(`{"value": ${text}}`, wrapper, 'json');
+        } catch {
+            throw(<Ai>.failure('intent', `the answer isn't JSON: ${text}`));
+        }
+        const value = wrapper.value;
+        let result = null;
+        result = typeof value == 'obj' ? <Ai>.plain(value) : value;
+        result
+    }
+}

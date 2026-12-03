@@ -44,6 +44,28 @@ const func: fn = (name: str):str => "Hi, " + name;
 assert_eq(func.call_expanded(["Bob"]), "Hi, Bob");
 ```
 
+# Fn::call_expanded_on(func: fn, on: obj, ..) -> unknown
+`Fn::call_on`, with collection arguments (Ex. a list) expanded into arguments, like `Fn::call_expanded`.
+```rust
+const ada = new Greeter { name: 'Ada' };
+assert_eq(ada.prototype().greet.call_expanded_on(ada, []), 'Hi, Ada');
+```
+
+# Fn::call_on(func: fn, on: obj, ..) -> unknown
+Call this function with `self` as `on`, using any arguments given after the object. `on` must have the function: its own, or one from its type (its prototype, or theirs), the same as `on.name(..)` would call. That's how code that collects functions from objects (Ex. hooks or tools) calls a type's functions for each instance.
+```rust
+#[type]
+Greeter: {
+    str name: 'none'
+    fn greet() -> str { `Hi, ${self.name}` }
+}
+fn check() {
+    const ada = new Greeter { name: 'Ada' };
+    const greet = ada.prototype().greet;
+    assert_eq(greet.call_on(ada), 'Hi, Ada');
+}
+```
+
 # Fn::data(func: fn) -> data
 Get the data pointer for this function.
 ```rust

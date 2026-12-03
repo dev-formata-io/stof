@@ -39,6 +39,7 @@ mod computed;
 mod sealing;
 pub mod import;
 pub mod load;
+pub mod intent;
 
 
 /// Add the std library to a graph.
@@ -91,6 +92,9 @@ pub fn stof_std_lib(graph: &mut Graph) {
     graph.insert_libfunc(import::std_import());
     graph.insert_libfunc(import::std_imported());
     graph.insert_libfunc(load::std_load());
+    graph.insert_libfunc(intent::std_intent());
+    graph.insert_libfunc(intent::std_intent_executor());
+    graph.insert_libfunc(intent::std_lib_funcs());
     graph.insert_libfunc(std_graph_id());
     graph.insert_libfunc(std_inf());
     graph.insert_libfunc(std_nan());

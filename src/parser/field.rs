@@ -109,6 +109,9 @@ pub fn parse_field<'a>(input: &'a str, context: &mut ParseContext) -> IResult<&'
         return Ok((input, ()));
     }
     
+    // a new intent executor: look for it again when an intent runs (there may now be two, which is an error)
+    if attributes.contains_key(crate::model::stof_std::intent::INTENTS_ATTR.as_str()) { context.graph.intent_executor = None; }
+
     // Instert the new field in the current parse context
     let obj = value.try_obj();
     let field = Field::new(value, Some(attributes));

@@ -134,6 +134,13 @@ impl Instruction for JsLibFuncIns {
                 // parameters (fetch has eight, stream nine: idle last)
                 let request_params = if library == "Http" && name == "fetch" { 8 } else if library == "Http" && name == "stream" { 9 } else { 0 };
                 let fetch_scopes = if request_params > 0 { Some(graph.confined_hosts()) } else { None };
+                // and the keys the document gave itself (Http::secret(name, key, hosts)), after the scopes
+                let document_keys: Vec<(String, String, Vec<String>)> = if request_params > 0 {
+                    graph.http_secrets.iter().flat_map(|secrets| secrets.iter())
+                        .filter(|(_, secret)| secret.document)
+                        .map(|(name, secret)| (name.clone(), secret.key.clone(), secret.hosts.iter().cloned().collect()))
+                        .collect()
+                } else { Vec::new() };
                 let fetch_max = env.max_memory;
                 let res = JS_FUNCTIONS.with_borrow(|map| {
                     if let Some(doc) = map.get(docid) {
@@ -171,6 +178,20 @@ impl Instruction for JsLibFuncIns {
                                                 lists.push(&list);
                                             }
                                             args.push(lists.into());
+                                        } else if !document_keys.is_empty() {
+                                            args.push(JsValue::NULL);
+                                        }
+                                        if !document_keys.is_empty() {
+                                            let keys = js_sys::Object::new();
+                                            for (name, key, hosts) in &document_keys {
+                                                let entry = js_sys::Object::new();
+                                                let list = js_sys::Array::new();
+                                                for host in hosts { list.push(&JsValue::from_str(host)); }
+                                                let _ = js_sys::Reflect::set(&entry, &JsValue::from_str("key"), &JsValue::from_str(key));
+                                                let _ = js_sys::Reflect::set(&entry, &JsValue::from_str("hosts"), &list);
+                                                let _ = js_sys::Reflect::set(&keys, &JsValue::from_str(name), &entry);
+                                            }
+                                            args.push(keys.into());
                                         }
                                     }
                                     match args.len() {

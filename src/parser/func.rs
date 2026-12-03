@@ -16,8 +16,8 @@
 
 use std::sync::Arc;
 use imbl::{vector, Vector};
-use nom::{bytes::complete::tag, branch::alt, character::complete::{char, multispace0, satisfy}, combinator::{not, opt, peek}, sequence::{delimited, preceded, terminated}, IResult, Parser};
-use crate::{model::{Func, FuncDoc, Param, SId, ASYNC_FUNC_ATTR}, parser::{source, context::ParseContext, info::{Def, DefKind, DefSpan}, doc::{err_fail, StofParseError}, expr::expr, ident::ident, parse_attributes, statement::{block, declare::{clear_used_names, take_declared_names, take_referenced_names}}, types::parse_type, whitespace::{doc_comment, paren_list, whitespace}}, runtime::{instruction::Instruction, instructions::Base, Val}};
+use nom::{bytes::complete::tag, branch::alt, character::complete::{char, multispace0, multispace1, satisfy}, combinator::{not, opt, peek}, sequence::{delimited, preceded, terminated}, IResult, Parser};
+use crate::{model::{Func, FuncDoc, Param, SId, ASYNC_FUNC_ATTR, stof_std::intent::INTENT_FUNC_ATTR}, parser::{source, context::ParseContext, info::{Def, DefKind, DefSpan}, doc::{err_fail, StofParseError}, expr::expr, ident::ident, parse_attributes, statement::{block, declare::{clear_used_names, take_declared_names, take_referenced_names}}, types::parse_type, whitespace::{doc_comment, paren_list, whitespace}}, runtime::{instruction::Instruction, instructions::Base, Val}};
 
 
 /// Parse a function into a parse context.
@@ -43,8 +43,20 @@ pub fn parse_function<'a>(input: &'a str, context: &mut ParseContext) -> IResult
     let start = input;
     let fn_start = input;
 
-    let (input, async_fn) = opt(terminated(tag("async"), multispace0)).parse(input)?;
-    if async_fn.is_some() && !func.attributes.contains_key(ASYNC_FUNC_ATTR.as_str()) {
+    // `async` and `intent` before `fn`, in either order: `intent fn name(..) -> T { what it should do }` is a function
+    // declared by what it should do (see intent_body)
+    let (input, first) = opt(terminated(alt((tag("async"), tag("intent"))), multispace1)).parse(input)?;
+    let (input, second) = match first {
+        Some("async") => opt(terminated(tag("intent"), multispace1)).parse(input)?,
+        Some(_) => opt(terminated(tag("async"), multispace1)).parse(input)?,
+        None => (input, None),
+    };
+    let modifiers = [first, second];
+    let intent_fn = modifiers.contains(&Some("intent"));
+    if intent_fn && !func.attributes.contains_key(INTENT_FUNC_ATTR.as_str()) {
+        func.attributes.insert(INTENT_FUNC_ATTR.to_string(), Val::Null);
+    }
+    if modifiers.contains(&Some("async")) && !func.attributes.contains_key(ASYNC_FUNC_ATTR.as_str()) {
         func.attributes.insert(ASYNC_FUNC_ATTR.to_string(), Val::Null);
     }
 
@@ -57,7 +69,25 @@ pub fn parse_function<'a>(input: &'a str, context: &mut ParseContext) -> IResult
     take_declared_names(); // drop anything declared outside of this function body
     take_referenced_names();
     clear_used_names();
-    let (input, instructions) = function_body(input).map_err(err_fail)?;
+    let void = return_type.as_ref().is_none_or(|ty| *ty == crate::runtime::Type::Void);
+    let (input, instructions) = if input.trim_start().starts_with(';') {
+        // declared without a body (`fn noop();`): it gives null (nothing, when it returns nothing), unless something
+        // gives it a body later
+        if intent_fn {
+            return Err(nom::Err::Failure(StofParseError::from(format!("an intent needs its body, what it should do: intent fn {name}(..) {{ 'what it does' }}"))));
+        }
+        if void { (input, Vector::default()) } else { (input, vector![Arc::new(Base::Literal(Val::Null)) as Arc<dyn Instruction>]) }
+    } else if intent_fn {
+        let body_start = input;
+        let (input, body) = function_body(input).map_err(err_fail)?;
+        if body.is_empty() {
+            return Err(nom::Err::Failure(StofParseError::from(format!("an intent's body is what it should do (Ex. a string): intent fn {name}"))));
+        }
+        let text = body_start[..body_start.len() - input.len()].trim();
+        (input, intent_body(text, &params, void)?)
+    } else {
+        function_body(input).map_err(err_fail)?
+    };
     let value_end = input;
     let (input, _) = opt(preceded(multispace0, alt((char(';'), char(','))))).parse(input)?; // like a field's value
     let mut var_names = take_declared_names();
@@ -133,12 +163,31 @@ pub fn parse_function<'a>(input: &'a str, context: &mut ParseContext) -> IResult
 }
 
 
+/// An intent's body (`intent fn greet(name: str) -> str { 'a greeting for the name' }`): what it should do, worked out
+/// on each call like any body (with self and its parameters, as an arrow function the body calls), then given to the
+/// document's intent executor with the function and its arguments:
+/// `{ const text = (): unknown => { .. }; await intent(this, text(), [name]) }` (with a `;` when it returns nothing).
+/// Std.intent finds the executor.
+fn intent_body(text: &str, params: &[Param], void: bool) -> Result<Vector<Arc<dyn Instruction>>, nom::Err<StofParseError>> {
+    let names = params.iter().map(|param| param.name.as_ref().to_string()).collect::<Vec<_>>().join(", ");
+    let end = if void { ";" } else { "" }; // a function that returns nothing gives nothing
+    let body = format!("{{\n    const {INTENT_TEXT_VAR} = (): unknown => {text};\n    await intent(this, {INTENT_TEXT_VAR}(), [{names}]){end}\n}}");
+    match block(&body) {
+        Ok((_, instructions)) => Ok(instructions),
+        Err(_) => Err(nom::Err::Failure(StofParseError::from("an intent's body couldn't be made from what it should do".to_string()))),
+    }
+}
+
+/// The variable an intent's body keeps what it should do in (a name no one writes).
+const INTENT_TEXT_VAR: &str = "__intent_text";
+
+
 /// A function's body: a block, or one expression whose value is returned (like an arrow function's).
 /// `fn add(a: float, b: float) -> float a + b`, or with an optional `return`: `fn hello() -> str return 'hello';`
 /// - A body that starts with `{` is always a block, so `{ 'a': 1 }` is never read as a map (return a map from a block).
 /// - An expression starts on the signature's line (it can run onto more lines, Ex. a `"""` string). A function with
-///   no body is then an error instead of taking what comes next as its body (`fn a() -> int` then `str name: 'x'`
-///   would read `str` as the body and `name` as a field).
+///   no body (and no `;`, which declares one without a body) is then an error instead of taking what comes next as
+///   its body (`fn a() -> int` then `str name: 'x'` would read `str` as the body and `name` as a field).
 pub fn function_body(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
     let before = input;
     let (input, _) = whitespace(input)?;
@@ -243,5 +292,46 @@ mod tests {
         assert_eq!(res, 10.into());
 
         //graph.dump(true);
+    }
+
+    #[test]
+    fn intents_and_functions_without_bodies() {
+        let mut graph = Graph::default();
+        graph.quiet(true);
+        graph.parse_stof_src(r#"
+            intent fn hello(name: str) -> str { `a greeting for ${name}` }
+            fn called() -> str { self.hello('Ada') ?? 'no executor' }
+        "#, None, Profile::prod()).unwrap();
+        let res = Runtime::call(&mut graph, "root.called", vec![]).unwrap();
+        assert_eq!(res, Val::from("no executor"), "with no executor, an intent gives null");
+        assert!(graph.intent_unexecuted, "and warns once");
+
+        let err = graph.parse_stof_src("intent fn nobody() -> str;", None, Profile::prod()).unwrap_err().to_string();
+        assert!(err.contains("an intent needs its body"), "{err}");
+
+        let mut two = Graph::default();
+        two.parse_stof_src(r#"
+            #[intents] a: { fn intent(func: fn, text: str, args: list) -> str { 'a' } }
+            #[intents] b: { fn intent(func: fn, text: str, args: list) -> str { 'b' } }
+            intent fn which() -> str { 'which executor' }
+            fn called() -> str { try { self.which() } catch (e, message) { message } }
+        "#, None, Profile::prod()).unwrap();
+        let res = Runtime::call(&mut two, "root.called", vec![]).unwrap().to_string();
+        assert!(res.contains("more than one intent executor (#[intents]): root.a, root.b"), "{res}");
+
+        // the executor is looked up again once it's gone, or another is declared
+        let mut moved = Graph::default();
+        moved.parse_stof_src(r#"
+            #[intents] a: { fn intent(func: fn, text: str, args: list) -> str { 'a' } }
+            intent fn which() -> str { 'which executor' }
+            fn called() -> str { self.which() ?? 'none' }
+        "#, None, Profile::prod()).unwrap();
+        assert_eq!(Runtime::call(&mut moved, "root.called", vec![]).unwrap(), Val::from("a"));
+        moved.parse_stof_src("fn gone() { drop(self.a); }", None, Profile::prod()).unwrap();
+        Runtime::call(&mut moved, "root.gone", vec![]).unwrap();
+        moved.quiet(true);
+        assert_eq!(Runtime::call(&mut moved, "root.called", vec![]).unwrap(), Val::from("none"));
+        moved.parse_stof_src("#[intents] b: { fn intent(func: fn, text: str, args: list) -> str { 'b' } }", None, Profile::prod()).unwrap();
+        assert_eq!(Runtime::call(&mut moved, "root.called", vec![]).unwrap(), Val::from("b"));
     }
 }

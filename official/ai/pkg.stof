@@ -24,4 +24,4 @@ homepage: 'https://stof.dev'
 import: ['ai.stof']
 
 // What `stof pkg` puts in the .pkg (paths are regexes): the package and its Stof tests, not the HTTP fixtures.
-include: ['^pkg\\.stof$', '^ai\\.stof$', '^mcp\\.stof$', '^README\\.md$', '^adapters([/\\\\]|$)', '^tests[/\\\\][^/\\\\]+\\.stof$']
+include: ['^pkg\\.stof$', '^ai\\.stof$', '^mcp\\.stof$', '^intent\\.stof$', '^README\\.md$', '^adapters([/\\\\]|$)', '^tests[/\\\\][^/\\\\]+\\.stof$']

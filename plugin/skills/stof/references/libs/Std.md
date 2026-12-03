@@ -227,6 +227,31 @@ assert(limit.inf());
 ```
 
 
+# Std::intent(func: fn, text: str, args: list = []) -> unknown
+Run an intent with the document's intent executor: a function declared by what it should do (`intent fn`), its text (what it should do, worked out on this call), and its arguments. Returns what the executor gives (await it: an executor is usually async).
+
+`intent fn name(..) -> T { expr }` has this body: `await intent(this, expr, [its arguments])`. Write it out when you want to do something around the call.
+
+The executor is the intent's `#[ai(obj)]`, or else the one object declared with `#[intents]` (more than one is an error). An executor is any object with `fn intent(func: fn, text: str, args: list) -> unknown` (Ex. the AI package's `Ai`). With no executor, an intent gives null, and Stof warns once.
+```rust
+#[intents]
+echo: {
+    fn intent(func: fn, text: str, args: list) -> str { `${func.name()}: ${text}` }
+}
+
+intent fn greet(name: str) -> str { `a greeting for ${name}` }
+
+fn check() {
+    assert_eq(self.greet('Ada'), 'greet: a greeting for Ada');
+}
+```
+
+# Std::intent_executor(func: fn) -> obj
+The executor an intent runs with: its `#[ai(obj)]`, or else the document's `#[intents]` object, or null when there's neither (see `Std::intent`). An executor uses it to find the intents it runs (Ex. to write them all ahead of time).
+```rust
+assert_eq(intent_executor(self.greet), self.echo);
+```
+
 # Std::lib(lib: str, func?: str) -> bool
 Is the given library (and optional function) loaded/available to use?
 ```rust
@@ -236,6 +261,12 @@ assert_not(lib("Render")); // no "Render" library loaded
 assert(lib("Num", "abs")); // Num::abs(..) lib function is available
 ```
 
+
+# Std::lib_funcs(lib: str) -> list
+The functions a library has, as their signatures (Ex. `Str::split(val: str, sep: str = ..)`, with its return type when the library declares one), sorted. Empty for a library the document doesn't have. Signatures come from the functions themselves, so they're there in every build (docs aren't), Ex. to tell a model writing Stof what a host's library can do.
+```rust
+assert(lib_funcs('Str').contains('Str::upper(val: str)'));
+```
 
 # Std::libs() -> set
 Set of all available libraries. This will most likely include standard libraries like Std, Fn, Set, List, etc.

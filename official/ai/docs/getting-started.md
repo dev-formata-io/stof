@@ -51,13 +51,10 @@ object (or a map); `using` drops it, and everything the call made under it, when
 
 ## A real provider
 
-Swap the mock for a real provider. Its `key` is the *name* of a key the host gives the document, so the document never
-sees the key itself:
-
-```stof
-self.ai.provider('anthropic', {'adapter': 'anthropic', 'key': 'anthropic'});
-self.ai.provider('openai', {'adapter': 'openai', 'key': 'openai'});
-```
+Swap the mock for a real model: `anthropic` and `openai` are providers an Ai knows, so naming one
+(`model: 'anthropic/claude-sonnet-5-5'`) is enough, once there's a key of the same name. A provider's `key` is the
+*name* of a key, so the document never sees the key itself. Other providers are configured with `provider` (see
+[Providers](providers.md)).
 
 The host allows the API's host and gives the key, only for that host:
 
@@ -71,12 +68,13 @@ doc.allow_http_hosts(['api.anthropic.com'])
 doc.secret('anthropic', os.environ['ANTHROPIC_API_KEY'], ['api.anthropic.com'])
 ```
 
-The CLI runs your own documents with the network allowed, but it doesn't give keys. A script can send one in the
-provider's headers itself (the document sees the key then, so keep this to your own scripts):
+The CLI has no host to give keys, so a document run there gives its own, Ex. from the environment. It has the key
+then, so this is for your own documents. A key the host gave with the same name wins, so the same document works in an
+app too:
 
 ```stof
-self.ai.provider('anthropic', {'adapter': 'anthropic', 'headers': {'x-api-key': Std::env('ANTHROPIC_API_KEY')}});
-self.ai.provider('openai', {'adapter': 'openai', 'headers': {'authorization': 'Bearer ' + Std::env('OPENAI_API_KEY')}});
+#[init]
+fn key() { Http::secret('anthropic', env('ANTHROPIC_API_KEY'), ['api.anthropic.com']); }
 ```
 
 Then `model: 'anthropic/claude-sonnet-5-5'` (or any model the provider has) in the request.

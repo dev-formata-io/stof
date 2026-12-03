@@ -481,6 +481,24 @@ await check('ai: Http.secret keys go in headers for their hosts only, never to t
     let bad = ''; try { doc.secret('a b', 'x', []); } catch (e) { bad = String(e?.message ?? e); }
     assert(bad.includes("isn't a key name"), bad);
 });
+await check('ai: a document gives itself keys with Http.secret(name, key, hosts); the host\'s win', async () => {
+    const port = streamServer.address().port;
+    const doc = await StofDoc.new(`
+        fn keys() { Http::secret('own', 'sk-doc', ['127.0.0.1:${port}']); Http::secret('api', 'sk-doc-api', ['127.0.0.1:${port}']); }
+        fn send(name: str) -> str { Http::text(await Http::fetch('${streamUrl}/', headers = { 'x-api-key': Http::secret(name) })) }
+        fn elsewhere() -> str {
+            Http::secret('far', 'sk-far', ['api.example.com']);
+            try { await Http::fetch('${streamUrl}/', headers = { 'x-api-key': Http::secret('far') }); 'sent' } catch (e, message) { message }
+        }`);
+    doc.allowHttp(['127.0.0.1']);
+    await doc.call('keys');   // Http (Http.secret too) is there once the host allows it
+    doc.secret('api', 'sk-123', [`127.0.0.1:${port}`]);
+    seenKeys.length = 0;
+    assert(await doc.call('send', 'own') === 'landed' && seenKeys[0] === 'sk-doc', `sent ${seenKeys[0]}`);
+    assert(await doc.call('send', 'api') === 'landed' && seenKeys[1] === 'sk-123', `the host's key: ${seenKeys[1]}`);
+    const far = String(await doc.call('elsewhere'));
+    assert(far.includes("the key 'far' may not go to") && !far.includes('sk-far'), far);
+});
 await check('ai: doc.procCall gives an id, doc.exit(id) stops it (even before it starts), and its stream closes', async () => {
     const doc = await StofDoc.new(`
         fn forever() -> int {

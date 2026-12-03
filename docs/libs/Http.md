@@ -8,7 +8,7 @@ This library adds a thread pool in the background for processing HTTP requests, 
 `Http::stream` returns as soon as the response's status and headers are in, and `Http::next` reads the body as it arrives: chunks of bytes, or server-sent events (Ex. a model's answer). A slow reader slows the download instead of filling memory, and a stream closes when it ends, with `Http::close`, or once the call that opened it is over.
 
 ## Keys
-The host can give a document keys (Ex. API keys) that its code uses but never reads: `Http::secret(name)` is a placeholder, and the host puts the key in its place in a request's headers or `bearer`, only for the hosts it gave that key for (`secret(name, key, hosts)` in every host).
+The host can give a document keys (Ex. API keys) that its code uses but never reads: `Http::secret(name)` is a placeholder, and the host puts the key in its place in a request's headers or `bearer`, only for the hosts it gave that key for (`secret(name, key, hosts)` in every host). A document can give its own keys too, Ex. from the environment when the CLI runs it: `Http::secret(name, key, hosts)`. The host's key with the same name wins.
 
 # Http::blob(response: map) -> blob
 Extract the body of this response as bytes.
@@ -60,10 +60,13 @@ try Http::parse(resp, body);
 catch { /* didn't work out.. */ }
 ```
 
-# Http::secret(name: str) -> str
-A placeholder for a key the host gave (Ex. an API key), to use in a request's headers or `bearer`. When the request is sent, the host puts the key in place of the placeholder, but only for the hosts it gave that key for: a request that carries it anywhere else fails, and it follows redirects only on the same host. Code never sees the key itself: printing, storing, or sending the placeholder anywhere else gives the placeholder. Hosts give keys with `secret(name, key, hosts)` (`StofDoc.secret`, `Doc.secret`, `Graph::http_secret`).
+# Http::secret(name: str, key: str = null, hosts: list = null) -> str
+A placeholder for a key (Ex. an API key), to use in a request's headers or `bearer`. When the request is sent, the key goes in place of the placeholder, but only for the hosts it was given for: a request that carries it anywhere else fails, and it follows redirects only on the same host. Printing, storing, or sending the placeholder anywhere else gives the placeholder.
+
+Hosts give keys with `secret(name, key, hosts)` (`StofDoc.secret`, `Doc.secret`, `Graph::http_secret`), and code never sees them. A document can give its own too, with `key` and `hosts` (Ex. from an environment variable when the CLI runs it): it has the key then, so this is for your own documents. A key the host gave with that name wins (the document's is ignored), so an app can always give its own. A confined sealed part can't give keys.
 ```rust
 const resp = await Http::fetch('https://api.anthropic.com/v1/models', headers = { 'x-api-key': Http::secret('anthropic') });
+Http::secret('openai', env('OPENAI_API_KEY'), ['api.openai.com']); // the document's own key
 ```
 
 # Http::server_error(response: map) -> bool

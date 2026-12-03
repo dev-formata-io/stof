@@ -752,3 +752,15 @@ fn sha256_of_text_and_bytes() {
     assert_eq(sha256('héllo'), sha256('héllo' as blob));
     assert_neq(sha256('abc'), sha256('abd'));
 }
+
+#[test]
+fn lib_funcs() {
+    const funcs = lib_funcs('Str');
+    assert(funcs.contains('Str::upper(val: str)'), 'a return type when the library declares one');
+    assert(funcs.contains('Str::split(val: str, sep: str = ..)'), 'a parameter with a default');
+    assert(lib_funcs('Std').contains('Std::pln(..)'), 'any number of arguments');
+    assert_eq(lib_funcs('Dne'), [], 'a library the document does not have');
+    const sorted = copy(funcs);
+    sorted.sort();
+    assert_eq(funcs, sorted);
+}

@@ -27,3 +27,4 @@ import './retries' as TestAiRetries;
 import './mcp' as TestAiMcp;
 import './host' as TestAiHost;
 import './skills' as TestAiSkills;
+import './intent' as TestAiIntent;

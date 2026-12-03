@@ -225,4 +225,56 @@ Ai AgentTests: {
         assert_eq(run.stop, 'max_tokens', 'the last answer was cut');
         assert_eq(run.text, 'a long answer that');
     }
+
+    /// Hooks and tools on a type, for each of its instances (self is the instance).
+    #[type]
+    TypedDesk: {
+        str status: 'none'
+        list log: []
+
+        #[ai-before]
+        fn cap(ctx: obj) -> unknown {
+            ctx.request.max_tokens = 64;
+            self.log.push_back('before:' + self.status);
+            null
+        }
+
+        #[ai-approve]
+        fn allow(ctx: obj, call: obj) -> unknown {
+            self.log.push_back('approve:' + call.name);
+            null
+        }
+
+        #[tool({'description': 'Look up an order', 'params': {'id': 'the order number'}})]
+        fn order(id: int) -> str { `order ${id}: ${self.status}` }
+
+        #[tool({'description': 'Cancel an order'})]
+        fn cancel(id: int) -> str { 'the type cancels' }
+    }
+
+    TypedDesk typed_desk: {
+        status: 'shipped'
+
+        #[tool({'description': 'Cancel an order'})]
+        fn cancel(id: int) -> str { 'the instance cancels' }
+    }
+
+    #[test]
+    fn a_types_hooks_and_tools_run_for_its_instances() {
+        const desk = self.typed_desk;
+        const provider = self.mock('agent-typed', [
+            {'tool_calls': [{'id': 'a', 'name': 'order', 'args': {'id': 7}}, {'id': 'b', 'name': 'cancel', 'args': {'id': 7}}]},
+            {'text': 'Done.'},
+        ]);
+        using request = new { model: provider + '/m', messages: [new { role: 'user', content: 'Where is order 7?' }] };
+        const run = await self.agent(request, desk);
+        assert_eq(run.stop, 'end');
+        assert_eq(self.results(run), ['order 7: shipped', 'the instance cancels'], "self is the instance, and its own cancel replaces the type's");
+        assert_eq(desk.log, ['before:shipped', 'approve:order', 'approve:cancel', 'before:shipped']);
+        assert_eq(self.providers.get(provider).requests[0].get('max_tokens'), 64);
+        assert_eq(<Ai>.hooks(desk).get('tools').map((t: map): str => t.get('name')), ['cancel', 'order'], 'once each: its own first');
+
+        using other = new TypedDesk { status: 'lost' };
+        assert_eq(await <Ai>.invoke(<Ai>.hooks(other).get('tools')[0], {'id': 2}), 'order 2: lost', 'each instance is its own self');
+    }
 }
