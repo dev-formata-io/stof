@@ -172,8 +172,10 @@ again only when the intent changes: its text, signature, or attributes. The old 
 passes. Checks are known by name, so after you change a check's body, `self.writer.forget_intent(self.price)` has the
 next call write it again.
 
-If an intent's text changes from call to call (Ex. it uses an argument), it's written again on every call, which is
-slow and costs a model call each time; the Ai warns once. That's what `#[each]` is for.
+When an intent's text changes (Ex. it describes data the document fetched, and the data's shape changed), it's
+written again once, for the new text. If its text changes on every call (Ex. it uses an argument), it's written again
+on every call, which is slow and costs a model call each time; after three calls in a row, the Ai warns once. That's
+what `#[each]` is for.
 
 `self.writer.intent_source(self.price)` is the code the model wrote, to read, review, or keep.
 

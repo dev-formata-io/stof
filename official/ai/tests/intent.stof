@@ -211,7 +211,30 @@ Ai IntentTests: {
         for (const work in self.intents.children()) if (work.at == <Ai>.intent_at(self.twice)) kept += 1;
         assert_eq(kept, 1, 'the old one is dropped');
         assert_eq(self.intent_source(self.twice), 'fn twice(n: int) -> int { n + n }');
+        assert(!self.memo.get(<Ai>.intent_at(self.twice)).get('warned'), 'text that changed, then stayed, is not written per call');
         assert(self.forget_intent(self.twice));
+    }
+
+    #[ai(self)]
+    #[model('intent-churn/m')]
+    intent fn shout(word: str) -> str { `${word} in capital letters` }
+
+    #[test]
+    fn text_that_changes_every_call_is_written_every_call() {
+        const script = [];
+        for (const word in ['a', 'b', 'c']) {
+            script.push_back(self.define(`fn shout(word: str) -> str { word.upper() }`));
+            script.push_back({'text': 'Done.'});
+        }
+        self.mock('intent-churn', script);
+        const at = <Ai>.intent_at(self.shout);
+        assert_eq(self.shout('a'), 'A');
+        assert_eq(self.shout('b'), 'B');
+        assert(!self.memo.get(at).get('warned'));
+        assert_eq(self.shout('c'), 'C');
+        assert_eq(self.calls('intent-churn'), 6, 'written again for each call');
+        assert(self.memo.get(at).get('warned'), 'three calls in a row with different text: warned');
+        assert(self.forget_intent(self.shout));
     }
 
     built: {

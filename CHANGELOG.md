@@ -73,7 +73,8 @@ intent fn price(seats: int) -> int {
 - **Kept until the intent changes:** the written code stays in the document (an `Intent` under the Ai's `intents`),
   and is written again when the intent's text, signature, or attributes change; the old code is dropped once the new
   one passes. A call finds the code by the intent's text and attributes as it last ran (no hashing per call). An
-  intent whose text changes from call to call is written again for each, and the Ai warns once.
+  intent whose text changes is written again for the new text; one whose text differs on three calls in a row is
+  being written per call, and the Ai warns once (that's what `#[each]` is for).
 - **Other attributes:** `#[model]`, `#[tools]` and `#[handlers]` (tools and hooks for its model's calls, Ex. a meter;
   each request's `meta.intent` names the intent), `#[skills]`, `#[turns]`, and `#[intent_with(obj)]` (defaults for any
   of these from an object's fields, Ex. a type with house defaults).

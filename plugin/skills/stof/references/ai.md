@@ -690,8 +690,8 @@ fn intents_pass() { self.writer.check_intents(); }
 `writer.intent_source(func)` is the code a model wrote for an intent (null until it's written), and
 `writer.forget_intent(func)` drops it, so the next call writes it again (Ex. after a check it uses changed: checks are
 named, not hashed). When the model stops before its checks pass, the call throws an `intent` error and nothing is
-kept. When an intent's text differs from call to call (Ex. it uses an argument), it's written again for each, and the
-Ai warns once.
+kept. When an intent's text changes, it's written again once for the new text; when it differs on every call (Ex. it
+uses an argument), it's written again for each, and after three calls in a row the Ai warns once.
 
 **Every call.** With `#[each]`, there's nothing to write: a model does the intent on every call, with its text
 (worked out with this call's arguments) as the prompt, the intent's `calls` and `tools` as tools, and its `reads` as
