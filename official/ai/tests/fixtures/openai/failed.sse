@@ -1,0 +1,6 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_f5","object":"response","created_at":1764600000,"status":"in_progress","model":"gpt-5.4-2026-03-05","output":[],"usage":null,"error":null,"incomplete_details":null,"store":false},"sequence_number":0}
+
+event: response.failed
+data: {"type":"response.failed","response":{"id":"resp_f5","object":"response","created_at":1764600000,"status":"failed","model":"gpt-5.4-2026-03-05","output":[],"usage":null,"error":{"code":"rate_limit_exceeded","message":"Rate limit reached for gpt-5.4."},"incomplete_details":null,"store":false},"sequence_number":1}
+

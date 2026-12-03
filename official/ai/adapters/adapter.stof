@@ -1,0 +1,87 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+#[type]
+/**
+ * An adapter: how Ai talks to one wire format (Ex. Chat Completions). Each function gets the call (`ctx`), with
+ * `ctx.request` (the request as the hooks left it), `ctx.provider` (its config), `ctx.model` (the model, without the
+ * provider's name), and `ctx.state` (a map the adapter keeps across a stream's chunks).
+ *
+ * Extend it for a new wire format, or extend an adapter to change one thing about it (Ex. a provider's usage
+ * fields), and give an instance as a provider's `adapter`, or add one to `<Ai>.adapters` by name. Ai does the rest:
+ * hooks, responses built from events, tools, and agents.
+ */
+AiAdapter: {
+    /**
+     * The HTTP request for a call: a map with `url`, `method`, `headers`, `body` (JSON text), and `bearer`.
+     */
+    fn request(ctx: obj, stream: bool) -> map {
+        throw(`${typename self} has no request(): an adapter sends calls with request(), or answers them with send()`);
+    }
+
+    /**
+     * A whole (not streamed) response's events, ending with a stop or an error event.
+     */
+    fn response(ctx: obj, text: str) -> list {
+        throw(`${typename self} has no response()`);
+    }
+
+    /**
+     * A streamed server-sent event's events (`sse` is a map: `event`, `data`, `id`), or the last ones when `sse` is
+     * null (the body ended): a stream ends with a stop or an error event.
+     */
+    fn event(ctx: obj, sse: unknown) -> list {
+        throw(`${typename self} has no event()`);
+    }
+
+    /**
+     * An error response as an error map (`kind`, `message`, `retry`). By default, from the status alone.
+     */
+    fn error(status: int, text: str) -> map {
+        <Ai>.status_failure(status, text)
+    }
+
+    /**
+     * The request's input tokens, or null when this adapter can't count them (Ai then estimates).
+     */
+    async fn count(ctx: obj) -> unknown {
+        null
+    }
+
+    /**
+     * The call's events, for an adapter that answers without HTTP (Ex. the mock adapter, or a provider a host
+     * bridges): a list of all of them, true when it streams them (Ai then asks `next(ctx)` for them), or null to send
+     * the call over HTTP with request().
+     */
+    async fn send(ctx: obj, stream: bool) -> unknown {
+        null
+    }
+
+    /**
+     * The next events of a call this adapter streams itself (`send` gave true): a list (or one event), or null once
+     * it's done. An error is an error event (or a thrown error map).
+     */
+    async fn next(ctx: obj) -> unknown {
+        throw(`${typename self} has no next(): an adapter whose send() gives true streams the call's events with next()`);
+    }
+
+    /**
+     * Stop a call this adapter streams itself, when the call ends before its events did (Ex. it was closed or
+     * cancelled, or it failed).
+     */
+    fn close(ctx: obj) {}
+}

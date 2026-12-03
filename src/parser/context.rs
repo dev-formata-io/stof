@@ -185,6 +185,13 @@ impl<'ctx> ParseContext<'ctx> {
         let extension = Path::new(path.trim()).extension().and_then(|ext| ext.to_str()).map(|ext| ext.to_string());
         match extension {
             None if path.trim().starts_with('@') => {
+                // a package built into this document (Ex. '@formata/ai'), when the package directory has no file for it
+                let name = path.trim().trim_start_matches('@');
+                if let Some(bytes) = self.graph.builtin_packages.get(name).cloned() {
+                    if !self.package_on_disk(path.trim()) {
+                        return self.import_builtin(name, bytes, node);
+                    }
+                }
                 // a package: its file in the package directory, in whichever format it was written (Std.import writes
                 // a package with its format's extension, Ex. stof/formata/intent.pkg)
                 let format = self.package_format(path.trim());
@@ -211,6 +218,39 @@ impl<'ctx> ParseContext<'ctx> {
     /// .stof file (or nothing to look at), else .pkg, else .bstf, else the first other format with a file there (by
     /// name; Std.import writes a package with its format's extension, Ex. stof/formata/intent.pkg).
     #[allow(unused)]
+    /// Whether the package directory has a file for a package ('@name'), that this document may read.
+    fn package_on_disk(&self, path: &str) -> bool {
+        #[cfg(feature = "system")]
+        {
+            use crate::model::FS_LIB;
+            if !self.graph.has_libfunc(&FS_LIB, "read") { return false; }
+            let format = self.package_format(path);
+            let file = if format == "stof" { resolve_import_path(None, "stof", path) } else { resolve_import_path(None, &format, &format!("{path}.{format}")) };
+            return file.is_ok_and(|file| file.is_file());
+        }
+        #[allow(unreachable_code)]
+        false
+    }
+
+    /// Import a built-in package (Graph::register_package) into a node, once: a document has a package once (its types
+    /// are the document's), so an import after the first is skipped.
+    fn import_builtin(&mut self, name: &str, bytes: bytes::Bytes, node: Option<NodeRef>) -> Result<(), Error> {
+        if self.graph.packages.get(name).is_some_and(|state| state.loaded) { return Ok(()); }
+        let node = node.unwrap_or(self.self_ptr());
+        self.push_self_node(node);
+        let res = match self.graph.get_format("bstf") {
+            Some(format) => format.parser_bytes_import("bstf", bytes.clone(), self),
+            None => Err(Error::Import(format!("'@{name}' is built in as bstf, and this document has no bstf format"))),
+        };
+        self.pop_self();
+        res?;
+        let sha256 = crate::model::stof_std::import::sha256_hex(&bytes);
+        self.graph.packages.insert(name.into(), crate::model::stof_std::import::PackageState {
+            version: None, sha256, url: format!("builtin:@{name}").into(), loaded: true, file: true, loader: None,
+        });
+        Ok(())
+    }
+
     fn package_format(&self, path: &str) -> String {
         #[cfg(feature = "system")]
         {

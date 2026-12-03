@@ -1,3 +1,3 @@
-// enables the command "stof test" with the stof CLI, runnning the stof test suite
+// enables the command "stof test" with the stof CLI, running the stof test suite and the official packages' tests
 // to run all tests (including tests defined in Rust & stof test suite), run "cargo test -- --nocapture"
-import: 'src/model/formats/stof/tests/tests.stof'
+import: ['src/model/formats/stof/tests/tests.stof', 'official/mod.stof']

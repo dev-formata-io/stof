@@ -129,6 +129,18 @@ export class Stof {
         }
     }
     /**
+     * Stop a running call by the id it was started with: its processes end at their next step (the streams it
+     * opened close), and its result is undefined. Returns whether a call with that id was running.
+     * @param {string} id
+     * @returns {boolean}
+     */
+    exit(id) {
+        const ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.stof_exit(this.__wbg_ptr, ptr0, len0);
+        return ret !== 0;
+    }
+    /**
      * End a task with this error (Ex. the host's call gate failed): `result` or `report` returns it.
      * @param {StofTask} task
      * @param {string} message
@@ -224,6 +236,20 @@ export class Stof {
      */
     quiet(quiet) {
         const ret = wasm.stof_quiet(this.__wbg_ptr, isLikeNone(quiet) ? 0xFFFFFF : quiet ? 1 : 0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Give this document a package without a file (Graph::register_package): `import '@name'` parses these bytes
+     * (bstf) when there's no file for it. The SDK's doc.ai() registers the AI package this way.
+     * @param {string} name
+     * @param {any} bytes
+     */
+    registerPackage(name, bytes) {
+        const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.stof_registerPackage(this.__wbg_ptr, ptr0, len0, bytes);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -399,14 +425,20 @@ export class Stof {
     /**
      * Start a call to a function in the document (by path), as a task the host runs with `step` and then
      * `result` (doc.ts `call`). Pass an array of arguments, or undefined for none.
+     * With an id (doc.ts `procCall`), `exit(id)` stops it. A timeout is the call's own time limit in place of the
+     * document's (setMaxExecutionTime): undefined for the document's, null for none, or milliseconds.
      * @param {string} path
      * @param {any} args
+     * @param {string | null | undefined} id
+     * @param {any} timeout
      * @returns {StofTask}
      */
-    start_call(path, args) {
+    start_call(path, args, id, timeout) {
         const ptr0 = passStringToWasm0(path, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.stof_start_call(this.__wbg_ptr, ptr0, len0, args);
+        var ptr1 = isLikeNone(id) ? 0 : passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        var len1 = WASM_VECTOR_LEN;
+        const ret = wasm.stof_start_call(this.__wbg_ptr, ptr0, len0, args, ptr1, len1, timeout);
         if (ret[2]) {
             throw takeFromExternrefTable0(ret[1]);
         }
@@ -638,6 +670,48 @@ export class StofFunc {
     }
 }
 if (Symbol.dispose) StofFunc.prototype[Symbol.dispose] = StofFunc.prototype.free;
+
+/**
+ * Server-sent events from a streamed body (doc.ts Http.next(resp, 'sse')): the same parser the native runtime uses,
+ * so a stream reads the same in every host. Push the bytes as they arrive, then take whole events.
+ */
+export class StofSse {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        StofSseFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_stofsse_free(ptr, 0);
+    }
+    constructor() {
+        const ret = wasm.stofsse_new();
+        this.__wbg_ptr = ret;
+        StofSseFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * The next whole event as a Map (event, data, id), or null. `ended`: no more bytes are coming.
+     * @param {boolean} ended
+     * @returns {any}
+     */
+    next(ended) {
+        const ret = wasm.stofsse_next(this.__wbg_ptr, ended);
+        return ret;
+    }
+    /**
+     * Add bytes that arrived.
+     * @param {Uint8Array} bytes
+     */
+    push(bytes) {
+        const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.stofsse_push(this.__wbg_ptr, ptr0, len0);
+    }
+}
+if (Symbol.dispose) StofSse.prototype[Symbol.dispose] = StofSse.prototype.free;
 
 /**
  * A call in progress (see `Stof::step`): the host runs it one step at a time, so a trap in the engine ends the
@@ -1089,6 +1163,10 @@ function __wbg_get_imports() {
             const ret = new Set(arg0);
             return ret;
         },
+        __wbg_new_617a8cdb8bb1130e: function() {
+            const ret = new Object();
+            return ret;
+        },
         __wbg_new_ee2291f50781bf1d: function() {
             const ret = new Array();
             return ret;
@@ -1162,6 +1240,10 @@ function __wbg_get_imports() {
             const ret = Promise.resolve(arg0);
             return ret;
         },
+        __wbg_set_145a351398b48c65: function() { return handleError(function (arg0, arg1, arg2) {
+            const ret = Reflect.set(arg0, arg1, arg2);
+            return ret;
+        }, arguments); },
         __wbg_set_6ae97e73113c4f0b: function(arg0, arg1, arg2) {
             const ret = arg0.set(arg1, arg2);
             return ret;
@@ -1214,7 +1296,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 10645, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 11628, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_3b9afeaa82ee37f3___convert__closures_____invoke___wasm_bindgen_3b9afeaa82ee37f3___JsValue__core_608f92abc48d28da___result__Result_____wasm_bindgen_3b9afeaa82ee37f3___JsError___true_);
             return ret;
         },
@@ -1272,6 +1354,9 @@ const StofFinalization = (typeof FinalizationRegistry === 'undefined')
 const StofFuncFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_stoffunc_free(ptr, 1));
+const StofSseFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_stofsse_free(ptr, 1));
 const StofTaskFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_stoftask_free(ptr, 1));
@@ -1421,6 +1506,13 @@ function makeMutClosure(arg0, arg1, f) {
     };
     CLOSURE_DTORS.register(real, state, state);
     return real;
+}
+
+function passArray8ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 1, 1) >>> 0;
+    getUint8ArrayMemory0().set(arg, ptr / 1);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
 }
 
 function passArrayJsValueToWasm0(array, malloc) {

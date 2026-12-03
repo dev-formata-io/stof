@@ -320,6 +320,13 @@ impl Instructions {
             since_clock_check += 1;
             if since_clock_check >= 256 {
                 since_clock_check = 0;
+                if env.stop.as_ref().is_some_and(|stop| stop.stopped()) {
+                    return Ok(ProcRes::Exit(None)); // the host stopped this call (the runtime ends the rest)
+                }
+                if env.yield_by.is_some_and(|by| web_time::Instant::now() >= by) {
+                    // the runtime's time slice is up: back to it (the host gets a turn), as when a limit runs out
+                    return Ok(if self.more() { ProcRes::More } else { ProcRes::Done });
+                }
                 if let Some(max) = &env.max_execution_time {
                     if let Some(start) = &env.start_time {
                         if &start.elapsed() > max {

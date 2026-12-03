@@ -14,10 +14,19 @@
 // limitations under the License.
 //
 
+// The Stof document for JavaScript hosts (StofDoc). The Http library it gives documents is in http.ts, the AI host
+// providers (aiProvider) in ai.ts, and logging in to MCP servers (mcpLogin) in mcp.ts.
+
 // @deno-types="./pkg/stof.d.ts"
 import init, { Stof, StofFunc, StofTask, stofOutline, stofEdit, stofSign, stofVerify, stofPublicKey, stofGenerateKey } from './pkg/stof.js';
+import { type HostKey, type HostNetwork, HostStreams, KEY_NAME, stofFetch, stofNext, stofStream, streamId } from './http.js';
+import { AiHost, type AiProvider } from './ai.js';
+import { mcpLogin, mcpRefresh, type McpLoginOptions, type McpTokens } from './mcp.js';
 // @deno-types="./pkg/stof.d.ts"
 export * from './pkg/stof.js';
+export { toPlain } from './ai.js';
+export type { AiCall, AiEvent, AiProvider } from './ai.js';
+export type { McpLoginOptions, McpTokens } from './mcp.js';
 
 
 /**
@@ -208,196 +217,6 @@ function yieldToEventLoop(): Promise<void> {
 }
 
 
-type StofHeaders = Map<string, unknown> | Record<string, unknown> | null | undefined;
-
-/**
- * Is this URL's host allowed (any host when there's no list)?
- * An entry is a host name (any port, Ex. "api.example.com") or a host and port ("localhost:8080").
- */
-function hostAllowed(url: URL, allowed: Set<string> | null): boolean {
-    if (!allowed) return true;
-    const host = url.hostname.toLowerCase();
-    const port = url.port || (url.protocol === 'https:' ? '443' : url.protocol === 'http:' ? '80' : '');
-    return allowed.has(host) || allowed.has(`${host}:${port}`);
-}
-
-/**
- * Is this IPv4 address (four numbers) on this machine, a private network, or link-local (cloud metadata)?
- */
-function privateIPv4(parts: number[]): boolean {
-    const [a, b, c] = parts;
-    return a === 0 || a === 10 || a === 127 || a >= 224                 // this network, private, loopback, multicast/reserved
-        || (a === 169 && b === 254) || (a === 172 && b >= 16 && b < 32) // link-local, private
-        || (a === 192 && b === 168) || (a === 100 && b >= 64 && b < 128) // private, carrier-grade NAT
-        || (a === 192 && b === 0 && c === 0);                           // IETF protocol assignments
-}
-
-/**
- * Is this URL host (as the URL parser writes it: dotted IPv4, bracketed IPv6, or a name) on this machine or a
- * private network? Names are checked as written (`localhost`, `*.local`, `*.internal`, `metadata`, ...): what a
- * name resolves to can't be checked from JavaScript, so a host that must be sure lists the hosts it allows.
- */
-function privateHost(host: string): boolean {
-    host = host.toLowerCase().replace(/\.$/, '');
-    const v4 = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(host);
-    if (v4) return privateIPv4(v4.slice(1).map(Number));
-    if (host.startsWith('[')) {
-        const groups = ipv6Groups(host.slice(1, -1));
-        if (!groups) return true; // unreadable: refuse
-        if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
-            return privateIPv4([groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff]); // ::ffff:a.b.c.d
-        }
-        const first = groups[0];
-        return groups.every((g, i) => g === (i === 7 ? 1 : 0)) // ::1
-            || groups.every((g) => g === 0)                      // ::
-            || (first & 0xfe00) === 0xfc00                       // unique local
-            || (first & 0xffc0) === 0xfe80;                      // link-local
-    }
-    return host === 'localhost' || host === 'metadata' || host === 'internal'
-        || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal');
-}
-
-/** The eight 16-bit groups of an IPv6 address (the URL parser writes it in hex, without an IPv4 tail). */
-function ipv6Groups(address: string): number[] | null {
-    const [head, tail] = address.includes('::') ? address.split('::') : [address, null];
-    const parse = (part: string) => (part ? part.split(':').map((g) => parseInt(g, 16)) : []);
-    const left = parse(head);
-    const right = tail === null ? [] : parse(tail);
-    const groups = tail === null ? left : [...left, ...new Array(8 - left.length - right.length).fill(0), ...right];
-    return groups.length === 8 && groups.every((g) => Number.isInteger(g) && g >= 0 && g <= 0xffff) ? groups : null;
-}
-
-/** May a request go to this URL? Throws the reason when it may not. */
-function checkHost(url: URL, allowed: Set<string> | null, privateNetwork: boolean, redirect: boolean, scopes: Set<string>[] = []): void {
-    const what = redirect ? `redirected to ${url.href}, which` : url.origin;
-    for (const scope of scopes) {
-        if (!hostAllowed(url, scope)) throw new Error(`${what} is not a host this sealed part may reach`);
-    }
-    if (allowed) {
-        if (!hostAllowed(url, allowed)) throw new Error(`${what} is not an allowed host for this document`);
-    } else if (!privateNetwork && privateHost(url.hostname)) {
-        throw new Error(`${what} is on this machine or a private network, which this document may not reach (the host can allow it with allowPrivateNetwork(), or list it in allowHttp([...]))`);
-    }
-}
-
-/**
- * Http.fetch for JavaScript hosts (added by StofDoc.allowHttp()).
- * Same signature and response map as the native runtime's Http.fetch, so documents behave the same everywhere:
- * Http.fetch(url, method = 'get', body = null, headers = null, timeout (seconds) = null, query = null, bearer = null,
- * max (bytes) = null) -> map { status, ok, headers, content_type, bytes }. A response larger than max (by default the
- * call's memory limit) isn't read: the map is { error } instead.
- * From a confined sealed part, Stof adds the host lists it may reach (`scopes`): each must allow every hop.
- */
-async function stofFetch(
-    allowed: () => Set<string> | null,
-    privateNetwork: () => boolean,
-    url: string,
-    method: string = 'get',
-    body: string | Uint8Array | null = null,
-    headers: StofHeaders = null,
-    timeout: number | null = null,
-    query: StofHeaders = null,
-    bearer: string | null = null,
-    max: number | null = null,
-    scopes: string[][] | null = null,
-): Promise<Map<string, unknown>> {
-    const hosts = allowed();
-    const confined = (scopes ?? []).map((list) => new Set(list.map((host) => host.toLowerCase())));
-    const entries = (values: StofHeaders): [string, string][] => {
-        if (!values) return [];
-        const pairs = values instanceof Map ? Array.from(values.entries()) : Object.entries(values);
-        return pairs.map(([key, value]) => [String(key), String(value)]);
-    };
-    // @ts-ignore - location only exists in browsers (resolves relative URLs there)
-    const target = new URL(url, typeof location !== 'undefined' ? location.href : undefined);
-    for (const [key, value] of entries(query)) target.searchParams.append(key, value);
-    const privateOk = privateNetwork();
-    checkHost(target, hosts, privateOk, false, confined);
-
-    const requestHeaders = new Headers(entries(headers));
-    if (bearer) requestHeaders.set('Authorization', `Bearer ${bearer}`);
-
-    // On servers (no window), follow redirects here so every hop is checked before it's sent. Browsers keep their
-    // own redirects (a manual redirect is opaque there) and the final URL is checked.
-    // @ts-ignore - window only exists in browsers
-    const manual = typeof window === 'undefined';
-    let init: RequestInit = {
-        method: (method || 'get').toUpperCase(),
-        headers: requestHeaders,
-        body: (body ?? undefined) as BodyInit | undefined,
-        signal: timeout ? AbortSignal.timeout(timeout * 1000) : undefined,
-        redirect: manual ? 'manual' : 'follow',
-    };
-    let current = target;
-    let response: Response;
-    for (let hops = 0; ; hops++) {
-        response = await fetch(current, init);
-        const location = response.headers.get('location');
-        if (!manual || response.status < 300 || response.status > 399 || !location) break;
-        if (hops >= 10) throw new Error('too many redirects');
-        const next = new URL(location, current);
-        checkHost(next, hosts, privateOk, true, confined);
-        await response.body?.cancel();
-        const method = init.method ?? 'GET';
-        if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === 'POST')) {
-            init = { ...init, method: 'GET', body: undefined }; // as fetch does
-        }
-        if (next.origin !== current.origin) { // as fetch does: credentials don't follow to another origin
-            const forwarded = new Headers(init.headers);
-            forwarded.delete('authorization');
-            forwarded.delete('cookie');
-            init = { ...init, headers: forwarded };
-        }
-        current = next;
-    }
-    if (!manual && response.url) checkHost(new URL(response.url), hosts, privateOk, true, confined);
-
-    const bytes = await readBody(response, max);
-    if (typeof bytes === 'string') return new Map<string, unknown>([['error', bytes]]); // too large: not read
-    const responseHeaders = new Map<string, string>();
-    response.headers.forEach((value, key) => responseHeaders.set(key, value));
-    const result = new Map<string, unknown>();
-    result.set('status', response.status);
-    result.set('ok', response.ok);
-    result.set('headers', responseHeaders);
-    result.set('content_type', response.headers.get('content-type') ?? 'text/plain');
-    result.set('bytes', bytes);
-    return result;
-}
-
-/** A response's body, up to `max` bytes; a larger one isn't read past the limit (the error, as text). */
-async function readBody(response: Response, max: number | null): Promise<Uint8Array | string> {
-    if (max == null || !(max >= 0)) return new Uint8Array(await response.arrayBuffer());
-    const tooLarge = `the response is larger than ${max} bytes (Http.fetch's max, by default the call's memory limit)`;
-    const length = Number(response.headers.get('content-length'));
-    if (length > max) {
-        await response.body?.cancel();
-        return tooLarge;
-    }
-    if (!response.body) return new Uint8Array(await response.arrayBuffer());
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.length;
-        if (size > max) {
-            await reader.cancel();
-            return tooLarge;
-        }
-        chunks.push(value);
-    }
-    const out = new Uint8Array(size);
-    let at = 0;
-    for (const chunk of chunks) {
-        out.set(chunk, at);
-        at += chunk.length;
-    }
-    return out;
-}
-
-
 /**
  * A field or function in a Stof text (see `StofDoc.outline`).
  */
@@ -439,11 +258,28 @@ export interface SealInfo {
 }
 
 
+/** A call running as a process you can stop (`doc.procCall`): its id (for `doc.exit(id)`) and its result. */
+export interface StofProc {
+    readonly id: string;
+    readonly result: Promise<unknown>;
+}
+
+
+/** Options for `doc.procCall`. */
+export interface StofProcOptions {
+    /**
+     * The call's own time limit in milliseconds, in place of the document's (setMaxExecutionTime): null for no limit,
+     * left out for the document's. Ex. { timeout: 30 * 60_000 } for an agent's loop.
+     */
+    timeout?: number | null;
+}
+
+
 /**
  * Stof document.
  */
 export class StofDoc {
-    static readonly VERSION = '0.13.0';
+    static readonly VERSION = '0.14.0';
     private static initialized?: Promise<unknown>;
     private static wasmMutex = new WasmMutex();
     stof: Stof;
@@ -452,6 +288,19 @@ export class StofDoc {
     private privateNetwork = false;
     /** Hosts Http.fetch may reach (null: any public host). */
     private httpHosts: Set<string> | null = null;
+    /** Keys for HTTP requests (secret()), by name: document code only sees their placeholders. */
+    private keys = new Map<string, HostKey>();
+    /** Streamed bodies open in this document (Http.stream). */
+    private streams = new HostStreams();
+    /** The call whose step is running (a stream it opens closes when it's over). */
+    private activeCall: number | null = null;
+    /** Providers this host runs for the AI package (aiProvider), and their calls in progress. */
+    private aiHost: AiHost | null = null;
+    /** Whether the AI package is loaded (ai()). */
+    private aiRegistered = false;
+    private static callCount = 0;
+    /** Calls started with call()/callSource() and not done, by id; true once exit() asked to stop one not started yet. */
+    private pendingCalls = new Map<string, boolean>();
 
 
     /**
@@ -509,6 +358,7 @@ export class StofDoc {
      * Each step is a synchronous call into the engine, so a trap fails this call (guardStof) instead of escaping.
      */
     private async drive<T>(task: StofTask, finish: (task: StofTask) => T): Promise<T> {
+        const owner = ++StofDoc.callCount;
         try {
             for (;;) {
                 try {
@@ -519,8 +369,10 @@ export class StofDoc {
                 }
                 let status: number;
                 try {
+                    this.activeCall = owner;
                     status = this.stof.step(task);
                 } finally {
+                    this.activeCall = null;
                     StofDoc.wasmMutex.release();
                 }
                 if (status === 0) break;
@@ -528,6 +380,8 @@ export class StofDoc {
             }
             return finish(task);
         } finally {
+            this.streams.closeOwned(owner); // a call's streams close when it's over
+            this.aiHost?.closeOwned(owner); // and so do its AI providers' calls
             try { task.free(); } catch { /* already gone with a crashed engine */ }
         }
     }
@@ -620,10 +474,95 @@ export class StofDoc {
         } else {
             this.httpHosts = null;
         }
-        const allowed = () => this.httpHosts;
-        const privateNetwork = () => this.privateNetwork;
-        const hostFetch = (...args: unknown[]) => (stofFetch as Function)(allowed, privateNetwork, ...args);
+        const network: HostNetwork = {
+            allowed: () => this.httpHosts,
+            privateNetwork: () => this.privateNetwork,
+            keys: (name: string) => this.keys.get(name),
+        };
+        const hostFetch = (...args: unknown[]) => (stofFetch as Function)(network, ...args);
         this.lib('Http', 'fetch', hostFetch, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max']);
+        // the call opening a stream is the one whose step is running now (this runs before any await)
+        const hostStream = (...args: unknown[]) => (stofStream as Function)(network, this.streams, this.activeCall, ...args);
+        this.lib('Http', 'stream', hostStream, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max', 'idle']);
+        this.lib('Http', 'next', (response: unknown, mode: string | null = null) => stofNext(this.streams, response, mode), true, ['response', 'mode']);
+        this.lib('Http', 'close', (response: unknown) => { const id = streamId(response); return id !== null && this.streams.close(id); }, false, ['response']);
+    }
+
+
+    /**
+     * Give this document a key for HTTP requests (Ex. an API key) that its code can use but not read:
+     * Http.secret(name) in Stof gives a placeholder, and the key goes in its place in a request's headers (or bearer),
+     * only for these hosts. A request carrying it to any other host fails, and on servers it follows redirects only on
+     * the same host (in browsers, not at all). Calling it again with the same name replaces it.
+     * Ex. doc.secret('anthropic', process.env.ANTHROPIC_API_KEY, ['api.anthropic.com'])
+     */
+    secret(name: string, key: string, hosts: string[]): void {
+        if (!KEY_NAME.test(name)) throw new Error(`'${name}' isn't a key name (letters, digits, '_', '-', and '.')`);
+        this.keys.set(name, { key, hosts: new Set(hosts.map((host) => host.trim().toLowerCase())) });
+    }
+
+
+    /**
+     * Add a model provider that runs here, for the @formata/ai package: a provider with `'adapter': 'host'` (and
+     * `'host': name`, or the same name) calls it. It gets the call (the request as the hooks left it, in the
+     * package's common format) and gives the events as they arrive, so the package's hooks, tools, retries, and
+     * agents work with it as with any other provider. For providers the package has no adapter for, a vendor's SDK,
+     * or requests that need signing (Ex. AWS SigV4). A thrown error is the kind 'server'; yield an error event
+     * (`{ type: 'error', error: { kind, message, retry } }`) to say more. Calling it again with a name replaces it.
+     * The first call gives the document the AiHost library (open, next, close), which the host adapter uses.
+     * Ex. doc.aiProvider('local', async function* (call) { yield { type: 'text', text: 'hi' }; yield { type: 'stop', stop: 'end' }; })
+     */
+    aiProvider(name: string, provider: AiProvider): void {
+        if (!this.aiHost) {
+            const host = new AiHost(() => this.activeCall);
+            this.lib('AiHost', 'open', (name: string, call: unknown) => host.open(name, call), true, ['name', 'call']);
+            this.lib('AiHost', 'next', (handle: number) => host.next(handle), true, ['handle']);
+            this.lib('AiHost', 'close', (handle: number) => host.close(handle), false, ['handle']);
+            this.aiHost = host;
+        }
+        this.aiHost.set(name, provider);
+    }
+
+
+    /**
+     * Give this document the AI package (@formata/ai: the Ai type, McpServer, and the adapters; see its README), so
+     * its code can use them: as the root object AiPackage now, and with `import '@formata/ai'` in what you parse after
+     * (a document has it once). The package ships with this SDK, compiled, and is imported only when this is first
+     * called (a module of its own, so bundlers split it off): nothing to install or fetch, in browsers too. Call it
+     * before parsing code that uses its types.
+     * Ex. const doc = await StofDoc.new(); await doc.ai(); doc.parse(`Ai ai: {}`);
+     */
+    async ai(): Promise<void> {
+        if (this.aiRegistered) return;
+        const { aiBstf } = await import('./ai_bstf.js');
+        this.stof.registerPackage('formata/ai', Uint8Array.from(atob(aiBstf), (c) => c.charCodeAt(0)));
+        this.aiRegistered = true;
+        this.parse("import '@formata/ai' as AiPackage;");
+    }
+
+
+    /**
+     * Log in to an MCP server with OAuth (for the @formata/ai package's McpServer), and give the document the access
+     * token as the key `options.secret` for that server's host. You open the browser: `authorize(url)` shows the
+     * login page and gives back the URL the browser was sent back to (Ex. from a local server at `redirectUri`). It
+     * finds the server's authorization server, gets a client id (`clientId` as given, a Client ID Metadata Document,
+     * or registration), logs in with PKCE, checks the answer, and gets the tokens. Keep what it gives (it's secret) to
+     * refresh with mcpRefresh. Ex. after an McpServer call fails with the kind 'auth', pass its `challenge`.
+     */
+    async mcpLogin(options: McpLoginOptions): Promise<McpTokens> {
+        return await mcpLogin(options, (name, key, hosts) => this.secret(name, key, hosts));
+    }
+
+
+    /** Get a new access token with the refresh token in `tokens` (mcpLogin's), as the key `secret`. */
+    async mcpRefresh(secret: string, tokens: McpTokens): Promise<McpTokens> {
+        return await mcpRefresh(secret, tokens, (name, key, hosts) => this.secret(name, key, hosts));
+    }
+
+
+    /** Remove a key given with secret(): requests that use it fail from now on. Returns whether there was one. */
+    removeSecret(name: string): boolean {
+        return this.keys.delete(name);
     }
 
 
@@ -824,8 +763,50 @@ export class StofDoc {
     async call(path: string, ...args: unknown[]): Promise<unknown> {
         if (!path.includes('.')) path = 'root.' + path; // assume root node if not specified
         await Promise.resolve(); // start after the current step, like before (a library function can call back)
-        const task = this.stof.start_call(path, args);
+        const task = this.stof.start_call(path, args, null, undefined);
         return await this.drive(task, (task) => this.stof.result(task));
+    }
+
+
+    /**
+     * Call a Stof function by path/name as a process you can stop: gives its `id` right away and its `result` (a
+     * promise). `doc.exit(id)` stops it; its result is then undefined. For long-running calls (Ex. an agent's loop),
+     * so it takes its own time limit (`options.timeout`) in place of the document's max execution time.
+     * Ex. const proc = doc.procCall('agent.run', [request], { timeout: null }); stop.onclick = () => doc.exit(proc.id);
+     */
+    procCall(path: string, args: unknown[] = [], options: StofProcOptions = {}): StofProc {
+        if (!path.includes('.')) path = 'root.' + path; // assume root node if not specified
+        const timeout = 'timeout' in options ? options.timeout : undefined;
+        return this.startCall((id) => this.stof.start_call(path, args, id, timeout));
+    }
+
+
+    /**
+     * Stop a running process by its id (`doc.procCall(..).id`): its processes end at their next step, the streams it
+     * opened close, and its result is undefined. Returns whether it was running.
+     */
+    exit(id: string): boolean {
+        if (!this.pendingCalls.has(id)) return false;
+        if (!this.stof.exit(id)) this.pendingCalls.set(id, true); // not started yet: stopped as it starts
+        return true;
+    }
+
+
+    /** Start a call with a new id (exit(id) stops it), after the current step (a library function can call back). */
+    private startCall(start: (id: string) => StofTask): StofProc {
+        const id = `call-${++StofDoc.callCount}`;
+        this.pendingCalls.set(id, false);
+        const run = async () => {
+            try {
+                await Promise.resolve();
+                const task = start(id);
+                if (this.pendingCalls.get(id)) this.stof.exit(id);
+                return await this.drive(task, (task) => this.stof.result(task));
+            } finally {
+                this.pendingCalls.delete(id);
+            }
+        };
+        return { id, result: run() };
     }
 
 

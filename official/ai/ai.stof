@@ -1,0 +1,1659 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+// @formata/ai: call AI models, run tools, and run agents from Stof, the same on every host. See README.md.
+import './adapters/mod' as self.AiAdapters;
+import './mcp' as self.AiMcp;
+import './intent' as self.AiIntent;
+
+
+#[type]
+/**
+ * Calls to AI models, tool calls, and agent runs, with hooks around every step. An Ai holds its own providers and
+ * settings: declare one (`Ai ai: {}`), or make one (`new Ai { turns: 20 }`), and extend the type to change how any
+ * part works. Functions that don't need an instance are static (`<Ai>.hooks(..)`, `<Ai>.tools(..)`, ...).
+ *
+ * Everything a call makes lives under the request it was given (its calls, responses, messages, and an agent's
+ * run), so dropping the request drops it all. Public functions come first, by area; the Internal section at the end
+ * holds their helpers.
+ */
+Ai: {
+    /// Providers by name: `provider(name, config)` adds one, and a model named 'name/model' goes to it.
+    obj providers: {};
+
+    /// The most characters of a tool's result the model sees (the rest is cut, with a note saying so).
+    int max_result: 50000;
+
+    /// Model calls in one agent run, unless the request's `limits.turns` says otherwise.
+    int turns: 10;
+
+    /// Tool calls in one agent run, unless the request's `limits.tool_calls` says otherwise.
+    int tool_calls: 50;
+
+    /// Times a call is tried again after an error that says trying again can help (`retry`), unless the request's
+    /// `retries` says otherwise, before it moves on to the request's `fallback` models.
+    int retries: 2;
+
+    /// The wait before the first retry; each one after waits twice as long (up to `max_delay`).
+    ms retry_delay: 500ms;
+
+    /// The longest wait before a retry, the server's `retry-after` included.
+    ms max_delay: 30s;
+
+    /// The model intents use when theirs doesn't name one (Ex. 'anthropic/claude-sonnet-5-5').
+    str intent_model: '';
+
+    /// Intents this Ai wrote: an `Intent` for each, with the code a model wrote and the sandbox it runs in.
+    obj intents: {};
+
+    /// Whether this Ai writes intents (has its model write one that isn't written for what it says now). With false,
+    /// it only runs what was written (Ex. written by `build_intents` when the document loaded, then shipped).
+    bool write: true;
+
+    /// The intents being written without running them now (`build_intents`), by where they're declared.
+    list building: [];
+
+    /// What each intent ran last, by where it's declared, so a call finds its code without a hash: its text and
+    /// attributes as seen, and its `Intent`.
+    memo: null;
+
+    #[type_ignore]
+    /// Adapters by name, for every Ai: a provider's `adapter` names one (or is an adapter object). Add your own by
+    /// name: `<Ai>.adapters.set('mine', new MyAdapter {} on <Ai>.adapters)`.
+    obj adapters: {
+        OpenAIChatAdapter openai_chat: {}
+        OpenAIResponsesAdapter openai: {}
+        HostAdapter host: {}
+        AnthropicAdapter anthropic: {}
+        MockAdapter mock: {}
+    }
+
+
+    /*****************************************************************************
+     * Providers.
+     *****************************************************************************/
+
+    /**
+     * Configure a provider: a model named 'name/model' goes to it. `config` (a map) holds what its adapter needs:
+     * `adapter` ('openai_chat' by default, or an adapter object), `url`, `key` (the name of a key the host gave with
+     * `secret(name, key, hosts)`, or null for none), `headers`, `options` (fields added to every request body),
+     * `timeout`, and `idle`. Returns the provider; one with the same name is replaced.
+     */
+    fn provider(name: str, config: unknown = null) -> obj {
+        if (name.len() < 1 || name.contains('/')) throw(<Ai>.failure('bad_request', `a provider's name can't be empty or have a '/' in it: '${name}'`));
+        self.providers.remove(name);
+        const provider = new {} on self.providers;
+        if (config != null) {
+            // as given (an adapter object stays an object)
+            const fields = typeof config == 'map' ? config : config.to_map();
+            for (const (key, value) in fields) provider.set(key, value);
+        }
+        provider.name = name;
+        if (provider.get('adapter') == null) provider.adapter = 'openai_chat';
+        self.providers.set(name, provider);
+        provider
+    }
+
+    /**
+     * The provider and the model (without the provider's name) for a model named 'provider/model'.
+     */
+    fn resolve(model: str) -> (obj, str) {
+        const at = model?.index_of('/') ?? -1;
+        if (at < 1) throw(<Ai>.failure('bad_request', `a model is named 'provider/model' (Ex. 'openai/gpt-5'), not '${model}'`));
+        const name = model.substring(0, at);
+        let provider = self.providers.get(name);
+        if (provider == null) {
+            // a provider everyone knows sets itself up the first time it's used (see known_providers)
+            const known = <Ai>.known_providers().get(name);
+            if (known == null) throw(<Ai>.failure('bad_request', `no provider named '${name}' (add it with provider('${name}', ..))`));
+            provider = self.provider(name, known);
+        }
+        (provider, model.substring(at + 1))
+    }
+
+    #[static]
+    /**
+     * Providers that set themselves up the first time a model names them, when this Ai has none by that name: each
+     * with its adapter, and the key of the same name (so `Http::secret('anthropic', key, ['api.anthropic.com'])` or
+     * the host's `secret('anthropic', ..)` is all `'anthropic/claude-sonnet-5-5'` needs). Configure one yourself
+     * (`provider(name, ..)`) to change it.
+     */
+    fn known_providers() -> map {
+        {
+            'anthropic': {'adapter': 'anthropic', 'key': 'anthropic'},
+            'openai': {'adapter': 'openai', 'key': 'openai'},
+        }
+    }
+
+    /**
+     * A provider's adapter: its `adapter` object, or the adapter by that name in `<Ai>.adapters`.
+     */
+    fn adapter(provider: obj) -> obj {
+        const adapter = provider.get('adapter');
+        if (typeof adapter == 'obj') return adapter;
+        const found = <Ai>.adapters.get(adapter);
+        if (found == null) throw(<Ai>.failure('bad_request', `no adapter named '${adapter}' (provider '${provider.name}')`));
+        found
+    }
+
+
+    /*****************************************************************************
+     * Calls.
+     *****************************************************************************/
+
+    /**
+     * Call a model and wait for its whole answer. `request` is an object (see README: model, system, messages, tools,
+     * max_tokens, ...), and `handlers` the objects with hooks and tools (or `<Ai>.hooks(..)`'s map). Returns the
+     * response: `text`, `message` (to add to the conversation), `tool_calls`, `stop`, and `usage`. It's streamed when
+     * there are #[ai-event] hooks, so they see the answer as it arrives. An error that says trying again can help is
+     * tried again (`retries`), then the request's `fallback` models are tried in order (see `attempts`). An error is
+     * thrown as a map: `kind`, `message`, `retry`, and `status` (a hook's refusal is the kind 'denied', with its
+     * `reason`). A request given as a map (Ex. JSON from a host) gives the response back as a map, and everything the
+     * call made is dropped when it returns.
+     */
+    async fn chat(request: unknown, handlers: unknown = null) -> unknown {
+        if (typeof request == 'map') {
+            using owned = <Ai>.owned(request);
+            return <Ai>.plain(await self.chat(owned, handlers));
+        }
+        const ctx = await self.attempts(request, <Ai>.hooks(handlers), request);
+        if (ctx.error != null) throw(ctx.error);
+        ctx.response
+    }
+
+    /**
+     * Call a model and read its answer as it arrives: returns the call, to read with `next(call)` (and stop early with
+     * `close(call)`). The before hooks have run, opening it is tried again and falls back like chat's, and an error
+     * opening it (or a refusal) is thrown like chat's. Once it's open, an error ends it.
+     */
+    async fn stream(request: obj, handlers: unknown = null) -> obj {
+        const ctx = await self.attempts(request, <Ai>.hooks(handlers), request, null, true);
+        if (ctx.error != null) throw(ctx.error);
+        ctx
+    }
+
+    /**
+     * The next event of a streamed call (`stream(..)`), once it arrives, or null once the call is over. Events are
+     * maps with a `type`: start, text, thinking, thinking_signature, tool_call_start, tool_call_args, tool_call, part
+     * (a whole part, Ex. a provider's own block), usage, and stop, whose `response` is the whole response. An error is thrown (after the error hooks ran), like chat's.
+     */
+    async fn next(call: obj) -> map {
+        const event = await self.read(call);
+        if (event?.get('type') == 'error') throw(event.get('error'));
+        event
+    }
+
+    /**
+     * Stop reading a streamed call early: the download stops, and the error hooks run with the kind 'cancelled' (the
+     * call didn't finish, so there's no response). Returns whether it was still going.
+     */
+    async fn close(call: obj) -> bool {
+        if (call.finished) return false;
+        await self.fail(call, <Ai>.failure('cancelled', 'the call was closed before it finished'));
+        true
+    }
+
+    /**
+     * The input tokens of a request: the adapter's count when it has one (Ex. a provider's counting endpoint), or else
+     * an estimate (`<Ai>.estimate`), so a hook can check a budget before a call. The request can be a map.
+     */
+    async fn count(request: unknown, handlers: unknown = null) -> int {
+        if (typeof request == 'map') {
+            using owned = <Ai>.owned(request);
+            return await self.count(owned, handlers);
+        }
+        using scratch = new {};
+        const hooks = <Ai>.hooks(handlers);
+        const ctx = new { hooks, request: <Ai>.copy_request(request, hooks, scratch), data: map(), state: map() } on scratch;
+        const (provider, model) = self.resolve(ctx.request.model);
+        ctx.provider = provider;
+        ctx.model = model;
+        const counted = await self.adapter(provider).count(ctx);
+        counted ?? <Ai>.estimate(ctx.request)
+    }
+
+
+    /*****************************************************************************
+     * Tools.
+     *****************************************************************************/
+
+    /**
+     * Run the tool calls in a response (chat's), with the hooks of the call it came from (or `handlers`): returns the
+     * tool message (role 'tool', a tool_result part per call) to add to the conversation after the response's
+     * message. Only the tools that call offered can run.
+     */
+    async fn run_tools(response: obj, handlers: unknown = null) -> obj {
+        const ctx = response.parent();
+        if (handlers != null) ctx.hooks = <Ai>.hooks(handlers);
+        await self.run_calls(ctx)
+    }
+
+    #[static]
+    /**
+     * The tools on an object (or a list of objects): its #[tool] functions, each as `<Ai>.tool(func)`.
+     */
+    fn tools(source: unknown) -> list {
+        const out = [];
+        const objects = typeof source == 'list' ? source : [source];
+        for (const object in objects) {
+            for (const func in object.funcs('tool')) out.push_back(<Ai>.tool(func));
+        }
+        out
+    }
+
+    #[static]
+    /**
+     * A tool from a function: a map with its `name`, `description`, and JSON `schema`, and the function (`fn`), which a
+     * tool call runs. The #[tool(..)] value (or `config`, a map or object) gives what the signature can't:
+     * `description`, `params` (each parameter's description, by name), and optionally `name` or a whole `schema`.
+     * The signature gives the parameters, their types, and which are required (the ones without a default).
+     */
+    fn tool(func: fn, config: unknown = null) -> map {
+        const info = config ?? func.attributes().get('tool');
+        let schema = info?.get('schema');
+        if (schema == null) {
+            const properties = map();
+            const required = [];
+            const docs = info?.get('params');
+            for (const param in func.params(true)) {
+                const name = param.get('name');
+                const prop = <Ai>.schema_of(param.get('type'));
+                const doc = docs?.get(name);
+                if (doc != null) {
+                    const unit = prop.get('description');
+                    prop.insert('description', unit == null ? doc : `${doc} (${unit})`);
+                }
+                properties.insert(name, prop);
+                if (!param.get('default')) required.push_back(name);
+            }
+            schema = {'type': 'object', 'properties': properties, 'required': required};
+        }
+        {'name': info?.get('name') ?? func.name(), 'description': info?.get('description') ?? '', 'schema': <Ai>.plain(schema), 'fn': func}
+    }
+
+    #[static]
+    /**
+     * The JSON schema for a Stof type (as `Fn::params` names it).
+     */
+    fn schema_of(type: str) -> map {
+        let t = type.trim();
+        if (t.ends_with('!')) t = t.substring(0, t.len() - 1).trim();
+        if (t.contains('|')) {
+            const options = [];
+            for (const option in t.split('|')) options.push_back(<Ai>.schema_of(option));
+            return {'anyOf': options};
+        }
+        if (t.starts_with('(')) return {'type': 'array'}; // a tuple
+        if (t == 'str') return {'type': 'string'};
+        if (t == 'bool') return {'type': 'boolean'};
+        if (t == 'int') return {'type': 'integer'};
+        if (t == 'float') return {'type': 'number'};
+        if (t == 'list' || t == 'set') return {'type': 'array'};
+        if (t == 'map' || t == 'obj') return {'type': 'object'};
+        if (t == 'ver') return {'type': 'string', 'description': 'a semantic version (Ex. 1.2.0)'};
+        if (t == 'null') return {'type': 'null'};
+        if (t == 'unknown') return map();
+        try {
+            const unit = (1).to_units(t);
+            if (unit.has_units()) return {'type': 'number', 'description': `in ${typename unit}`};
+        } catch {}
+        {'type': 'object', 'description': `a ${t}`}
+    }
+
+
+    /*****************************************************************************
+     * Agents.
+     *****************************************************************************/
+
+    /**
+     * Run an agent: call the model, run the tools it asks for, send the results back, and repeat until it stops asking
+     * or a limit is reached. `request` is a chat request with `limits` (`turns`, `tool_calls`, `time`), and `handlers`
+     * the objects with its tools and hooks, collected once for the whole run. Returns the run (made on the request):
+     * `text` (the last answer), `messages` (the whole conversation, to store or continue), `usage` (totals), `turns`,
+     * `tool_calls`, `stop`, and `error`. `stop` is 'end' (the model is done), 'max_tokens' or 'filter' (its last
+     * answer was cut), 'turns', 'tool_calls', or 'time' (a limit), 'denied' (a hook refused a call), 'cancelled' (a
+     * hook set `ctx.run.cancel`), or 'error'. Each turn is tried again and falls back like chat's, and once a model
+     * answers, the turns after start with it (`run.model`). A run that stopped can go on: call agent again with
+     * `run.messages`. A request given as a map (Ex. JSON from a host) gives the run back as a map, and everything the
+     * run made is dropped when it returns.
+     */
+    async fn agent(request: unknown, handlers: unknown = null) -> unknown {
+        if (typeof request == 'map') {
+            using owned = <Ai>.owned(request);
+            return <Ai>.plain(await self.agent(owned, handlers));
+        }
+        const hooks = <Ai>.hooks(handlers);
+        const limits = request.get('limits');
+        const max_turns = limits?.get('turns') ?? self.turns;
+        const max_calls = limits?.get('tool_calls') ?? self.tool_calls;
+        const max_time = limits?.get('time');
+        const run = new {
+            messages: <Ai>.items(request.get('messages')),
+            text: '',
+            usage: <Ai>.usage(),
+            turns: 0,
+            tool_calls: 0,
+            stop: null,
+            error: null,
+            cancel: false,
+            data: map(),
+            started: Time::now(),
+            model: request.get('model'),
+        } on request;
+
+        let ctx = null;
+        loop {
+            if (run.cancel) { run.stop = 'cancelled'; break; }
+            if (run.turns >= max_turns) { run.stop = 'turns'; break; }
+            if (max_time != null && Time::now() - run.started >= max_time) { run.stop = 'time'; break; }
+
+            run.turns += 1;
+            ctx = await self.attempts(request, hooks, run, run);
+            if (ctx.error != null) {
+                run.error = ctx.error;
+                const kind = ctx.error.get('kind');
+                run.stop = kind == 'denied' || kind == 'cancelled' ? kind : 'error';
+                break;
+            }
+
+            run.model = ctx.tried; // the model that answered: the next turns start with it
+            const response = ctx.response;
+            <Ai>.add_usage(run.usage, response.usage);
+            run.messages.push_back(response.message);
+            run.text = response.text;
+            const calls = response.tool_calls;
+            if (calls.len() < 1) {
+                run.stop = response.stop == 'tool_use' ? 'end' : response.stop;
+                break;
+            }
+            if (run.tool_calls + calls.len() > max_calls) {
+                // the conversation needs a result for each call: refusals, so the run can go on later
+                const message = new { role: 'tool', content: [] } on ctx;
+                for (const call in calls) message.content.push_back(new { type: 'tool_result', id: call.id, name: call.name, args: call.args, content: 'the run reached its tool call limit before this tool ran', error: true } on message);
+                run.messages.push_back(message);
+                run.stop = 'tool_calls';
+                break;
+            }
+            run.tool_calls += calls.len();
+            run.messages.push_back(await self.run_calls(ctx));
+        }
+        if (ctx != null) await <Ai>.event(ctx, {'type': 'finish', 'stop': run.stop, 'run': run});
+        run
+    }
+
+
+    /*****************************************************************************
+     * Intents.
+     *****************************************************************************/
+
+    /**
+     * Run an intent: an Ai is an intent executor. Stof calls this for a function declared by what it should do
+     * (`intent fn greet(name: str) -> str { 'a greeting for the name' }`) when this Ai is the document's executor
+     * (`#[intents] Ai writer: {}`) or the intent's own (`#[ai(self.writer)]`), with the function, its text (worked
+     * out on this call), and its arguments.
+     *
+     * By default, a model writes the function in Stof the first time it's called: in a sandbox (sealed and confined:
+     * only what the intent grants), checked by its examples and checks, which must pass. Every call after runs what it
+     * wrote, with no model, until the intent changes (its text, signature, or attributes): then it's written again.
+     * With `#[each]`, a model does it on every call instead, and its answer is the result.
+     *
+     * An intent's attributes: `#[each]`, `#[examples([([args], result), ..])]`, `#[checks(fn or list)]` (functions
+     * given the written function, which throw when it's wrong), `#[reads(obj or list)]` and `#[calls(fn or list)]`
+     * (what its code may use, as `self.<name>`), `#[libs([..])]`, `#[hosts([..])]`, `#[time(2s)]`, `#[model('..')]`,
+     * `#[skills([..])]`, `#[tools(obj or list)]` (tools for its model), `#[handlers(obj or list)]` (hooks for its
+     * model's calls, Ex. a meter), `#[turns(12)]`, and `#[intent_with(obj)]` (defaults for any of these, from an
+     * object's fields, Ex. one of a type that has your house defaults).
+     */
+    fn intent(func: fn, text: str, args: list = []) -> unknown {
+        const spec = <Ai>.intent_spec(func);
+        let result = null;
+        if (spec.get('each')) {
+            result = await self.ask_intent(func, text, spec, args);
+        } else {
+            const work = await self.written(func, text, spec);
+            if (!self.building.contains(<Ai>.intent_at(func))) result = await work.call(args);
+        }
+        result
+    }
+
+    /**
+     * Write every intent this Ai runs that isn't written yet (in an object and the objects in it, or the whole
+     * document), without running them. Not `#[each]` ones: they have nothing to write. Call it from a #[load] function
+     * to have them written when the document loads, before anything calls them (Ex. in CI, then ship the document with
+     * what was written, to an Ai with `write: false`). Their text is worked out with null arguments. Returns how many
+     * it wrote.
+     */
+    fn build_intents(within: obj = null) -> int {
+        let wrote = 0;
+        for (const func in funcs(attributes = 'intent')) {
+            if (intent_executor(func) != self || <Ai>.intent_spec(func).get('each')) continue;
+            if (within != null && func.obj() != within && !within.is_parent(func.obj())) continue;
+            const at = <Ai>.intent_at(func);
+            const before = self.memo?.get(at)?.get('work');
+            const args = [];
+            for (const param in func.params()) args.push_back(null);
+            self.building.push_back(at);   // written, not run (see intent)
+            try {
+                await func.call_expanded(args);
+            } catch (e) {
+                self.building.remove(self.building.index_of(at));
+                throw(e);
+            }
+            self.building.remove(self.building.index_of(at));
+            if (self.memo.get(at).get('work') != before) wrote += 1;
+        }
+        wrote
+    }
+
+    /**
+     * Check what this Ai wrote for its intents (in an object and the objects in it, or the whole document) against
+     * their examples and checks again (Ex. from a #[test]: `stof test` then checks what was written). Throws listing
+     * the ones that fail; returns how many it checked.
+     */
+    fn check_intents(within: obj = null) -> int {
+        const failures = [];
+        let checked = 0;
+        const prefix = within == null ? '' : within.path() + '.';
+        for (const work in self.intents.children()) {
+            if (!work.accepted || work.code == null || !work.at.starts_with(prefix)) continue;
+            checked += 1;
+            const failed = await work.check(work.code.get(work.name));
+            if (failed != null) failures.push_back(`${work.at}: ${failed}`);
+        }
+        if (failures.len() > 0) throw(<Ai>.failure('intent', `intents fail their checks:\n${failures.join('\n')}`));
+        checked
+    }
+
+    /**
+     * The code a model wrote for an intent, as it last ran (null until it's written).
+     */
+    fn intent_source(func: fn) -> str {
+        const work = self.memo?.get(<Ai>.intent_at(func))?.get('work');
+        work != null && work.exists() ? work.source : null
+    }
+
+    /**
+     * Forget what models wrote for an intent: the next call writes it again (Ex. after a check it uses changed:
+     * checks are named, not hashed, in its key). Returns whether there was anything.
+     */
+    fn forget_intent(func: fn) -> bool {
+        const at = <Ai>.intent_at(func);
+        let forgot = false;
+        for (const work in self.intents.children()) {
+            if (work.at == at) {
+                drop(work);
+                forgot = true;
+            }
+        }
+        self.memo?.remove(at);
+        forgot
+    }
+
+
+    /*****************************************************************************
+     * Hooks.
+     *****************************************************************************/
+
+    #[static]
+    /**
+     * Collect the hooks and tools on handler objects (an object, a list of them, or null), once: their #[ai-before],
+     * #[ai-after], #[ai-error], #[ai-event], #[ai-approve], and #[ai-result] functions, in the order they're written,
+     * and their #[tool] functions as tools. Returns a map (before, after, error, event, approve, result, tools) that
+     * every call takes in place of the objects, so a caller making many calls collects them once. A map is returned
+     * as it is. An object's type's functions count too (and its type's type's), running with the object as self, so
+     * instances of a type can be handlers; an object's own function replaces its type's with the same name.
+     */
+    fn hooks(handlers: unknown = null) -> map {
+        if (typeof handlers == 'map') return handlers;
+        const hooks = {'before': [], 'after': [], 'error': [], 'event': [], 'approve': [], 'result': [], 'tools': []};
+        const objects = typeof handlers == 'list' ? handlers : [handlers];
+        for (const handler in objects) {
+            if (handler == null) continue;
+            if (typeof handler != 'obj') throw(<Ai>.failure('bad_request', `handlers are objects (or a list of them), not a ${typeof handler}`));
+            // its own functions, then its type's (and their types'), the way `handler.name()` finds one: a type's
+            // function runs with the handler as self, so instances of a type can be handlers
+            const seen = set();
+            let from = handler;
+            while (from != null) {
+                for (const func in from.funcs()) {
+                    if (seen.contains(func.name())) continue;
+                    seen.insert(func.name());
+                    for (const (name, value) in func.attributes()) {
+                        if (name == 'tool') {
+                            const tool = <Ai>.tool(func);
+                            if (from != handler) tool.insert('on', handler);
+                            hooks.get('tools').push_back(tool);
+                        } else if (name.starts_with('ai-')) {
+                            const list = hooks.get(name.substring(3));
+                            if (list == null) throw(<Ai>.failure('bad_request', `unknown hook #[${name}] on ${func.name()}: one of #[ai-before], #[ai-after], #[ai-error], #[ai-event], #[ai-approve], #[ai-result]`));
+                            list.push_back(from == handler ? func : (func, handler));
+                        }
+                    }
+                }
+                from = from.prototype();
+            }
+        }
+        hooks
+    }
+
+
+    /*****************************************************************************
+     * Values.
+     *****************************************************************************/
+
+    #[static]
+    /**
+     * An error as a map: its `kind` (auth, rate_limit, quota, overloaded, bad_request, too_long, server, network,
+     * denied, cancelled, or hook), `message`, whether trying again (or another provider) can help (`retry`), and the
+     * HTTP `status` when there was one.
+     */
+    fn failure(kind: str, message: str, retry: bool = false, status?: int) -> map {
+        {'kind': kind, 'message': message, 'retry': retry, 'status': status}
+    }
+
+    #[static]
+    /**
+     * An error from an HTTP status alone: auth (401, 403), rate_limit (429), network (408), too_long (413),
+     * overloaded (503, 529), server (5xx), else bad_request.
+     */
+    fn status_failure(status: int, message: str) -> map {
+        const text = message == null || message == '' ? `HTTP ${status}` : message;
+        if (status == 401 || status == 403) return <Ai>.failure('auth', text);
+        if (status == 429) return <Ai>.failure('rate_limit', text, true);
+        if (status == 408) return <Ai>.failure('network', text, true);
+        if (status == 413) return <Ai>.failure('too_long', text);
+        if (status == 503 || status == 529) return <Ai>.failure('overloaded', text, true);
+        if (status >= 500) return <Ai>.failure('server', text, true);
+        <Ai>.failure('bad_request', text)
+    }
+
+    #[static]
+    /**
+     * Usage with every count (input, output, cache_read, cache_write, reasoning), 0 for any it doesn't have.
+     */
+    fn usage(usage: unknown = null) -> map {
+        const out = {'input': 0, 'output': 0, 'cache_read': 0, 'cache_write': 0, 'reasoning': 0};
+        if (usage != null) {
+            for (const (key, value) in <Ai>.plain_fields(usage)) out.insert(key, value ?? 0);
+        }
+        out
+    }
+
+    #[static]
+    /**
+     * Add usage into a total.
+     */
+    fn add_usage(total: map, usage: map) {
+        for (const (key, value) in usage) total.insert(key, (total.get(key) ?? 0) + (value ?? 0));
+    }
+
+    #[static]
+    /**
+     * About how many tokens a request's text is: 4 characters a token (rounded up), from its system prompt,
+     * messages, and tools.
+     */
+    fn estimate(request: obj) -> int {
+        let chars = <Ai>.text_of(request.get('system')).char_len();
+        for (const message in request.get('messages') ?? []) chars += <Ai>.text_of(message.get('content')).char_len();
+        for (const tool in request.get('tools') ?? []) chars += <Ai>.json({'name': tool.get('name'), 'description': tool.get('description'), 'schema': tool.get('schema')}).char_len();
+        Num::ceil(chars / 4.0) as int
+    }
+
+    #[static]
+    /**
+     * A value as the text a model sees: a string as it is, null as nothing, content parts as their text, anything
+     * else as JSON.
+     */
+    fn text_of(value: unknown) -> str {
+        if (value == null) return '';
+        if (typeof value == 'str') return value;
+        if (typeof value == 'list') {
+            const texts = [];
+            for (const part in value) {
+                if (typeof part == 'str') texts.push_back(part);
+                else if (typeof part == 'map' || typeof part == 'obj') {
+                    const text = part.get('text') ?? part.get('content');
+                    if (text != null) texts.push_back(<Ai>.text_of(text));
+                }
+            }
+            return texts.join('');
+        }
+        <Ai>.json(value)
+    }
+
+    #[static]
+    /**
+     * A tool's result (or a refusal) as the text a model sees: a string as it is, null as nothing, anything else as
+     * JSON.
+     */
+    fn result_text(value: unknown) -> str {
+        if (value == null) return '';
+        if (typeof value == 'str') return value;
+        <Ai>.json(value)
+    }
+
+    #[static]
+    /**
+     * A value with objects turned into maps, all the way down (functions are left out): data to send or keep, with
+     * nothing that depends on an object staying around.
+     */
+    fn plain(value: unknown) -> unknown {
+        const type = typeof value;
+        if (type == 'obj') {
+            const out = map();
+            for (const (key, field) in value.fields()) {
+                if (typeof field != 'fn') out.insert(key, <Ai>.plain(field));
+            }
+            return out;
+        }
+        if (type == 'map') {
+            const out = map();
+            for (const (key, item) in value) {
+                if (typeof item != 'fn') out.insert(key, <Ai>.plain(item));
+            }
+            return out;
+        }
+        if (type == 'list' || type == 'set' || type == 'tup') {
+            const out = [];
+            for (const item in value) out.push_back(<Ai>.plain(item));
+            return out;
+        }
+        if (type == 'fn') return null;
+        value
+    }
+
+    #[static]
+    /**
+     * An object's or map's fields as a plain map (an empty map for null).
+     */
+    fn plain_fields(value: unknown) -> map {
+        if (value == null) return map();
+        <Ai>.plain(value)
+    }
+
+    #[static]
+    /**
+     * A value as JSON text (objects and maps as JSON objects, lists as arrays).
+     */
+    fn json(value: unknown) -> str {
+        using wrapper = Obj::from_map({'v': <Ai>.whole(<Ai>.plain(value))});
+        const text = stringify('json', wrapper);
+        text.substring(5, text.len() - 1)
+    }
+
+    #[static]
+    /**
+     * A plain value with its whole floats as integers, all the way down: JSON has one kind of number, and APIs read a
+     * whole number as an integer (Ex. a JavaScript host's `max_tokens: 100` arrives as the float 100.0, which an API
+     * that wants an integer refuses as "100.0").
+     */
+    fn whole(value: unknown) -> unknown {
+        const type = typeof value;
+        if (type == 'float') return value == Num::floor(value) && Num::abs(value) < 9007199254740992 ? value as int : value;
+        if (type == 'map') {
+            const out = map();
+            for (const (key, item) in value) out.insert(key, <Ai>.whole(item));
+            return out;
+        }
+        if (type == 'list') {
+            const out = [];
+            for (const item in value) out.push_back(<Ai>.whole(item));
+            return out;
+        }
+        value
+    }
+
+    #[static]
+    /**
+     * JSON text as a plain value (objects as maps), or null when it isn't a JSON object.
+     */
+    fn parse_json(text: str) -> map {
+        if (text == null || text.trim() == '') return map();
+        if (!text.trim().starts_with('{')) return null;
+        using parsed = new {};
+        try {
+            parse(text, parsed, 'json');
+        } catch {
+            return null;
+        }
+        <Ai>.plain(parsed)
+    }
+
+    #[static]
+    /**
+     * A new list with a list's items (the same items: `copy` would copy the objects in it). Empty for null.
+     */
+    fn items(list: list = null) -> list {
+        const out = [];
+        for (const item in list ?? []) out.push_back(item);
+        out
+    }
+
+    #[static]
+    /**
+     * The reason something failed, for a model or a person: the error's message (a thrown string is its own
+     * message), without the note that it came from an awaited process.
+     */
+    fn reason(message: str) -> str {
+        let text = message;
+        while (text.starts_with('awaited process failed: ')) text = text.substring(24);
+        text
+    }
+
+
+    /*****************************************************************************
+     * Internal.
+     *****************************************************************************/
+
+    /**
+     * One model call, to its end (or, with `pull`, until it's open, for `next` to read), tried again and falling back:
+     *
+     * - An error that says trying again can help (`retry`: rate limits, overloads, server and network errors) is
+     *   tried again, up to `retries` times (the request's, or this Ai's), after a wait (`delay`).
+     * - Then the next model in the request's `fallback` list is tried, the same way. A model that refused the key or
+     *   the size (auth, quota, too_long) moves on at once. A bad request, a refusal, a cancel, or a failing hook ends
+     *   it (another model wouldn't change them).
+     * - Once an event has reached an event hook, an error ends it: a retry would repeat what was already seen.
+     *
+     * Each try is a whole call, hooks and all: its before hooks, then its after or error hooks (so what a hook holds
+     * for a try is settled or released), and the event hooks get a 'retry' event before the wait. `ctx.attempt` is
+     * the try (from 0), `ctx.attempts` the errors before it (each with its `model`), and `ctx.tried` the model. A
+     * failed try is dropped, so the call returned is the last one.
+     */
+    async fn attempts(request: obj, hooks: map, parent: obj, run?: obj, pull: bool = false) -> obj {
+        const models = [run?.model ?? request.get('model')];
+        for (const model in request.get('fallback') ?? []) {
+            if (!models.contains(model)) models.push_back(model);
+        }
+        const retries = request.get('retries') ?? self.retries;
+        const errors = [];
+        let ctx = null;
+        for (const model in models) {
+            let tries = 0;
+            loop {
+                if (ctx != null) drop(ctx); // the try before: its hooks ran, and its error is in `errors`
+                ctx = await self.begin(request, hooks, parent, run, model, errors);
+                if (ctx.error == null && run != null && errors.len() < 1) await <Ai>.event(ctx, {'type': 'turn', 'turn': run.turns, 'model': ctx.request.model});
+                if (ctx.error == null) await self.open(ctx, pull || hooks.get('event').len() > 0);
+                if (ctx.error == null && !pull) {
+                    loop {
+                        if ((await self.read(ctx)) == null) break;
+                    }
+                } else if (ctx.error == null && ctx.queue.len() > 0 && ctx.queue[0].get('type') == 'error') {
+                    await self.read(ctx); // an answer that's already an error (Ex. from send) didn't open
+                }
+                if (ctx.error == null) return ctx;
+
+                const error = ctx.error;
+                const kind = error.get('kind');
+                if (kind == 'denied' || kind == 'cancelled' || kind == 'hook' || kind == 'bad_request' || ctx.events > 0) return ctx;
+                const record = copy(error);
+                record.insert('model', model);
+                errors.push_back(record);
+                if (!error.get('retry') || tries >= retries) break;
+                const wait = self.delay(tries, error);
+                await <Ai>.event(ctx, {'type': 'retry', 'error': record, 'attempt': errors.len(), 'model': model, 'wait': wait});
+                sleep(wait);
+                tries += 1;
+            }
+        }
+        ctx // every model failed: the last error
+    }
+
+    /**
+     * The wait before retry number `tries` (from 0): what the server asked for (`retry_after`, in seconds), or else
+     * `retry_delay` doubled for each retry before it, with jitter (a random 50% to 100% of it, so many callers don't
+     * try again at the same moment); never more than `max_delay`.
+     */
+    fn delay(tries: int, error: map) -> ms {
+        const after = error.get('retry_after');
+        let wait = self.retry_delay;
+        if (after != null) {
+            wait = (after * 1s) as ms;
+        } else {
+            for (let i = 0; i < tries; i++) wait *= 2;
+            if (wait > self.max_delay) wait = self.max_delay;
+            wait = (wait * random(0.5, 1)) as ms;
+        }
+        if (wait > self.max_delay) wait = self.max_delay;
+        wait
+    }
+
+    /**
+     * Start a call: the request it sends (a copy the before hooks can change), the provider and model, then the before
+     * hooks. A hook that refuses (returns anything but null) or throws ends it with an error, and the error hooks run,
+     * so whatever the hooks before it held (Ex. a reservation) is released.
+     */
+    async fn begin(request: obj, hooks: map, parent: obj, run?: obj, model?: str, previous?: list) -> obj {
+        const ctx = new {
+            hooks,
+            run,
+            tried: model ?? request.get('model'),
+            attempt: previous?.len() ?? 0,
+            attempts: previous ?? [],
+            events: 0,
+            data: map(),
+            response: null,
+            error: null,
+            finished: false,
+            ended: false,
+            queue: [],
+            state: map(),
+            http: null,
+            source: null,
+            acc: null,
+        } on parent;
+        ctx.request = <Ai>.copy_request(request, hooks, ctx, run?.messages);
+        ctx.request.model = ctx.tried;
+        const (provider, name) = self.resolve(ctx.request.model);
+        ctx.provider = provider;
+        ctx.model = name;
+
+        for (const hook in hooks.get('before')) {
+            let refusal = null;
+            try {
+                refusal = await <Ai>.run_hook(hook, [ctx]);
+            } catch (e, message) {
+                await self.fail(ctx, <Ai>.failure('hook', `a before hook failed: ${<Ai>.reason(message)}`));
+                return ctx;
+            }
+            if (refusal != null) {
+                const error = <Ai>.failure('denied', typeof refusal == 'str' ? refusal : 'a hook refused the call');
+                error.insert('reason', refusal);
+                await self.fail(ctx, error);
+                return ctx;
+            }
+        }
+
+        // a hook can send the call elsewhere (Ex. a router picking the model)
+        const (routed, routed_model) = self.resolve(ctx.request.model);
+        ctx.provider = routed;
+        ctx.model = routed_model;
+        ctx
+    }
+
+    /**
+     * Send a call: streamed (read with `read`) or whole (its events queued). An adapter whose `send` answers gives the
+     * call's events itself: all of them (a list), or true when it streams them (then `read` asks its `next` for more,
+     * and the first are read here, so an error that's the first thing it gives fails the opening). Otherwise the
+     * request goes over Http.
+     */
+    async fn open(ctx: obj, stream: bool) {
+        const adapter = self.adapter(ctx.provider);
+        ctx.acc = {'id': null, 'model': null, 'parts': [], 'kind': null, 'buffer': [], 'signature': null, 'phase': null, 'usage': null, 'stop': null};
+        let sent = null;
+        try {
+            sent = await adapter.send(ctx, stream);
+        } catch (e, message) {
+            return await self.fail(ctx, typeof e == 'map' ? e : <Ai>.failure('server', <Ai>.reason(message)));
+        }
+        if (sent == true) {
+            ctx.source = adapter;
+            await self.pull(ctx);
+            return;
+        }
+        if (sent != null) {
+            for (const event in sent) ctx.queue.push_back(event);
+            ctx.ended = true;
+            return;
+        }
+
+        const req = adapter.request(ctx, stream);
+        const timeout = ctx.request.timeout ?? ctx.provider.get('timeout');
+        if (stream) {
+            const idle = ctx.request.idle ?? ctx.provider.get('idle');
+            const resp = await Http::stream(req.get('url'), req.get('method') ?? 'post', req.get('body'), req.get('headers'), timeout = timeout, bearer = req.get('bearer'), idle = idle);
+            if (resp.get('error') != null) return await self.fail(ctx, <Ai>.failure('network', resp.get('error'), true));
+            if (!resp.get('ok')) {
+                const body = await <Ai>.read_body(resp);
+                return await self.fail(ctx, <Ai>.status_error(adapter, resp, body));
+            }
+            ctx.http = resp;
+        } else {
+            const resp = await Http::fetch(req.get('url'), req.get('method') ?? 'post', req.get('body'), req.get('headers'), timeout = timeout, bearer = req.get('bearer'));
+            if (resp.get('error') != null) return await self.fail(ctx, <Ai>.failure('network', resp.get('error'), true));
+            const body = Http::text(resp);
+            if (!resp.get('ok')) return await self.fail(ctx, <Ai>.status_error(adapter, resp, body));
+            for (const event in adapter.response(ctx, body)) ctx.queue.push_back(event);
+            ctx.ended = true;
+        }
+    }
+
+    /**
+     * The next event of a call (an error is an event too), or null once it's over. Reads the stream as needed.
+     */
+    async fn read(ctx: obj) -> map {
+        loop {
+            if (ctx.finished) return null;
+            if (ctx.run?.cancel == true) {
+                await self.fail(ctx, <Ai>.failure('cancelled', 'the run was cancelled'));
+                return null;
+            }
+            if (ctx.queue.len() > 0) return await self.absorb(ctx, ctx.queue.pop_front());
+            if (ctx.ended) {
+                // an adapter must end a call with a stop or an error; this one didn't
+                ctx.queue.push_back({'type': 'error', 'error': <Ai>.failure('network', 'the response ended before the model finished', true)});
+                continue;
+            }
+            if (ctx.source != null) {
+                await self.pull(ctx);
+                continue;
+            }
+            let sse = null;
+            try {
+                sse = await Http::next(ctx.http, 'sse');
+            } catch (e, message) {
+                ctx.queue.push_back({'type': 'error', 'error': <Ai>.failure('network', <Ai>.reason(message), true)});
+                continue;
+            }
+            if (sse == null) ctx.ended = true;
+            for (const event in self.adapter(ctx.provider).event(ctx, sse)) ctx.queue.push_back(event);
+        }
+    }
+
+    /**
+     * Queue the next events from an adapter that streams them itself (its `next`): null means it's done, and an
+     * error it throws is an error event.
+     */
+    async fn pull(ctx: obj) {
+        let events = null;
+        try {
+            events = await ctx.source.next(ctx);
+        } catch (e, message) {
+            ctx.queue.push_back({'type': 'error', 'error': typeof e == 'map' ? e : <Ai>.failure('server', <Ai>.reason(message))});
+            return;
+        }
+        if (events == null) {
+            ctx.ended = true;
+            return;
+        }
+        if (typeof events == 'map') events = [events];
+        for (const event in events) ctx.queue.push_back(event);
+    }
+
+    /**
+     * Take in one event: add it to the response being built, run the hooks it calls for, and give it back. The stop
+     * event finishes the call (the after hooks run, then it carries the response); an error event fails it.
+     */
+    async fn absorb(ctx: obj, event: map) -> map {
+        const type = event.get('type');
+        const acc = ctx.acc;
+        if (type != 'error' && ctx.hooks.get('event').len() > 0) ctx.events += 1; // seen: too late to try again
+        if (type == 'start') {
+            acc.insert('id', event.get('id'));
+            acc.insert('model', event.get('model'));
+        } else if (type == 'text' || type == 'thinking') {
+            if (acc.get('kind') != type || acc.get('phase') != event.get('phase')) <Ai>.flush(acc);
+            acc.insert('kind', type);
+            acc.insert('phase', event.get('phase')); // a message's phase (Ex. OpenAI's commentary or final_answer)
+            acc.get('buffer').push_back(event.get('text'));
+        } else if (type == 'thinking_signature') {
+            acc.insert('signature', event.get('signature')); // the thinking being collected
+        } else if (type == 'part') {
+            <Ai>.flush(acc);
+            acc.get('parts').push_back(event.get('part'));
+        } else if (type == 'tool_call') {
+            <Ai>.flush(acc);
+            const part = {'type': 'tool_call', 'id': event.get('id'), 'name': event.get('name'), 'args': event.get('args')};
+            if (event.get('args') == null) part.insert('invalid', event.get('text') ?? '');
+            if (event.get('item_id') != null) part.insert('item_id', event.get('item_id')); // the provider's id for it
+            acc.get('parts').push_back(part);
+        } else if (type == 'usage') {
+            acc.insert('usage', event.get('usage'));
+        } else if (type == 'error') {
+            await self.fail(ctx, event.get('error'));
+            await <Ai>.event(ctx, event);
+            return event;
+        } else if (type == 'stop') {
+            acc.insert('stop', event.get('stop'));
+            ctx.finished = true;
+            <Ai>.end_stream(ctx);
+            event.insert('response', self.respond(ctx));
+            await <Ai>.run_hooks(ctx.hooks.get('after'), ctx);
+        }
+        await <Ai>.event(ctx, event);
+        event
+    }
+
+    /**
+     * Build a finished call's response from what it collected.
+     */
+    fn respond(ctx: obj) -> obj {
+        const acc = ctx.acc;
+        <Ai>.flush(acc);
+        const response = new {
+            id: acc.get('id'),
+            model: acc.get('model') ?? ctx.model,
+            provider: ctx.provider.name,
+            stop: acc.get('stop') ?? 'end',
+            usage: <Ai>.usage(acc.get('usage')),
+        } on ctx;
+        const message = new { role: 'assistant', content: [] } on response;
+        const texts = [];
+        const calls = [];
+        for (const fields in acc.get('parts')) {
+            const part = new {} on message;
+            for (const (key, value) in fields) part.set(key, value);
+            message.content.push_back(part);
+            if (fields.get('type') == 'text') texts.push_back(fields.get('text'));
+            if (fields.get('type') == 'tool_call') calls.push_back(part);
+        }
+        response.message = message;
+        response.text = texts.join('');
+        response.tool_calls = calls;
+        ctx.response = response;
+        response
+    }
+
+    /**
+     * Fail a call (once): its error, its stream closed, and the error hooks.
+     */
+    async fn fail(ctx: obj, error: map) {
+        if (ctx.error != null) return;
+        ctx.error = error;
+        ctx.finished = true;
+        <Ai>.end_stream(ctx);
+        await <Ai>.run_hooks(ctx.hooks.get('error'), ctx);
+    }
+
+    /**
+     * Run a call's tool calls (at the same time, unless the request's `parallel` is false), each through the approve
+     * and result hooks. Returns the tool message, made on the call.
+     */
+    async fn run_calls(ctx: obj) -> obj {
+        const message = new { role: 'tool', content: [] } on ctx;
+        const running = [];
+        for (const call in ctx.response.tool_calls) {
+            const part = new { type: 'tool_result', id: call.id, name: call.name, args: call.args, content: '', error: false } on message;
+            if (call.get('invalid') != null) {
+                part.error = true;
+                part.content = `the arguments weren't valid JSON: ${call.get('invalid')}`;
+            }
+            message.content.push_back(part);
+            const done = self.run_call(ctx, part); // an async function: each call runs in its own process
+            if (ctx.request.parallel == false) await done; // one at a time (a promise is awaited once)
+            else running.push_back(done);
+        }
+        await running;
+        message
+    }
+
+    /**
+     * Run one tool call: the approve hooks (any can refuse: the refusal goes to the model as an error result), the
+     * tool's function (awaited when it's async), then the result hooks. A thrown error, a bad argument, or an unknown
+     * tool is an error result the model sees, never the end of the run.
+     */
+    async fn run_call(ctx: obj, call: obj) {
+        await <Ai>.event(ctx, {'type': 'tool_start', 'call': call});
+        const started = Time::now();
+        try {
+            const tool = <Ai>.find_tool(ctx.request.tools, call.name);
+            if (call.error) {
+                // arguments that weren't JSON
+            } else if (ctx.run?.cancel == true) {
+                call.error = true;
+                call.content = 'the run was cancelled before this tool ran';
+            } else if (tool == null) {
+                call.error = true;
+                call.content = `there's no tool named '${call.name}'`;
+            } else {
+                let refusal = null;
+                for (const hook in ctx.hooks.get('approve')) {
+                    refusal = await <Ai>.run_hook(hook, [ctx, call]);
+                    if (refusal != null) break;
+                }
+                if (refusal != null) {
+                    call.error = true;
+                    call.refused = true;
+                    call.content = self.cap(<Ai>.result_text(refusal));
+                } else {
+                    call.content = self.cap(<Ai>.result_text(await <Ai>.invoke(tool, call.args)));
+                }
+            }
+        } catch (e, message) {
+            call.error = true;
+            call.content = self.cap(<Ai>.reason(message));
+        }
+        call.time = Time::now() - started;
+        for (const hook in ctx.hooks.get('result')) await <Ai>.run_hook(hook, [ctx, call]);
+        await <Ai>.event(ctx, {'type': 'tool_end', 'call': call});
+    }
+
+    /**
+     * A tool result cut to `max_result` characters, with a note saying so.
+     */
+    fn cap(text: str) -> str {
+        const length = text.char_len();
+        if (length <= self.max_result) return text;
+        text.char_substring(0, self.max_result) + `\n[cut: ${length - self.max_result} more characters]`
+    }
+
+    #[static]
+    /**
+     * Call a tool's function with arguments by name: positional up to the last one given (Stof casts each to its
+     * parameter's type). A required parameter left out is an error; an optional one left out before one that's given
+     * is null. An async function's result is a promise to await. An MCP server's tool (`mcp`) runs on its server
+     * (a promise too).
+     */
+    fn invoke(tool: map, args: unknown) -> unknown {
+        const server = tool.get('mcp');
+        if (server != null) return server.run(tool, args);
+        const skills = tool.get('skills');
+        if (skills != null) return <Ai>.read_skill(skills, args);
+        const func = tool.get('fn');
+        if (func == null) throw(`the tool '${tool.get('name')}' has no function to run here`);
+        if (typeof args != 'map') throw(`the arguments must be an object, not a ${typeof args}`);
+        const params = func.params(true);
+        let through = -1;
+        for (const param in params) {
+            if (args.get(param.get('name')) != null) through = index;
+        }
+        const values = [];
+        for (const param in params) {
+            const value = args.get(param.get('name'));
+            if (value == null && !param.get('default')) throw(`missing the argument '${param.get('name')}'`);
+            if (index <= through) values.push_back(value);
+        }
+        const on = tool.get('on');   // a type's function, for an instance (see hooks)
+        let result = null;           // a function that returns nothing gives null here
+        if (on == null) result = func.call_expanded(values);
+        else result = func.call_expanded_on(on, values);
+        result
+    }
+
+    #[static]
+    /**
+     * The tool with a name in a list of tools.
+     */
+    fn find_tool(tools: list, name: str) -> map {
+        for (const tool in tools) {
+            if (tool.get('name') == name) return tool;
+        }
+        null
+    }
+
+    #[static]
+    /**
+     * A request given as a map (Ex. JSON from a host), as an object to call with (drop it after: it holds what the
+     * call makes).
+     */
+    fn owned(request: map) -> obj {
+        const owned = new {};
+        for (const (key, value) in request) owned.set(key, value);
+        owned
+    }
+
+    #[static]
+    /**
+     * The request a call sends: the caller's fields (read with `get`), with its own tools list (the request's and the
+     * handlers'), options, and messages list (an agent's run messages), so hooks change this call only.
+     */
+    fn copy_request(request: obj, hooks: map, on: obj, messages?: list) -> obj {
+        const tools = <Ai>.items(request.get('tools'));
+        for (const tool in hooks.get('tools')) tools.push_back(tool);
+        let system = request.get('system');
+        const skills = <Ai>.items(request.get('skills'));
+        if (skills.len() > 0) {
+            system = <Ai>.skills_prompt(system, skills);
+            if (skills.any((skill: unknown): bool => skill.get('inline') != true)) tools.push_back(<Ai>.skills_tool(skills));
+        }
+        new {
+            model: request.get('model'),
+            system,
+            messages: messages ?? request.get('messages') ?? [],
+            tools,
+            tool_choice: request.get('tool_choice'),
+            max_tokens: request.get('max_tokens'),
+            temperature: request.get('temperature'),
+            top_p: request.get('top_p'),
+            stop: request.get('stop'),
+            parallel: request.get('parallel'),
+            timeout: request.get('timeout'),
+            idle: request.get('idle'),
+            options: <Ai>.plain_fields(request.get('options')),
+            meta: request.get('meta') ?? map(), // the caller's, as given (Ex. who the call is for)
+        } on on
+    }
+
+    #[static]
+    /**
+     * A skill from its SKILL.md text: a map with `name` and `description` (from the text's front matter, the YAML
+     * between `---` lines), `content` (the rest), and `files` (other files of the skill by path, Ex.
+     * `{'references/api.md': '...'}`, which the model can read too). Give skills in a request's `skills`.
+     */
+    fn skill(text: str, files: map = null) -> map {
+        let content = text.trim_start();
+        let front = map();
+        if (content.starts_with('---')) {
+            const rest = content.substring(3);
+            const end = rest.index_of('\n---');
+            if (end >= 0) {
+                using holder = new {};
+                parse(rest.substring(0, end), holder, 'yaml');
+                front = <Ai>.plain(holder);
+                content = rest.substring(end + 4).trim_start();
+            }
+        }
+        const name = front.get('name');
+        if (typeof name != 'str' || name == '') throw(<Ai>.failure('bad_request', "a skill's SKILL.md needs a name in its front matter (---\nname: ..\ndescription: ..\n---)"));
+        {'name': name, 'description': (front.get('description') ?? '') as str, 'content': content, 'files': files ?? map()}
+    }
+
+    #[static]
+    /**
+     * The system prompt with a request's skills: each skill's name and description, to read with the read_skill tool
+     * when a task calls for it (a skill with `inline: true` is there whole instead).
+     */
+    fn skills_prompt(system: unknown, skills: list) -> str {
+        const parts = [];
+        const text = system == null ? '' : <Ai>.text_of(system);
+        if (text != '') parts.push_back(text);
+        const listed = [];
+        for (const skill in skills) {
+            if (skill.get('inline') == true) {
+                parts.push_back(`<skill name="${skill.get('name')}">\n${skill.get('content') ?? ''}\n</skill>`);
+            } else {
+                listed.push_back(`- ${skill.get('name')}: ${skill.get('description') ?? ''}`);
+            }
+        }
+        if (listed.len() > 0) {
+            parts.push_back(`You have skills: instructions for kinds of tasks. Before you do a task a skill covers, read the skill with the read_skill tool, and follow it.\n${listed.join('\n')}`);
+        }
+        parts.join('\n\n')
+    }
+
+    #[static]
+    /**
+     * The read_skill tool for a request's skills: the model reads a skill (or one of its files) when it needs it.
+     */
+    fn skills_tool(skills: list) -> map {
+        const names = [];
+        for (const skill in skills) {
+            if (skill.get('inline') != true) names.push_back(skill.get('name'));
+        }
+        {
+            'name': 'read_skill',
+            'description': "Read one of your skills (instructions for a kind of task) before doing that kind of task, or one of a skill's files that it points to.",
+            'schema': {
+                'type': 'object',
+                'properties': {
+                    'name': {'type': 'string', 'enum': names, 'description': 'the skill'},
+                    'file': {'type': 'string', 'description': "a file the skill points to (Ex. 'references/api.md'); leave it out for the skill itself"},
+                },
+                'required': ['name'],
+            },
+            'skills': skills,
+        }
+    }
+
+    #[static]
+    /**
+     * What read_skill gives: a skill's content, or one of its files.
+     */
+    fn read_skill(skills: list, args: unknown) -> str {
+        const name = args?.get('name');
+        for (const skill in skills) {
+            if (skill.get('name') != name) continue;
+            const file = args.get('file');
+            if (file == null || file == '' || file == 'SKILL.md') return skill.get('content') ?? '';
+            const files = skill.get('files') ?? map();
+            const found = files.get(file) ?? files.get(file.starts_with('./') ? file.substring(2) : file);
+            if (found == null) {
+                const paths = [];
+                for (const path in files.keys()) paths.push_back(path);
+                throw(`the skill '${name}' has no file '${file}' (its files: ${paths.join(', ')})`);
+            }
+            return found as str;
+        }
+        const names = [];
+        for (const skill in skills) names.push_back(skill.get('name'));
+        throw(`there's no skill named '${name}' (the skills: ${names.join(', ')})`);
+    }
+
+    #[static]
+    /**
+     * Call a hook with its arguments: a function, or a type's function and the instance it runs on (see hooks).
+     */
+    fn run_hook(hook: unknown, args: list) -> unknown {
+        let result = null;   // a hook that returns nothing gives null here
+        if (typeof hook == 'fn') {
+            result = hook.call_expanded(args);
+        } else {
+            const (func, on) = hook;
+            result = func.call_expanded_on(on, args);
+        }
+        result
+    }
+
+    #[static]
+    /**
+     * Run hooks that take the call (before hooks have their own loop: they can refuse).
+     */
+    async fn run_hooks(hooks: list, ctx: obj) {
+        for (const hook in hooks) await <Ai>.run_hook(hook, [ctx]);
+    }
+
+    #[static]
+    /**
+     * Give an event to the event hooks.
+     */
+    async fn event(ctx: obj, event: map) {
+        for (const hook in ctx.hooks.get('event')) await <Ai>.run_hook(hook, [ctx, event]);
+    }
+
+    #[static]
+    /**
+     * End the text or thinking being collected as a part.
+     */
+    fn flush(acc: map) {
+        const kind = acc.get('kind');
+        if (kind == null) return;
+        const part = {'type': kind, 'text': acc.get('buffer').join('')};
+        if (kind == 'thinking' && acc.get('signature') != null) part.insert('signature', acc.get('signature'));
+        if (acc.get('phase') != null) part.insert('phase', acc.get('phase'));
+        acc.get('parts').push_back(part);
+        acc.insert('kind', null);
+        acc.insert('buffer', []);
+        acc.insert('signature', null);
+        acc.insert('phase', null);
+    }
+
+    #[static]
+    /**
+     * Close a call's stream, if it has one open (over Http, or an adapter's own).
+     */
+    fn end_stream(ctx: obj) {
+        if (ctx.http != null) {
+            Http::close(ctx.http);
+            ctx.http = null;
+        }
+        if (ctx.source != null) {
+            const source = ctx.source;
+            ctx.source = null;
+            try source.close(ctx);
+            catch {} // closing is best effort: the call is over either way
+        }
+    }
+
+    #[static]
+    /**
+     * The whole body of a streamed response (an error's).
+     */
+    async fn read_body(resp: map) -> str {
+        const chunks = [];
+        loop {
+            const chunk = await Http::next(resp);
+            if (chunk == null) break;
+            chunks.push_back(chunk as str);
+        }
+        chunks.join('')
+    }
+
+    #[static]
+    /**
+     * An error response, from the adapter (kind, message, retry), with its status, and how long the server asked to
+     * wait before trying again (`retry_after`, in seconds), when it said.
+     */
+    fn status_error(adapter: obj, resp: map, body: str) -> map {
+        const status = resp.get('status');
+        const error = adapter.error(status, body);
+        error.insert('status', status);
+        const after = resp.get('headers')?.get('retry-after');
+        if (after != null) {
+            try {
+                const seconds = after as float;
+                if (seconds >= 0) error.insert('retry_after', seconds);
+            } catch {} // an HTTP date: the backoff decides
+        }
+        error
+    }
+
+    /*****************************************************************************
+     * Intents (internal).
+     *****************************************************************************/
+
+    #[static]
+    /// A value as a list: a list's items, nothing for null, or the value alone.
+    fn many(value: unknown) -> list {
+        if (value == null) return [];
+        if (typeof value == 'list') return <Ai>.items(value);
+        [value]
+    }
+
+    #[static]
+    /**
+     * An intent's settings, from its attributes, over its #[intent_with(obj)] object's fields: each, examples, checks,
+     * reads, calls, libs, hosts, time, model, skills, tools, handlers, turns.
+     */
+    fn intent_spec(func: fn) -> map {
+        const attrs = func.attributes();
+        const spec = map();
+        const defaults = attrs.get('intent_with');
+        for (const name in ['examples', 'checks', 'reads', 'calls', 'libs', 'hosts', 'time', 'model', 'skills', 'tools', 'handlers', 'turns']) {
+            let value = defaults?.get(name);
+            if (attrs.contains(name)) value = attrs.get(name);
+            if (value != null) spec.insert(name, value);
+        }
+        if (attrs.contains('each') || defaults?.get('each') == true) spec.insert('each', true);
+        for (const name in ['examples', 'checks', 'reads', 'calls', 'skills', 'tools', 'handlers']) spec.insert(name, <Ai>.many(spec.get(name)));
+        spec
+    }
+
+    #[static]
+    /// Where an intent is declared (the path of its function), to find what was written for it.
+    fn intent_at(func: fn) -> str {
+        `${func.obj().path()}.${func.name()}`
+    }
+
+    #[static]
+    /// An intent's function as text (Ex. `fn hello(name: str) -> str`), for the model and the key.
+    fn intent_signature(func: fn) -> str {
+        const params = [];
+        for (const param in func.params(true)) params.push_back(`${param.get('name')}: ${param.get('type')}`);
+        `fn ${func.name()}(${params.join(', ')}) -> ${func.return_type()}`
+    }
+
+    /**
+     * What an intent's writing depends on, as a hash: change any of it and it's written again. Its checks are named
+     * (where they are), not hashed: `forget_intent` after a check changes.
+     */
+    fn intent_key(func: fn, text: str, spec: map) -> str {
+        const paths = (items: list): list => items.map((item: unknown): str => typeof item == 'fn' ? <Ai>.intent_at(item) : item.path());
+        const examples = [];
+        for (const example in spec.get('examples')) {
+            const (args, expect) = example;
+            examples.push_back([args, expect]);
+        }
+        sha256(<Ai>.json({
+            'text': text,
+            'signature': <Ai>.intent_signature(func),
+            'examples': examples,
+            'checks': paths(spec.get('checks')),
+            'reads': paths(spec.get('reads')),
+            'calls': paths(spec.get('calls')),
+            'libs': spec.get('libs'),
+            'hosts': spec.get('hosts'),
+            'time': str(spec.get('time')),
+            'model': self.intent_model_of(spec),
+        }))
+    }
+
+    #[static]
+    /**
+     * An intent's attributes as text, to see whether they changed: objects and functions by where they are (not
+     * their contents, which can be large and change without changing the intent).
+     */
+    fn intent_attrs(func: fn) -> str {
+        const describe = (value: unknown): str => {
+            switch (typeof value) {
+                case 'obj': return value.path();
+                case 'fn': return <Ai>.intent_at(value);
+                case 'list': return `[${value.map((item: unknown): str => describe(item)).join(', ')}]`;
+                default: return str(value);
+            }
+        };
+        const parts = [];
+        for (const (name, value) in func.attributes()) parts.push_back(`${name}: ${describe(value)}`);
+        parts.join('; ')
+    }
+
+    /// The model for an intent: its own, or the Ai's `intent_model`.
+    fn intent_model_of(spec: map) -> str {
+        const model = spec.get('model') ?? self.intent_model;
+        if (model == null || model == '') throw(<Ai>.failure('bad_request', "an intent needs a model: give it one (#[model('..')]), or set the Ai's intent_model"));
+        model
+    }
+
+    /**
+     * An intent's written function (as an `Intent`), writing it first when it isn't written for the intent as it is
+     * now. A call finds it by the intent's text and attributes alone (no hash), and what was written for an older
+     * version of the intent is dropped once the new one passes.
+     */
+    fn written(func: fn, text: str, spec: map) -> obj {
+        const at = <Ai>.intent_at(func);
+        if (self.memo == null) self.memo = map();
+        const attrs = <Ai>.intent_attrs(func);
+        const seen = `${text}\n${attrs}`;
+        const memo = self.memo.get(at);
+        if (memo != null && memo.get('seen') == seen && memo.get('work').exists()) return memo.get('work');
+
+        const key = self.intent_key(func, text, spec);
+        let work = null;
+        for (const found in self.intents.children()) {
+            if (found.key == key && found.accepted) work = found;
+        }
+        if (work == null) {
+            if (!self.write) throw(<Ai>.failure('intent', `the intent ${at} isn't written for what it says now, and this Ai doesn't write intents (write: false)`));
+            work = await self.write_intent(func, text, spec, key, at);
+        }
+        self.memo.insert(at, {'seen': seen, 'work': work});
+        work
+    }
+
+    /// Have the intent's model write it (see `Intent.define`), and keep it once it passes.
+    fn write_intent(func: fn, text: str, spec: map, key: str, at: str) -> obj {
+        const params = [];
+        const calls = spec.get('calls');
+        for (const param in func.params(true)) {
+            params.push_back(param.get('name'));
+            // functions it's given are called through a gate (they're outside its sandbox)
+            if (param.get('type') == 'fn' && !calls.contains(<Intent>.call_given)) calls.push_back(<Intent>.call_given);
+        }
+        const work = new Intent {
+            key: key,
+            at: at,
+            name: func.name(),
+            goal: text,
+            signature: <Ai>.intent_signature(func),
+            params: params,
+            returns: func.return_type(),
+            examples: spec.get('examples'),
+            checks: spec.get('checks'),
+            reads: spec.get('reads'),
+            calls: calls,
+            libs: <Intent>.libs_for(spec.get('libs')),
+            hosts: spec.get('hosts') ?? [],
+            time: spec.get('time') ?? 1s,
+        } on self.intents;
+
+        const handlers = [work];
+        for (const handler in spec.get('tools')) handlers.push_back(handler);
+        for (const handler in spec.get('handlers')) handlers.push_back(handler);
+
+        using request = new {
+            model: self.intent_model_of(spec),
+            system: <Intent>.system(),
+            messages: [new { role: 'user', content: work.prompt() }],
+            skills: spec.get('skills'),
+            limits: {'turns': spec.get('turns') ?? 12},
+            meta: {'intent': at},
+        };
+        let run = null;
+        try {
+            run = await self.agent(request, handlers);
+        } catch (e) {
+            drop(work);
+            throw(e);
+        }
+        if (!work.accepted) {
+            const why = work.failure ?? `the model stopped (${run.stop}) before define passed`;
+            drop(work);
+            throw(<Ai>.failure('intent', `the intent ${func.name()} wasn't written: ${why}`));
+        }
+        for (const old in self.intents.children()) {
+            if (old.at == at && old.key != key) drop(old);
+        }
+        work
+    }
+
+    #[static]
+    /// A function an every-call intent's model may call, as a tool (on an object it was granted with, when it's given).
+    fn intent_tool(func: fn, on: obj, name: str = null) -> map {
+        const tool = <Ai>.tool(func, func.attributes().get('tool') ?? {'description': `${func.name()}: a function you can call`});
+        if (name != null) tool.insert('name', name);
+        if (on != null) tool.insert('on', on);
+        tool
+    }
+
+    /**
+     * An intent with #[each]: a model does it now, its text (worked out with this call's arguments) as the prompt, and
+     * its answer is the result (JSON for anything but a string). It can call the intent's `calls` and `tools` as tools,
+     * and sees its `reads` as JSON.
+     */
+    fn ask_intent(func: fn, text: str, spec: map, args: list) -> unknown {
+        const given = [];
+        for (const param in func.params(true)) given.push_back(`${param.get('name')} = ${<Ai>.json(args.len() > index ? args[index] : null)}`);
+        let content = `${text}\n\nYou are the function \`${<Ai>.intent_signature(func)}\`, called with:\n${given.join('\n')}\n`;
+        for (const item in spec.get('reads')) content += `\n${item.name()} (data you can use): ${stringify('json', item)}\n`;
+        content += `\nAnswer with only the return value (${func.return_type()}) as JSON, nothing else.`;
+        const tools = [];
+        for (const call in spec.get('calls')) {
+            if (typeof call == 'fn') {
+                tools.push_back(<Ai>.intent_tool(call, null));
+            } else {
+                // a child's function is named by its path (Ex. api_fetch), and called on that child
+                for (const (at, func, on) in <Intent>.functions_in(call)) tools.push_back(<Ai>.intent_tool(func, on, at == '' ? null : `${at.replace('.', '_')}${func.name()}`));
+            }
+        }
+        const handlers = [];
+        for (const handler in spec.get('tools')) handlers.push_back(handler);
+        for (const handler in spec.get('handlers')) handlers.push_back(handler);
+        using request = new {
+            model: self.intent_model_of(spec),
+            messages: [new { role: 'user', content: content }],
+            tools: tools,
+            skills: spec.get('skills'),
+            limits: {'turns': spec.get('turns') ?? 12},
+            meta: {'intent': <Ai>.intent_at(func)},
+        };
+        const run = await self.agent(request, handlers);
+        if (run.stop != 'end') throw(<Ai>.failure('intent', `the intent ${func.name()} wasn't done: the model stopped (${run.stop})`));
+        let answer = run.text.trim();
+        if (answer.starts_with('```')) {
+            const lines = answer.split('\n');
+            lines.pop_front();
+            if (lines.len() > 0 && lines.back().trim().starts_with('```')) lines.pop_back();
+            answer = lines.join('\n').trim();
+        }
+        <Intent>.value(answer, func.return_type())
+    }
+
+}
+
+
+#[test]
+import './tests/mod';

@@ -27,9 +27,40 @@ pub(self) const TUP_LIB: ArcStr = literal!("Tup");
 pub fn insert_tup_lib(graph: &mut Graph) {
     graph.insert_libfunc(tup_len());
     graph.insert_libfunc(tup_at());
+    graph.insert_libfunc(tup_set());
     graph.insert_libfunc(super::renamed(tup_at(), "get", "# Tup::get(tup: (unknown, unknown), index: int) -> unknown\nThe value at an index (`tup[i]` calls this), optionally by reference: the same as `at`, which a `for` loop calls.\n```rust\nconst tup = (1, 'two');\nassert_eq(tup[1], 'two'); // Tup::get(tup, 1)\n```"));
 }
 
+
+/// Set (`tup[i] = v`).
+fn tup_set() -> LibFunc {
+    LibFunc {
+        library: TUP_LIB.clone(),
+        name: "set".into(),
+        is_async: false,
+        docs: r#"# Tup::set(tup: (..), index: int, value: unknown) -> void
+Set the item at an index (`tup[i] = value` calls this), as `List.set` does for a list: the value is assigned (a list
+given here is a copy), and an index that isn't in the tuple is an error. A tuple's length never changes.
+```rust
+const tup = ('beta', 1);
+tup[1] = 2; // Tup::set(tup, 1, 2)
+assert_eq(tup, ('beta', 2));
+```"#.into(),
+        params: crate::params![
+            Param { name: "tup".into(), param_type: Type::Void, default: None },
+            Param { name: "index".into(), param_type: Type::Num(crate::runtime::NumT::Int), default: None },
+            Param { name: "value".into(), param_type: Type::Void, default: None }
+        ],
+        return_type: None,
+        unbounded_args: false,
+        args_to_symbol_table: false,
+        func: Arc::new(|_as_ref, _arg_count, _env, _graph| {
+            let mut instructions = Instructions::default();
+            instructions.push(crate::runtime::instructions::list::SET_LIST.clone());
+            Ok(instructions)
+        })
+    }
+}
 
 /// Length.
 fn tup_len() -> LibFunc {

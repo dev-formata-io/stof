@@ -103,6 +103,16 @@ pub struct Graph {
     #[serde(skip)]
     pub http_private: bool,
 
+    /// Keys the host gave for HTTP requests, by name, with the hosts each may go to (see `http_secret`). Document code
+    /// only sees a placeholder (`Http::secret(name)`); the key is put into a request's headers when it's sent.
+    #[serde(skip)]
+    pub http_secrets: Option<Arc<FxHashMap<String, HttpSecret>>>,
+
+    #[cfg(feature = "http")]
+    /// Streamed response bodies open in this graph (`Http::stream`), each closed once the call that opened it is over.
+    #[serde(skip)]
+    pub http_streams: crate::model::http::stream::HttpStreams,
+
     /// The parts of this graph the host sealed (see `model::seal`). Never stored in documents, so a document can't
     /// arrive sealed (or unsealed): the host seals after loading.
     #[serde(skip)]
@@ -133,6 +143,20 @@ pub struct Graph {
     /// isn't here.
     #[serde(skip)]
     pub packages: rustc_hash::FxHashMap<arcstr::ArcStr, crate::model::stof_std::import::PackageState>,
+
+    /// Packages this document has without a file (Ex. "formata/ai", with the "ai" feature): `import '@name'` uses one
+    /// when the package directory (stof/) has no file for it. Never stored in documents.
+    #[serde(skip)]
+    pub builtin_packages: rustc_hash::FxHashMap<arcstr::ArcStr, bytes::Bytes>,
+
+    /// The field holding the document's intent executor (the object declared with #[intents]), found when an intent
+    /// first runs, and again when the field is gone or a new #[intents] field is parsed (see Std.intent).
+    #[serde(skip)]
+    pub intent_executor: Option<DataRef>,
+
+    /// Whether an intent already ran with no executor (warned once). Never stored in documents.
+    #[serde(skip)]
+    pub intent_unexecuted: bool,
 
     /// Attributes the html format writes only when allowed (`style`, `action`, `formaction`). Set by the host with
     /// `allow_html_attributes`.
@@ -178,12 +202,18 @@ impl Default for Graph {
             max_memory: default_max_memory(),
             http_hosts: None,
             http_private: false,
+            http_secrets: None,
+            #[cfg(feature = "http")]
+            http_streams: Default::default(),
             seals: Default::default(),
             confined: Vec::new(),
             loading: Default::default(),
             import_cache: None,
             import_vendor_only: false,
             packages: Default::default(),
+            builtin_packages: Default::default(),
+            intent_executor: None,
+            intent_unexecuted: false,
             html_tags: None,
             html_attributes: None,
             keep_source: false,
@@ -191,10 +221,29 @@ impl Default for Graph {
         };
         graph.load_std_formats();
         graph.insert_std_lib();
+        #[cfg(feature = "ai")]
+        graph.register_package("formata/ai", bytes::Bytes::from_static(crate::model::builtin::AI_BSTF));
         graph
     }
 }
 impl Graph {
+    /// Give this document a package without a file: `import '@name'` (Ex. name "formata/ai" for '@formata/ai') parses
+    /// these bytes (bstf: a document compiled with `blobify('bstf', ..)`) when the package directory (stof/) has no
+    /// file for it. A document has a package once: an import after the first is skipped. Registering a name again
+    /// replaces its bytes.
+    pub fn register_package(&mut self, name: &str, bstf: bytes::Bytes) {
+        self.builtin_packages.insert(name.trim_start_matches('@').into(), bstf);
+    }
+
+    #[cfg(feature = "ai")]
+    /// The AI package (@formata/ai, official/ai): `Ai`, `McpServer`, and the adapters, as the root object `AiPackage`
+    /// (once: nothing happens when the document already has it, Ex. from `import '@formata/ai'`). The same as parsing
+    /// `import '@formata/ai' as AiPackage;`.
+    pub fn load_ai(&mut self) -> Result<(), Error> {
+        if self.packages.get("formata/ai").is_some_and(|state| state.loaded) { return Ok(()); }
+        self.parse_stof_src("import '@formata/ai' as AiPackage;", None, Profile::prod())
+    }
+
     /// Create a new graph with an ID.
     pub fn new(id: impl Into<SId>) -> Self {
         Self {
@@ -523,6 +572,28 @@ impl Graph {
         }
         self.http_hosts = Some(Arc::new(allowed));
         true
+    }
+
+    /// Give documents a key for HTTP requests (Ex. an API key), usable but not readable: `Http::secret(name)` in
+    /// Stof gives a placeholder, which the request puts the key in place of when it's sent, in header values and
+    /// `bearer` only, and only to these hosts (a host name, any port, or a host and port). A request that carries a
+    /// key to any other host fails, and it follows redirects only on the same host. Calling it again with the same
+    /// name replaces the key and its hosts.
+    pub fn http_secret(&mut self, name: &str, key: &str, hosts: impl IntoIterator<Item = impl AsRef<str>>) {
+        let mut secrets = self.http_secrets.as_deref().cloned().unwrap_or_default();
+        let hosts = hosts.into_iter().map(|host| host.as_ref().trim().to_lowercase()).collect();
+        secrets.insert(name.to_string(), HttpSecret { key: key.to_string(), hosts, document: false });
+        self.http_secrets = Some(Arc::new(secrets));
+    }
+
+    /// Remove a key given with `http_secret`: requests that use its placeholder fail from now on. Returns whether
+    /// there was one.
+    pub fn remove_http_secret(&mut self, name: &str) -> bool {
+        let Some(current) = &self.http_secrets else { return false };
+        let mut secrets = current.as_ref().clone();
+        let removed = secrets.remove(name).is_some();
+        self.http_secrets = Some(Arc::new(secrets));
+        removed
     }
 
     /// Insert library documentation.
@@ -2611,5 +2682,22 @@ mod tests {
         graph.set_field(Variable::val("reset".into()), "msg", Some(sub.clone()));
         let msg = graph.field_value("msg", Some(sub)).unwrap();
         assert_eq!(msg, "reset".into());
+    }
+}
+
+
+#[derive(Clone)]
+/// A key for HTTP requests (see `Graph::http_secret`): the key, and the hosts it may go to.
+pub struct HttpSecret {
+    pub key: String,
+    pub hosts: FxHashSet<String>,
+    /// Given by the document (`Http::secret(name, key, hosts)`), not the host: a host's key replaces it, never the
+    /// other way around.
+    pub document: bool,
+}
+impl std::fmt::Debug for HttpSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // never the key, even in a debug print of the graph
+        f.debug_struct("HttpSecret").field("hosts", &self.hosts).field("document", &self.document).finish_non_exhaustive()
     }
 }

@@ -41,6 +41,7 @@ pub mod func;
 pub mod nullcheck;
 pub mod assign;
 pub mod destructure;
+pub mod step;
 
 
 // static instructions for efficiency

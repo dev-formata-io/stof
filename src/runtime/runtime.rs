@@ -33,6 +33,36 @@ lazy_static! {
 }
 
 
+#[derive(Clone, Default, Debug)]
+/// A host call's controls, given to the call's runtime (`Runtime::stop`). `stop()` it from anywhere, any thread: the
+/// call's processes end at their next step (their streams close with them), and the call's result is void. Cheap to
+/// check, so the runtime looks at it every pass. Made `with_limit`, the call gets its own time limit in place of the
+/// document's max execution time (Ex. an agent's loop that runs for many minutes).
+pub struct CallToken {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+    limit: Option<Option<web_time::Duration>>,
+}
+impl CallToken {
+    /// A token whose call has this time limit in place of the document's (None: no limit).
+    pub fn with_limit(limit: Option<web_time::Duration>) -> Self {
+        Self { stopped: Default::default(), limit: Some(limit) }
+    }
+
+    /// The call's own time limit, if it has one: Some(None) is no limit, None is the document's.
+    pub fn limit(&self) -> Option<Option<web_time::Duration>> {
+        self.limit
+    }
+
+    /// Stop the call. Returns false if it was already stopped.
+    pub fn stop(&self) -> bool {
+        !self.stopped.swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Runtime.
 pub struct Runtime {
     running: Vec<Process>, // TODO: split into high-priority and low-priority based on size to minimize mean running time?
@@ -49,6 +79,14 @@ pub struct Runtime {
     /// This runtime's token: every process it runs holds it (`ProcEnv::alive`), so what they leave in the graph is
     /// known to be abandoned once the runtime is dropped.
     alive: std::sync::Arc<()>,
+
+    /// Stops this runtime's processes from outside (a host call that can be cancelled).
+    pub stop: Option<CallToken>,
+
+    /// How long a process runs in one step before handing control back, however busy it is (None: until it's done or
+    /// waits). The JavaScript host's tasks have one: its event loop runs between steps, so `exit(id)` can stop a busy
+    /// loop and the page doesn't freeze.
+    pub slice: Option<web_time::Duration>,
 
     #[cfg(feature = "tokio")]
     /// Optional tokio runtime handle (default exists, but still optional for flexibility & best practice in lib development).
@@ -69,6 +107,8 @@ impl Default for Runtime {
             err_callback: Default::default(),
             tokio_runtime: Default::default(),
             alive: Default::default(),
+            stop: None,
+            slice: None,
         };
 
         // all Stof runtimes share the same background tokio runtime (thread pool)
@@ -103,6 +143,8 @@ impl Default for Runtime {
             done_callback: Default::default(),
             err_callback: Default::default(),
             alive: Default::default(),
+            stop: None,
+            slice: None,
         }
     }
 }
@@ -116,9 +158,15 @@ impl Runtime {
         if proc.env.self_stack.is_empty() {
             proc.env.self_stack.push(graph.ensure_main_root());
         }
+        #[cfg(feature = "http")]
+        graph.http_streams.prune(); // streams left by calls that are over
         proc.env.max_execution_time = graph.max_execution_time; // the host's limits
+        if let Some(limit) = self.stop.as_ref().and_then(|stop| stop.limit()) {
+            proc.env.max_execution_time = limit; // the call's own
+        }
         proc.env.max_memory = graph.max_memory;
         proc.env.alive = self.alive.clone();
+        proc.env.stop = self.stop.clone();
         
         self.running.push(proc);
         id
@@ -176,6 +224,43 @@ impl Runtime {
         self.sleeping.insert(id.clone(), proc);
     }
 
+    /// Waiting processes whose promise can't resolve: its process isn't running, waiting, sleeping, or finished (Ex.
+    /// it was awaited already, or it's from another call). Checked only when nothing is running, so busy steps pay
+    /// nothing; a lost await is found as soon as the rest of the call is waiting too (when it would hang).
+    fn lost_waits(&self) -> Vec<SId> {
+        if !self.running.is_empty() || self.waiting.is_empty() { return Vec::new(); }
+        self.waiting.iter()
+            .filter(|(_, proc)| proc.waiting.as_ref().is_some_and(|wait_id| {
+                !self.done.contains_key(wait_id) && !self.errored.contains_key(wait_id) && !self.waiting.contains_key(wait_id) && !self.sleeping.contains_key(wait_id)
+            }))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Stop this runtime's processes from outside with this token (the ones running now too), and give them its time
+    /// limit if it has one.
+    pub fn set_stop(&mut self, stop: CallToken) {
+        for proc in self.running.iter_mut() {
+            if let Some(limit) = stop.limit() { proc.env.max_execution_time = limit; }
+            proc.env.stop = Some(stop.clone());
+        }
+        self.stop = Some(stop);
+    }
+
+    /// Has this runtime's call been stopped (`CallToken`)? Then every process ends now, without a result.
+    fn stopped(&mut self) -> bool {
+        if !self.stop.as_ref().is_some_and(|stop| stop.stopped()) { return false; }
+        let mut ended: Vec<Process> = self.running.drain(..).collect();
+        ended.extend(self.waiting.drain().map(|(_, proc)| proc));
+        ended.extend(self.sleeping.drain().map(|(_, proc)| proc));
+        self.wakers.clear();
+        for mut proc in ended {
+            proc.result = None;
+            self.done.insert(proc.env.pid.clone(), proc);
+        }
+        true
+    }
+
     /// Run to completion.
     pub fn run_to_complete(&mut self, graph: &mut Graph) {
         let mut to_done = Vec::new();
@@ -186,6 +271,7 @@ impl Runtime {
         let mut to_sleep = Vec::new();
         let mut to_exit = Vec::new();
         while !self.running.is_empty() || !self.sleeping.is_empty() {
+            if self.stopped() { break; }
             // Check to see if any sleeping processes need to be woken up first
             if !self.sleeping.is_empty() {
                 let mut to_wake = Vec::new();
@@ -224,6 +310,7 @@ impl Runtime {
                 }
 
                 proc.env.yield_enabled = yield_enabled;
+                proc.env.yield_by = self.slice.map(|slice| web_time::Instant::now() + slice);
                 match proc.progress(graph, limit) {
                     Ok(state) => {
                         match state {
@@ -306,26 +393,32 @@ impl Runtime {
                 }
             }
 
+            let lost = self.lost_waits();
             for (id, waiting_proc) in &mut self.waiting {
                 if let Some(wait_id) = &waiting_proc.waiting {
-                    if let Some(done_proc) = self.done.remove(wait_id) {
+                    if lost.contains(id) {
+                        // it would wait forever: fail the await instead, so the process can handle it
+                        waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::PromiseLost)))]);
+                        to_run.push(id.clone());
+                    } else if let Some(done_proc) = self.done.remove(wait_id) {
                         // If the completed process has a result, push that to the waiting processes stack
                         if let Some(res) = done_proc.result {
                             waiting_proc.env.stack.push(res);
                         }
                         to_run.push(id.clone());
                     } else if let Some(error_proc) = self.errored.remove(wait_id) {
-                        // Propagate the error back to the awaiting process, so that it can optionally handle it itself
-                        if !graph.quiet { println!("{} {}{}{}{}{}\n{}", "await error".red().bold(), "(".dimmed(), waiting_proc.env.pid.as_ref().dimmed().purple(), " waiting on ".dimmed(), error_proc.env.pid.as_ref().dimmed().cyan(), ")".dimmed(), error_proc.error_report(&graph)); }
+                        // Propagate the error back to the awaiting process, so that it can optionally handle it itself.
+                        // Nothing is printed here: a caught error is handled, and one nobody catches is reported with
+                        // where it started (its frames go along).
+                        let frames = error_proc.error_frames(&graph).iter().map(|frame| format!("{}{}", frame.path, frame.place())).collect();
                         if let Some(error) = error_proc.error {
-                            waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::AwaitError(Box::new(error)))))]);
+                            waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::AwaitError(Box::new(error), frames))))]);
                         }
                         to_run.push(id.clone());
                     } else if let Some(max) = &waiting_proc.env.max_execution_time {
                         if let Some(start) = &waiting_proc.env.start_time {
                             if &start.elapsed() > max {
                                 // If the waiting process has outlived its ttl, then error
-                                if !graph.quiet { println!("{} {}{}{}{}{}", "await timeout error".red().bold(), "(".dimmed(), waiting_proc.env.pid.as_ref().dimmed().purple(), " waiting on ".dimmed(), wait_id.as_ref().dimmed().cyan(), ")".dimmed()); }
                                 waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
                                 to_run.push(id.clone());
                             }
@@ -339,7 +432,6 @@ impl Runtime {
                     if let Some(start) = &sleeping_proc.env.start_time {
                         if &start.elapsed() > max {
                             // If the sleeping process has outlived its ttl, then error
-                            if !graph.quiet { println!("{} {}{}{}", "sleep timeout error".red().bold(), "(".dimmed(), sleeping_proc.env.pid.as_ref().dimmed().purple(), ")".dimmed()); }
                             sleeping_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
                             to_run.push(id.clone());
                         }
@@ -414,6 +506,7 @@ impl Runtime {
         let mut to_spawn = Vec::new();
         let mut to_sleep = Vec::new();
         let mut to_exit = Vec::new();
+        if self.stopped() { return false; }
         if !self.running.is_empty() || !self.sleeping.is_empty() {
             // Check to see if any sleeping processes need to be woken up first
             if !self.sleeping.is_empty() {
@@ -454,6 +547,7 @@ impl Runtime {
                 }
 
                 proc.env.yield_enabled = yield_enabled;
+                proc.env.yield_by = self.slice.map(|slice| web_time::Instant::now() + slice);
                 match proc.progress(graph, limit) {
                     Ok(state) => {
                         match state {
@@ -536,26 +630,32 @@ impl Runtime {
                 }
             }
 
+            let lost = self.lost_waits();
             for (id, waiting_proc) in &mut self.waiting {
                 if let Some(wait_id) = &waiting_proc.waiting {
-                    if let Some(done_proc) = self.done.remove(wait_id) {
+                    if lost.contains(id) {
+                        // it would wait forever: fail the await instead, so the process can handle it
+                        waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::PromiseLost)))]);
+                        to_run.push(id.clone());
+                    } else if let Some(done_proc) = self.done.remove(wait_id) {
                         // If the completed process has a result, push that to the waiting processes stack
                         if let Some(res) = done_proc.result {
                             waiting_proc.env.stack.push(res);
                         }
                         to_run.push(id.clone());
                     } else if let Some(error_proc) = self.errored.remove(wait_id) {
-                        // Propagate the error back to the awaiting process, so that it can optionally handle it itself
-                        if !graph.quiet { println!("{} {}{}{}{}{}\n{}", "await error".red().bold(), "(".dimmed(), waiting_proc.env.pid.as_ref().dimmed().purple(), " waiting on ".dimmed(), error_proc.env.pid.as_ref().dimmed().cyan(), ")".dimmed(), error_proc.error_report(&graph)); }
+                        // Propagate the error back to the awaiting process, so that it can optionally handle it itself.
+                        // Nothing is printed here: a caught error is handled, and one nobody catches is reported with
+                        // where it started (its frames go along).
+                        let frames = error_proc.error_frames(&graph).iter().map(|frame| format!("{}{}", frame.path, frame.place())).collect();
                         if let Some(error) = error_proc.error {
-                            waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::AwaitError(Box::new(error)))))]);
+                            waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::AwaitError(Box::new(error), frames))))]);
                         }
                         to_run.push(id.clone());
                     } else if let Some(max) = &waiting_proc.env.max_execution_time {
                         if let Some(start) = &waiting_proc.env.start_time {
                             if &start.elapsed() > max {
                                 // If the waiting process has outlived its ttl, then error
-                                if !graph.quiet { println!("{} {}{}{}{}{}", "await timeout error".red().bold(), "(".dimmed(), waiting_proc.env.pid.as_ref().dimmed().purple(), " waiting on ".dimmed(), wait_id.as_ref().dimmed().cyan(), ")".dimmed()); }
                                 waiting_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
                                 to_run.push(id.clone());
                             }
@@ -569,7 +669,6 @@ impl Runtime {
                     if let Some(start) = &sleeping_proc.env.start_time {
                         if &start.elapsed() > max {
                             // If the sleeping process has outlived its ttl, then error
-                            if !graph.quiet { println!("{} {}{}{}", "sleep timeout error".red().bold(), "(".dimmed(), sleeping_proc.env.pid.as_ref().dimmed().purple(), ")".dimmed()); }
                             sleeping_proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
                             to_run.push(id.clone());
                         }
@@ -1021,7 +1120,7 @@ impl Runtime {
         let mut queued: Vec<(Process, DataRef)> = Vec::new();
 
         // Load all processes for all test functions
-        let mut count = 0;
+        let mut count: usize = 0;
         for func_ref in Func::test_functions(&graph) {
             if let Some(context) = &context {
                 for node in func_ref.data_nodes(&graph) {
@@ -1240,8 +1339,28 @@ impl Runtime {
             output.push('\n');
         }
 
-        let failed = rt.errored.len() + leak_failures;
-        let passed = count - failed;
+        // a test whose process never finished (Ex. it waits on something that can't happen) didn't pass
+        let mut unfinished: Vec<&DataRef> = entry_funcs.iter()
+            .filter(|(pid, _)| !rt.done.contains_key(*pid) && !rt.errored.contains_key(*pid))
+            .map(|(_, func_ref)| func_ref)
+            .collect();
+        unfinished.sort();
+        if !unfinished.is_empty() {
+            result = "failed".bold().red();
+            output.push_str(&format!("{} unfinished tests:\n", unfinished.len()));
+            for func_ref in &unfinished {
+                let name = func_ref.data_name(graph).map(|name| name.to_string()).unwrap_or_default();
+                let mut func_path = String::from("<unknown>");
+                for node in func_ref.data_nodes(graph) {
+                    func_path = node.node_path(graph, true).map(|path| path.join(".")).unwrap_or_default();
+                }
+                output.push_str(&format!("\n{}: {}{}{} ... never finished (it waits on something that can't happen)\n", "unfinished".bold().red(), func_path.italic().purple(), " @ ".dimmed(), name.italic().blue()));
+            }
+            output.push('\n');
+        }
+
+        let failed = rt.errored.len() + leak_failures + unfinished.len();
+        let passed = count.saturating_sub(failed);
         let dur = (duration.as_secs_f32() * 100.0).round() / 100.0;
         output.push_str(&format!("\ntest result: {}. {} passed; {} failed; finished in {}s\n", result, passed, failed, dur));
 
@@ -1260,6 +1379,16 @@ impl Runtime {
     /// Call a singular function with this runtime.
     /// The search path is a host path (see `Graph::host_path`): relative to the main root when it names something there.
     pub fn call(graph: &mut Graph, search: &str, args: Vec<Val>) -> Result<Val, Error> {
+        Self::call_stoppable(graph, search, args, None)
+    }
+
+    /// `call` that `stop` can end from outside, from any thread (Ex. a user presses Stop): its result is void then.
+    /// ```ignore
+    /// let stop = CallToken::default();
+    /// let handle = stop.clone(); // stop.stop() from anywhere
+    /// let result = Runtime::call_stoppable(&mut graph, "agent.run", vec![], Some(stop));
+    /// ```
+    pub fn call_stoppable(graph: &mut Graph, search: &str, args: Vec<Val>, stop: Option<CallToken>) -> Result<Val, Error> {
         let search = &graph.host_path(search, None);
         let mut arguments: Vector<Arc<dyn Instruction>> = Vector::default();
         for arg in args { arguments.push_back(Arc::new(Base::Literal(arg))); }
@@ -1273,7 +1402,7 @@ impl Runtime {
             oself: None,
             site: Default::default(),
         });
-        Self::eval(graph, instruction)
+        Self::eval_stoppable(graph, instruction, stop)
     }
 
     #[cfg(any(feature = "js", feature = "tokio"))]
@@ -1325,8 +1454,13 @@ impl Runtime {
     /// the source declares stays in the document after the call (its fields are never added), so return
     /// values rather than objects declared in the source.
     pub fn call_source(graph: &mut Graph, src: &str, context: Option<NodeRef>, args: Vec<Val>) -> Result<Val, Error> {
+        Self::call_source_stoppable(graph, src, context, args, None)
+    }
+
+    /// `call_source` that `stop` can end from outside (its result is void then).
+    pub fn call_source_stoppable(graph: &mut Graph, src: &str, context: Option<NodeRef>, args: Vec<Val>, stop: Option<CallToken>) -> Result<Val, Error> {
         let (source, instruction) = SourceCall::new(graph, src, context, args)?;
-        let result = Self::eval(graph, instruction);
+        let result = Self::eval_stoppable(graph, instruction, stop);
         source.finish(graph);
         result
     }
@@ -1354,7 +1488,13 @@ impl Runtime {
     /// Creates a new runtime and process just for this (lightweight).
     /// Use this while parsing if needed.
     pub fn eval(graph: &mut Graph, instruction: Arc<dyn Instruction>) -> Result<Val, Error> {
+        Self::eval_stoppable(graph, instruction, None)
+    }
+
+    /// Evaluate a single instruction, stopped from outside by `stop` (its result is void then).
+    pub fn eval_stoppable(graph: &mut Graph, instruction: Arc<dyn Instruction>, stop: Option<CallToken>) -> Result<Val, Error> {
         let mut runtime = Self::default();
+        runtime.stop = stop;
         let proc = Process::from(instruction);
         let pid = proc.env.pid.clone();
         
@@ -1452,6 +1592,7 @@ impl JsTask {
 
     fn eval(graph: &mut Graph, instruction: Arc<dyn Instruction>, source: Option<SourceCall>) -> Self {
         let mut runtime = Runtime::default();
+        runtime.slice = Some(Self::YIELD_INTERVAL); // the event loop gets a turn, however busy a process is
         let proc = Process::from(instruction);
         let pid = proc.env.pid.clone();
         runtime.push_running_proc(proc, graph);
@@ -1485,9 +1626,15 @@ impl JsTask {
     /// Run the functions with these attributes (#[main] by default).
     pub fn run(graph: &mut Graph, attributes: &Option<FxHashSet<String>>, throw: bool) -> Self {
         let mut runtime = Runtime::default();
+        runtime.slice = Some(Self::YIELD_INTERVAL);
         let functions = Func::all_functions(graph, attributes);
         runtime.push_function_procs(graph, &None, functions);
         Self { runtime, kind: JsTaskKind::Run(throw), last_yield: web_time::Instant::now() }
+    }
+
+    /// Stop this call from outside with this token (`Stof::exit`).
+    pub fn set_stop(&mut self, stop: CallToken) {
+        self.runtime.set_stop(stop);
     }
 
     /// Run one step: 0 when the call is finished, 1 for more, 2 for more after yielding to the event loop.
@@ -1634,3 +1781,209 @@ async fn yield_to_event_loop() {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
+
+
+#[cfg(test)]
+mod stop_tests {
+    use std::time::{Duration, Instant};
+    use crate::{model::{Graph, Profile}, runtime::{CallToken, Runtime, Val}};
+
+    /// Call `name` with a token that's stopped after `after` from another thread; give the result and how long it took.
+    fn stopped_after(src: &str, name: &str, after: Duration) -> (Val, Duration) {
+        let mut graph = Graph::default();
+        graph.parse_stof_src(src, None, Profile::default()).unwrap();
+        let stop = CallToken::default();
+        let handle = stop.clone();
+        std::thread::spawn(move || { std::thread::sleep(after); handle.stop(); });
+        let start = Instant::now();
+        let res = Runtime::call_stoppable(&mut graph, name, vec![], Some(stop)).unwrap();
+        (res, start.elapsed())
+    }
+
+    #[test]
+    fn stops_a_busy_loop() {
+        let (res, took) = stopped_after("fn spin() { let i = 0; loop { i += 1; } }", "spin", Duration::from_millis(100));
+        assert_eq!(res, Val::Void);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn stops_a_sleeping_loop_and_its_children() {
+        let (res, took) = stopped_after("fn naps() -> int { loop { sleep(5ms); } 1 }", "naps", Duration::from_millis(100));
+        assert_eq!(res, Val::Void);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+
+        let src = "fn parent() -> int { const child = async { loop { sleep(5ms); } }; const other = async { let i = 0; loop { i += 1; } }; await child; 2 }";
+        let (res, took) = stopped_after(src, "parent", Duration::from_millis(100));
+        assert_eq!(res, Val::Void);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn stopped_before_and_never_stopped() {
+        let mut graph = Graph::default();
+        graph.parse_stof_src("fn add(a: int, b: int) -> int { a + b }", None, Profile::default()).unwrap();
+        let stop = CallToken::default();
+        assert_eq!(Runtime::call_stoppable(&mut graph, "add", vec![Val::from(1), Val::from(2)], Some(stop.clone())).unwrap(), Val::from(3));
+        assert!(stop.stop());
+        assert!(!stop.stop(), "already stopped");
+        assert_eq!(Runtime::call_stoppable(&mut graph, "add", vec![Val::from(1), Val::from(2)], Some(stop)).unwrap(), Val::Void);
+        assert_eq!(Runtime::call(&mut graph, "add", vec![Val::from(1), Val::from(2)]).unwrap(), Val::from(3));
+    }
+
+    /// Run `name` a step at a time on a runtime with this time slice, stopping it after `stop_at` steps if given: its
+    /// result (None if stopped or failed), how many steps it took, and the longest one.
+    fn sliced(src: &str, name: &str, slice: Duration, stop_at: Option<usize>) -> (Option<Val>, usize, Duration) {
+        use std::sync::Arc;
+        use crate::runtime::{instructions::call::FuncCall, proc::Process};
+        let mut graph = Graph::default();
+        graph.parse_stof_src(src, None, Profile::default()).unwrap();
+        let mut runtime = Runtime::default();
+        runtime.slice = Some(slice);
+        let stop = CallToken::default();
+        runtime.set_stop(stop.clone());
+        let search = graph.host_path(name, None);
+        let call = Arc::new(FuncCall { as_ref: false, cnull: false, stack: false, func: None, search: Some(search.into()), args: Default::default(), oself: None, site: Default::default() });
+        let proc = Process::from(call as Arc<dyn crate::runtime::instruction::Instruction>);
+        let pid = proc.env.pid.clone();
+        runtime.push_running_proc(proc, &mut graph);
+        let (mut steps, mut longest) = (0, Duration::ZERO);
+        loop {
+            if stop_at == Some(steps) { stop.stop(); }
+            let start = Instant::now();
+            let more = runtime.run_single_step(&mut graph);
+            longest = longest.max(start.elapsed());
+            if !more { break; }
+            steps += 1;
+            assert!(steps < 1_000_000, "never finished");
+        }
+        (runtime.done.remove(&pid).and_then(|proc| proc.result.map(|res| res.get())), steps, longest)
+    }
+
+    #[test]
+    fn a_time_slice_hands_back_a_busy_process() {
+        // a busy loop with calls, try/catch, a sort with a compare function (run in one go), and an async child: the
+        // same result however many slices it takes
+        let src = r#"
+            fn cmp(a: int, b: int) -> int { b - a }
+            fn add(a: int, b: int) -> int { a + b }
+            fn work() -> int {
+                const child = async { let n = 0; for (let i = 0; i < 20000; i++) n += 1; n };
+                let total = 0;
+                for (let i = 0; i < 60000; i++) {
+                    total = self.add(total, i % 7);
+                    if (i % 1000 == 0) { try { throw('x'); } catch { total += 1; } }
+                    if (i % 20000 == 0) { const l = [3, 1, 2]; l.sort_by(self.cmp); total += l[0]; }
+                }
+                total + await child
+            }
+            fn spin() -> int { let i = 0; loop { i += 1; } i }
+        "#;
+        let expected = {
+            let mut graph = Graph::default();
+            graph.parse_stof_src(src, None, Profile::default()).unwrap();
+            Runtime::call(&mut graph, "work", vec![]).unwrap()
+        };
+        let (res, steps, longest) = sliced(src, "work", Duration::from_micros(200), None);
+        assert_eq!(res, Some(expected.clone()));
+        assert!(steps > 10, "handed back {steps} times");
+        assert!(longest < Duration::from_millis(500), "{longest:?}");
+        let (res, _, _) = sliced(src, "work", Duration::from_secs(60), None);
+        assert_eq!(res, Some(expected), "a long slice");
+
+        // a busy loop that never ends hands back every slice, so the host can stop it between steps
+        let (res, steps, longest) = sliced(src, "spin", Duration::from_millis(5), Some(20));
+        assert_eq!(res, None, "stopped");
+        assert_eq!(steps, 20);
+        assert!(longest < Duration::from_millis(500), "{longest:?}");
+    }
+
+    #[test]
+    /// A promise from an earlier call can't resolve in this one: awaiting it is an error, not a wait forever.
+    fn a_promise_from_another_call() {
+        let mut graph = Graph::default();
+        graph.parse_stof_src("async fn later() -> int { 1 } fn keep() { self.kept = self.later(); } fn use_it() -> str { try { await self.kept; 'resolved' } catch (e) { e } }", None, Profile::default()).unwrap();
+        graph.quiet = true;
+        Runtime::call(&mut graph, "keep", vec![]).unwrap();
+        assert_eq!(Runtime::call(&mut graph, "use_it", vec![]).unwrap(), Val::from("PromiseLost"));
+    }
+
+    #[test]
+    /// A test that never finishes fails (before, it counted as passed): here two processes await each other.
+    fn an_unfinished_test_fails() {
+        let mut graph = Graph::default();
+        graph.parse_stof_src(r#"
+            #[test] fn stuck() {
+                self.a = async { sleep(1ms); return await self.b; };
+                self.b = async { sleep(1ms); return await self.a; };
+                await self.a;
+            }
+            #[test] fn fine() {}
+        "#, None, Profile::test()).unwrap();
+        graph.quiet = true;
+        let report = Runtime::test(&mut graph, None, false).unwrap();
+        assert!(report.contains("1 passed; 1 failed"), "{report}");
+        assert!(report.contains("unfinished") && report.contains("stuck"), "{report}");
+        assert!(Runtime::test(&mut graph, None, true).is_err(), "an error when it should throw");
+    }
+
+    #[test]
+    /// A caught error from an awaited process is handled, so nothing is printed (the runtime printed an "await error"
+    /// report for each one before). One nobody catches is reported with the frames where it started.
+    fn an_awaited_error_says_where_it_started() {
+        let mut graph = Graph::default();
+        graph.parse_stof_src(r#"
+            async fn inner() -> int { throw('boom'); }
+            fn middle() -> int { await self.inner() }
+            fn caught() -> str { try { await self.inner(); } catch (e) { return e; } 'none' }
+            #[test] fn uncaught() { self.middle(); }
+        "#, None, Profile::test()).unwrap();
+        assert_eq!(Runtime::call(&mut graph, "caught", vec![]).unwrap(), Val::from("boom"));
+        match Runtime::call(&mut graph, "middle", vec![]) {
+            Err(error) => match error.inner() {
+                crate::runtime::Error::AwaitError(inner, frames) => {
+                    assert_eq!(inner.message(), "boom");
+                    assert!(frames[0].starts_with("root.inner (2:"), "innermost first: {frames:?}");
+                },
+                other => panic!("{other:?}"),
+            },
+            Ok(value) => panic!("{value:?}"),
+        }
+        graph.quiet = true;
+        let report = Runtime::test(&mut graph, None, false).unwrap();
+        assert!(report.contains("in the awaited call:") && report.contains("root.inner"), "{report}");
+    }
+
+    #[test]
+    fn a_call_can_have_its_own_time_limit() {
+        let mut graph = Graph::default();
+        let src = "fn nap() -> int { sleep(150ms); 1 } fn child_nap() -> int { const c = async { sleep(150ms); 2 }; await c } fn add(a: int, b: int) -> int { a + b }";
+        graph.parse_stof_src(src, None, Profile::default()).unwrap();
+        graph.quiet = true;
+
+        // the document's limit is too short for these calls
+        graph.max_execution_time = Some(Duration::from_millis(50));
+        assert!(Runtime::call(&mut graph, "nap", vec![]).is_err());
+        assert!(Runtime::call_stoppable(&mut graph, "nap", vec![], Some(CallToken::default())).is_err(), "a plain token keeps the document's limit");
+
+        // a longer limit, or none, for this call only; its async children have it too
+        let longer = Some(CallToken::with_limit(Some(Duration::from_secs(10))));
+        assert_eq!(Runtime::call_stoppable(&mut graph, "nap", vec![], longer.clone()).unwrap(), Val::from(1));
+        assert_eq!(Runtime::call_stoppable(&mut graph, "child_nap", vec![], longer).unwrap(), Val::from(2));
+        assert_eq!(Runtime::call_stoppable(&mut graph, "child_nap", vec![], Some(CallToken::with_limit(None))).unwrap(), Val::from(2));
+        assert!(Runtime::call(&mut graph, "nap", vec![]).is_err(), "the document's limit is unchanged");
+
+        // a shorter limit than the document's
+        graph.max_execution_time = None;
+        let shorter = Some(CallToken::with_limit(Some(Duration::from_millis(50))));
+        assert!(Runtime::call_stoppable(&mut graph, "nap", vec![], shorter.clone()).is_err());
+        assert!(Runtime::call_stoppable(&mut graph, "child_nap", vec![], shorter.clone()).is_err());
+        assert_eq!(Runtime::call_stoppable(&mut graph, "add", vec![Val::from(1), Val::from(2)], shorter).unwrap(), Val::from(3));
+        assert_eq!(Runtime::call(&mut graph, "nap", vec![]).unwrap(), Val::from(1));
+
+        // a token with a limit still stops
+        let token = CallToken::with_limit(None);
+        token.stop();
+        assert_eq!(Runtime::call_stoppable(&mut graph, "nap", vec![], Some(token)).unwrap(), Val::Void);
+    }
+}

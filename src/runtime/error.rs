@@ -441,7 +441,12 @@ pub enum Error {
     /*****************************************************************************
      * Await Errors.
      *****************************************************************************/
-    AwaitError(Box<Self>),
+    /// An awaited process failed: its error, and where it failed (its frames, innermost first, Ex. "root.load
+    /// (main.stof:4:9)"), so an error nobody catches still says where it started.
+    AwaitError(Box<Self>, Vec<String>),
+    /// An await on a promise that can't resolve: one already awaited (a promise gives its result to one await), or
+    /// one from another call (its process is gone).
+    PromiseLost,
 
     /*****************************************************************************
      * Parse Errors.
@@ -608,12 +613,14 @@ impl Error {
     }
 
     /// The value a Stof catch block receives: thrown values as is, other errors as their debug form
-    /// (Ex. "FuncDne(\"Num.split\")"), which existing code compares against.
+    /// (Ex. "FuncDne(\"Num.split\")"), which existing code compares against. An error from an awaited process gives
+    /// what it would give without the await, so a value thrown in an async function reaches the caller's catch.
     pub fn catch_value(&self) -> Val {
         match self {
             Self::Thrown(val) => val.clone(),
             Self::ParseError(_) => Val::Str(self.to_string().into()),
             Self::Located(error, _) => error.catch_value(),
+            Self::AwaitError(error, _) => error.catch_value(),
             Self::FuncArgsInfo(_) => Val::Str("FuncArgs".into()),
             _ => Val::Str(format!("{:?}", self).into()),
         }
@@ -625,7 +632,7 @@ impl Error {
             Self::Thrown(val) => match val {
                 Val::Str(message) => message.to_string(),
                 Val::Null | Val::Void => "error thrown (null)".into(),
-                other => format!("error thrown: {other:?}"),
+                other => format!("error thrown: {}", readable(other)),
             },
             Self::AssertFailed(msg) |
             Self::AssertNotFailed(msg) |
@@ -693,7 +700,8 @@ impl Error {
             Self::Mod => "cannot take the remainder of these values (incompatible types)".into(),
             Self::AND | Self::OR | Self::XOR | Self::SHL | Self::SHR => format!("invalid operands for the bitwise {} operator", self.code()),
 
-            Self::AwaitError(error) => format!("awaited process failed: {}", error.message()),
+            Self::AwaitError(error, _) => format!("awaited process failed: {}", error.message()),
+            Self::PromiseLost => "this promise can't resolve: it was already awaited (a promise gives its result to one await), or it's from another call".into(),
             Self::Custom(message) => message.to_string(),
             Self::NullArithmetic(message) => message.clone(),
             Self::FuncArgsInfo(message) => message.clone(),
@@ -772,6 +780,17 @@ mod tests {
     }
 
     #[test]
+    /// A thrown map or list reads as data in the message a host sees (Ex. the AI package's error maps).
+    fn thrown_values_read_as_data() {
+        use crate::{model::Graph, runtime::Runtime};
+        let mut graph = Graph::default();
+        graph.parse_stof_src(r#"fn fail() { throw({'kind': 'auth', 'retry': false, 'status': 401, 'tags': ['key', 2]}); }"#, None, Default::default()).unwrap();
+        graph.quiet = true;
+        let error = Runtime::call(&mut graph, "fail", vec![]).unwrap_err();
+        assert_eq!(error.inner().to_string(), r#"error thrown: {kind: "auth", retry: false, status: 401, tags: ["key", 2]}"#);
+    }
+
+    #[test]
     /// Argument errors say what's wrong, and catch blocks still see 'FuncArgs'.
     fn argument_errors() {
         use crate::{model::Graph, runtime::Runtime};
@@ -791,5 +810,28 @@ mod tests {
         let report = Runtime::run(&mut graph, None, true).unwrap_err();
         assert!(report.contains("needs_arg"), "{report}");
         assert!(report.contains("missing argument 'v' for needs_arg(v: int)"), "{report}");
+    }
+}
+
+
+/// A thrown value as readable text without the graph (a host shows it in an error's message): maps and lists of
+/// values as `{kind: "auth", status: 401}` and `["a", 1]`, strings in them quoted, anything else as its text.
+fn readable(val: &Val) -> String {
+    let item = |val: &Val| match val {
+        Val::Str(text) => format!("{text:?}"),
+        other => readable(other),
+    };
+    match val {
+        Val::Map(map) => {
+            let pairs: Vec<String> = map.iter().map(|(key, value)| {
+                let key = match &*key.read() { Val::Str(text) => text.to_string(), other => item(other) };
+                format!("{key}: {}", item(&value.read()))
+            }).collect();
+            format!("{{{}}}", pairs.join(", "))
+        },
+        Val::List(vals) => format!("[{}]", vals.iter().map(|val| item(&val.read())).collect::<Vec<_>>().join(", ")),
+        Val::Tup(vals) => format!("({})", vals.iter().map(|val| item(&val.read())).collect::<Vec<_>>().join(", ")),
+        Val::Set(set) => format!("{{{}}}", set.iter().map(|val| item(&val.read())).collect::<Vec<_>>().join(", ")),
+        other => other.to_string(),
     }
 }

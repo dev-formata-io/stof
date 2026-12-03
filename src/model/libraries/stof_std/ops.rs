@@ -15,7 +15,7 @@
 //
 
 use std::sync::Arc;
-use crate::{model::{stof_std::{StdIns, BLOBIFY, CALLSTACK, FORMATS, FORMAT_CONTENT_TYPE, GRAPH_ID, HAS_FORMAT, HAS_LIB_FUNC, LIBS, NANO_ID, PARSE, STD_LIB, STRINGIFY}, LibFunc, Param}, runtime::{instruction::Instructions, instructions::Base, Num, NumT, Type, Val}};
+use crate::{model::{stof_std::{StdIns, BLOBIFY, CALLSTACK, FORMATS, FORMAT_CONTENT_TYPE, GRAPH_ID, HAS_FORMAT, HAS_LIB_FUNC, LIBS, NANO_ID, PARSE, RANDOM, STD_LIB, STRINGIFY}, LibFunc, Param}, runtime::{instruction::Instructions, instructions::Base, Num, NumT, Type, Val}};
 
 #[cfg(feature = "system")]
 use crate::model::stof_std::{ENV, SET_ENV, REMOVE_ENV, ENV_MAP};
@@ -283,6 +283,37 @@ assert_neq(nanoid(), nanoid(33));
         func: Arc::new(|_as_ref, _arg_count, _env, _graph| {
             let mut instructions = Instructions::default();
             instructions.push(NANO_ID.clone());
+            Ok(instructions)
+        })
+    }
+}
+
+#[inline(always)]
+/// A random number.
+pub fn std_random() -> LibFunc {
+    LibFunc {
+        library: STD_LIB.clone(),
+        name: "random".into(),
+        is_async: false,
+        docs: r#"# Std::random(min: float = 0, max: float = 1) -> float
+A random float from `min` (included) to `max` (not included), from the system's secure random generator (Ex. jitter for a retry's wait, or a sample). For a whole number, floor it.
+```rust
+const r = random();
+assert(r >= 0 && r < 1);
+const die = Num::floor(random(1, 7)) as int; // 1 to 6
+assert(die >= 1 && die <= 6);
+```
+"#.into(),
+        params: crate::params![
+            Param { name: "min".into(), param_type: Type::Num(NumT::Float), default: Some(Arc::new(Base::Literal(Val::Num(Num::Float(0.))))), },
+            Param { name: "max".into(), param_type: Type::Num(NumT::Float), default: Some(Arc::new(Base::Literal(Val::Num(Num::Float(1.))))), },
+        ],
+        return_type: None,
+        unbounded_args: false,
+        args_to_symbol_table: false,
+        func: Arc::new(|_as_ref, _arg_count, _env, _graph| {
+            let mut instructions = Instructions::default();
+            instructions.push(RANDOM.clone());
             Ok(instructions)
         })
     }

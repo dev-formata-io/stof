@@ -16,7 +16,7 @@
 
 """Stof for Python (`pip install stof`): data that carries its own logic, run sandboxed in your process."""
 
-from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Union
 
 Profile = Literal['prod', 'test', 'prod_docs', 'untrusted', 'docs']
 Message = Union[str, bytes]
@@ -46,17 +46,25 @@ class Doc:
 
     # Running
 
-    def call(self, path: str, args: Any = None) -> Any:
+    def call(self, path: str, args: Any = None, id: Optional[str] = None, timeout: Optional[float] = None) -> Any:
         """
         Call a function in the document by path. Arguments are a list (Ex. `doc.call('total', [21])`), a single
-        value, or None for no arguments. Raises ValueError with the error when the call fails.
+        value, or None for no arguments. Raises ValueError with the error when the call fails. Give it an `id` to be
+        able to stop it from another thread with `exit(id)` (it returns None then). A `timeout` (seconds, math.inf for
+        none) is this call's time limit in place of the document's (set_max_execution_time), Ex. for an agent's loop.
         """
 
-    def call_source(self, src: str, args: Any = None, node: Optional[str] = None) -> Any:
+    def exit(self, id: str) -> bool:
+        """
+        Stop a running call by the id it was given (`call(.., id=...)`), from any thread: its processes end at their
+        next step, the streams it opened close, and the call returns None. Returns whether that call was running.
+        """
+
+    def call_source(self, src: str, args: Any = None, node: Optional[str] = None, id: Optional[str] = None, timeout: Optional[float] = None) -> Any:
         """
         Call a function from Stof source without adding it to the document (Ex. a one-off script or check). The
         source's first function runs as if it were defined on node (an object path or ID, the root by default), and
-        everything the source declares is removed after the call.
+        everything the source declares is removed after the call. `id` and `timeout` are as in `call`.
         """
 
     def load(self, node: Optional[str] = None) -> int:
@@ -77,6 +85,37 @@ class Doc:
         it can't call back into the document that called it (that raises), but it can call other documents.
         """
 
+    def ai(self) -> None:
+        """
+        Give this document the AI package (@formata/ai: the Ai type, McpServer, and the adapters; see its README), so
+        its code can use them: as the root object AiPackage now, and with `import '@formata/ai'` in what you parse
+        after (a document has it once). It's built into this module: nothing to install or fetch. Call it before
+        parsing code that uses its types.
+        """
+
+    def ai_provider(self, name: str, provider: Callable[[Dict[str, Any]], Iterable[Dict[str, Any]]]) -> None:
+        """
+        Add a model provider that runs in Python, for the @formata/ai package: a provider with `'adapter': 'host'`
+        (and `'host': name`, or the same name) calls it. `provider` takes the call (a dict: `provider`, `model`,
+        `stream`, and `request`, the request as the hooks left it) and gives its events in the common format: a list,
+        or any iterable (Ex. a generator yielding them as they arrive). An exception is an error of the kind 'server';
+        give an error event (`{'type': 'error', 'error': {'kind': .., 'message': .., 'retry': ..}}`) to say more.
+        """
+
+    def mcp_login(self, server: str, secret: str, redirect_uri: str, authorize: Callable[[str], str], challenge: Optional[Dict[str, Any]] = None, client_id: Optional[str] = None, client_secret: Optional[str] = None, client_name: str = 'Stof', scope: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Log in to an MCP server with OAuth (for the @formata/ai package's McpServer), and give this document the access
+        token as the key `secret` for that server's host. You open the browser: `authorize(url)` shows the login page
+        and returns the URL the browser was sent back to (Ex. from a local server at `redirect_uri`). It finds the
+        server's authorization server, gets a client id (`client_id` as given, a Client ID Metadata Document URL, or
+        registration), logs in with PKCE, checks the answer, and gets the tokens: a dict (`access_token`,
+        `refresh_token`, `expires_at`, `scope`, and what refreshing needs) to keep (it's secret) and refresh with
+        mcp_refresh. Pass an McpServer auth error's `challenge` if you have one.
+        """
+
+    def mcp_refresh(self, secret: str, tokens: Dict[str, Any]) -> Dict[str, Any]:
+        """Get a new access token with the refresh token in `tokens` (mcp_login's), as the key `secret`."""
+
     # Access (everything is off by default)
 
     def allow_system(self) -> None:
@@ -93,6 +132,17 @@ class Doc:
         Give this document network access to these hosts only: requests (and redirects) to any other host fail. An
         entry is a host name (any port, Ex. 'api.example.com') or a host and port ('localhost:8080').
         """
+
+    def secret(self, name: str, key: str, hosts: List[str]) -> None:
+        """
+        Give this document a key for HTTP requests (Ex. an API key) that its code can use but not read:
+        `Http::secret(name)` in Stof gives a placeholder, and the key goes in its place in a request's headers (or
+        bearer), only for these hosts. A request carrying it anywhere else fails.
+        Ex. `doc.secret('anthropic', os.environ['ANTHROPIC_API_KEY'], ['api.anthropic.com'])`
+        """
+
+    def remove_secret(self, name: str) -> bool:
+        """Remove a key given with secret. Returns whether there was one."""
 
     def disallow_http_hosts(self, hosts: List[str]) -> bool:
         """

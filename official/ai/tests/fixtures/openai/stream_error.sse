@@ -1,0 +1,6 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_err3","object":"response","created_at":1764600000,"status":"in_progress","model":"gpt-5.4-2026-03-05","output":[],"usage":null,"error":null,"incomplete_details":null,"store":false},"sequence_number":0}
+
+event: error
+data: {"type":"error","code":"server_error","message":"The server had an error while processing your request.","param":null,"sequence_number":1}
+

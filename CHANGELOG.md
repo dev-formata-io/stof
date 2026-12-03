@@ -1,5 +1,374 @@
 # Changelog
 
+## 0.14.0
+
+AI in Stof: `@formata/ai`, built in, calls OpenAI, Anthropic, and compatible models, runs `#[tool]` functions and
+MCP servers' tools in agents, and puts hooks around every model and tool call, so a pricing or policy layer (Ex.
+Limitr) can meter, route, and allow them. And intents: functions declared by what they should do
+(`intent fn price(seats: int) -> int { 'the monthly price for this many seats' }`), which an executor makes work. The
+AI package has a model write them in Stof the first time they're called, in a sandbox, checked by your examples and
+checks, and runs them with no model after. Under it: streaming HTTP, keys a document can use but never see, and calls
+a host can stop. Also: functions without bodies, built-in packages, quiet caught errors, `++`/`--`/`??=`, and
+destructuring assignment.
+
+### Intents (the language)
+
+- **`intent fn name(..) -> T { what it should do }`:** a function declared by what it should do. Its body is
+  worked out on each call, like any body (with `self` and its parameters: a string, a `"""` string, or any
+  expression), and the function gives it to the document's intent executor with the function and its arguments. It
+  has an `#[intent]` attribute and the body `await intent(this, text, [args])` (`intent` is a keyword only before
+  `fn`; it's still a name anywhere else). An intent needs a body. `async intent fn` (or `intent async fn`) is async
+  like any `async fn`: a call gives a promise.
+- **`Std::intent(func, text, args)`:** runs an intent with its executor: the intent's `#[ai(obj)]`, or else the one
+  object declared with `#[intents]` (more than one is an error; a confined sealed part can't declare itself the
+  executor). An executor is any object with `fn intent(func: fn, text: str, args: list)`, its own or its type's,
+  async or not. With no executor, an intent gives null, and Stof warns once. Stof keeps where the executor is, and
+  looks again when it's gone or another `#[intents]` field is parsed (`Graph::intent_executor`).
+- **`Std::intent_executor(func)`:** the executor an intent runs with, or null.
+- **`Std::lib_funcs(lib)`:** a library's functions as signatures (Ex. `Str::split(val: str, sep: str = ..)`), from the
+  functions themselves, so they're there in every build (docs aren't). Test: `lib_funcs`.
+- **Functions without bodies:** `fn noop();` declares a function without a body. It gives null (any return type that
+  takes null), until something gives it a body. A function without a body and without the `;` is still an error.
+- **Tests:** `lang/funcs/intents.stof` (executors that are plain objects, types, and async; async intents; text
+  worked out on each call; an intent's own executor; intents that return nothing; functions without bodies; `intent` as a name) and
+  `intents_and_functions_without_bodies` (no executor, two executors, an executor that's gone, an intent without a
+  body).
+
+### Known providers set themselves up (`@formata/ai`)
+
+A model naming `anthropic` or `openai` (Ex. `'anthropic/claude-sonnet-5-5'`), when the Ai has no provider by that
+name, configures it the first time: its adapter (`anthropic`, or `openai` for the Responses API) and the key of the
+same name. So a key is all they need. A provider configured with `provider(name, ..)` is used as it is.
+`<Ai>.known_providers()` lists them. Test: `known_providers_set_themselves_up`.
+
+### Intents (`@formata/ai`)
+
+An `Ai` is an intent executor (`#[intents] Ai writer: { intent_model: '..' }`; the README's Intents section and
+`official/ai/docs/intents.md`):
+
+```stof
+#[intents]
+Ai writer: { intent_model: 'anthropic/claude-sonnet-5-5' }
+
+#[examples([([10], 100), ([50], 400)])]
+intent fn price(seats: int) -> int {
+    'The monthly price for this many seats: $10 each, 20% off at 50 or more.'
+}
+```
+
+- **Written once (the default):** the first call has the Ai's model write the function in Stof, with a `define` tool
+  (and `attempt` to try it). What it defines is parsed as untrusted source, must have the declared signature, and is
+  sealed and confined. Then its `#[examples([([args], result), ..])]` and `#[checks]` (functions given the written
+  function, which throw when it's wrong) must pass, or the model sees why and defines it again. Every call after runs
+  the written code with no model.
+- **The sandbox:** the code reads only the intent's `#[reads]` (objects, read only, as `self.<name>`) and calls only
+  its `#[calls]`: functions (`self.<name>(..)`) or objects, which grant every function in them (their own, their
+  type's, and their children's, but not an Ai's or a sealed part's inside them) and reading everything in them
+  (`self.billing.charge(..)`, `self.billing.rules.discount(..)`; with `#[each]`, a child's function is a tool named by
+  its path, Ex. `rules_discount`). It uses the pure libraries (Std, Str, Num, List, Map,
+  Set, Tup, Time, Ver, Obj: no network, files, or environment) plus its `#[libs]` (`'all'` for any library the document
+  has, for development), reaches only its `#[hosts]` (none by default), and runs at most `#[time]` per call (1s).
+- **What the model sees:** a short guide to writing Stof well (the language, its rules that trip people up, and the
+  pure libraries' functions; no docs, which production builds don't have), the task (signature, text, examples,
+  checks, what it may read and call, and the signatures of its libraries beyond the pure ones, from
+  `Std::lib_funcs`), and its tools. The README's Intents section has it all.
+- **Kept until the intent changes:** the written code stays in the document (an `Intent` under the Ai's `intents`),
+  and is written again when the intent's text, signature, or attributes change; the old code is dropped once the new
+  one passes. A call finds the code by the intent's text and attributes as it last ran (no hashing per call). An
+  intent whose text changes is written again for the new text (so text that differs on every call is written on every
+  call: that's what `#[each]` is for).
+- **Other attributes:** `#[model]`, `#[tools]` and `#[handlers]` (tools and hooks for its model's calls, Ex. a meter;
+  each request's `meta.intent` names the intent), `#[skills]`, `#[turns]`, and `#[intent_with(obj)]` (defaults for any
+  of these from an object's fields, Ex. a type with house defaults).
+- **Checks can be intents:** an intent's code given a function (a parameter of type `fn`) calls it through a gate,
+  `self.call_given(f, [args])`, since it's outside its sandbox.
+- **Every call (`#[each]`):** a model does the intent on each call, its text (worked out with the call's arguments) as
+  the prompt, the intent's `calls` and `tools` as tools and `reads` as JSON, and its answer is the result (text for a
+  `str`, else JSON).
+- **Ahead of time, and with no model:** `build_intents(within)` writes the intents an Ai runs without running them
+  (from a `#[load]` function: when the document loads, after the host gave it network and keys); `write: false` has an
+  Ai only run what was written (an unwritten intent is an `intent` error), so a document can be built in CI and
+  shipped with no model at runtime; `check_intents(within)` checks what was written again (Ex. from a `#[test]`).
+  `intent_source(func)` is the code; `forget_intent(func)` drops it.
+- **Live:** `official/ai/live/intent.ts` has a real model (Anthropic) write intents and prints what it wrote.
+- **Tests:** `tests/intent.stof`, with a mock model (written once and run without a model, examples and checks that
+  must pass, a check that's an intent, grants and the sandbox, a changed intent, built ahead and run without writing,
+  an Ai that doesn't write, every-call intents, defaults from an object, a whole object to call, libraries beyond the
+  defaults, errors).
+
+### Types as handlers: `Fn::call_on`
+
+- **`Fn::call_on(func, on, ..)`** and **`Fn::call_expanded_on(func, on, ..)`:** call a function with `self` as `on`,
+  when `on` has it (its own, or its type's, or theirs), the same as `on.name(..)` would. Anything else is an error, so
+  it can't run a function against an object it doesn't belong to. Tests: `call_on`,
+  `call_on_an_object_without_the_function`.
+- **`@formata/ai`: a type's hooks and tools work for its instances,** with the instance as `self` (an instance's own
+  function replaces its type's with the same name), so a `#[type] Meter` can be every customer's handler. Before, only
+  an object's own functions counted. `<Ai>.hooks` keeps a type's hook as `(func, instance)`, and `<Ai>.run_hook` calls
+  either kind. Test: `a_types_hooks_and_tools_run_for_its_instances`.
+
+### `@formata/ai`: models, tools, agents, and hooks in Stof
+
+The AI package, in `official/ai` (see its README): plain Stof on the primitives below, so it runs the same in every
+host. Its `pkg.stof` imports `ai.stof`, which declares the `Ai` type and imports the adapters (`adapters/mod.stof`)
+and, with the test profile, the tests (`tests/mod.stof`). `official/mod.stof` imports the official packages, and the
+repository's `pkg.stof` imports it, so `stof test` here runs their tests with Stof's.
+
+- **The `Ai` type:** an Ai holds its own providers and settings (`providers`, `max_result`, `turns`, `tool_calls`):
+  declare one (`Ai ai: {}`) or make one (`new Ai { turns: 20 }`), and extend the type to change any function (the
+  original is `self.name<Ai>(..)`). Functions that need no instance are static: `<Ai>.hooks`, `<Ai>.tools`,
+  `<Ai>.tool`, `<Ai>.plain`, `<Ai>.json`, `<Ai>.usage`, `<Ai>.estimate`, `<Ai>.failure`, ...
+- **Providers and one format:** `ai.provider(name, config)` configures any number of providers; a model is named
+  `'provider/model'`. Requests, responses, messages (text, image, tool_call, tool_result, and thinking parts), stream
+  events, usage (`input`, `output`, `cache_read`, `cache_write`, `reasoning`), and errors (`kind`, `message`, `retry`,
+  `status`) have one shape for every provider.
+- **Calls:** `ai.chat(request, handlers)` (streamed when there are event hooks), `ai.stream` / `ai.next` / `ai.close`
+  to read a stream, and `ai.count` (the adapter's count, or an estimate).
+- **Tools:** `#[tool(..)]` functions, with JSON schemas from their signatures (types, units, unions, defaults);
+  `<Ai>.tools`, `<Ai>.tool`, and `ai.run_tools`. Calls run at the same time (unless `parallel` is false), async
+  functions are awaited, and a bad argument, a thrown error, or an unknown tool is an error result the model sees.
+  Only the tools a call offered can run.
+- **Agents:** `ai.agent(request, handlers)` loops model calls and tool calls with `turns`, `tool_calls`, and `time`
+  limits, cancelling (`ctx.run.cancel`), and a result for every tool call, so a stopped run can go on.
+- **Hooks control every step:** `#[ai-before]` (change the request: max_tokens, tools, model to route; or refuse),
+  `#[ai-after]` (settle usage), `#[ai-error]` (release: every call that ran its before hooks ends with the after or
+  the error hooks), `#[ai-event]`, `#[ai-approve]` (refuse or change a tool call), and `#[ai-result]`. They're
+  collected once per call or agent run, and `<Ai>.hooks(..)` collects them once for many calls.
+- **Adapters are types** extending `AiAdapter` (`request`, `response`, `event`, `error`, and `count` and `send`, whose
+  defaults mean "estimate" and "send over HTTP"): `OpenAIChatAdapter` (Chat Completions: OpenAI and compatible
+  providers and local servers), `AnthropicAdapter`, and `MockAdapter` (answers from a script, for tests and demos), by
+  name in `<Ai>.adapters`. Extend one to change a part (Ex. a provider's usage fields).
+- **`anthropic`** (Messages API, `anthropic-version: 2026-10-21` by default): the key as `x-api-key`, alternating turns
+  (tool results in the user's turn), thinking sent back with its signature, `native` parts for blocks with no common
+  form (redacted thinking, server tools), usage with cache reads and writes (and `cache_write_1h`), the free token
+  counting endpoint for `count`, and errors by the API's type (spend caps and billing are `quota`). Caching and
+  thinking are turned on with `options` (`cache_control`, `thinking`).
+- **Retries and fallback:** an error that says trying again can help is tried again (`retries`, 2 by default) after
+  a wait (the server's `retry-after`, or exponential backoff with jitter, up to `max_delay`), then the request's
+  `fallback` models are tried in order (at once for auth, quota, and too_long). A bad request, a refusal, a cancel, or
+  a failing hook ends it, and nothing is tried again once an event reached a hook. Each try is a whole call with its
+  own hooks (`ctx.attempt`, `ctx.attempts`, `ctx.tried`, and a `retry` event), and an agent run keeps the model that
+  answered (`run.model`).
+- **MCP servers:** `McpServer` (in `mcp.stof`) is a client for remote MCP servers over Streamable HTTP. `tools()`
+  gives the server's tools for a request (`prefix` keeps two servers' names apart), and a tool call in `chat` or
+  `agent` runs on the server through the approve and result hooks; `call`, `resources`, `templates`, `read`,
+  `prompts`, `prompt` (as request messages), `discover`, and `request` for anything else. It speaks 2026-07-28
+  (stateless, `_meta` and the `Mcp-Method`/`Mcp-Name` headers on every request, JSON or SSE answers), mirrors
+  `x-mcp-header` parameters as `Mcp-Param-*` headers (base64 when needed; tools with invalid annotations are left out,
+  in `rejected`; a header mismatch reads the tool again once), and falls back to the `initialize` handshake and its
+  session for 2025-11-25 back to 2025-03-26 servers. The key is a host secret sent as a bearer token, and a refusal
+  (401, or 403 for missing scopes) carries what a host needs to run an OAuth login: `challenge` (the WWW-Authenticate
+  Bearer parameters: `resource_metadata`, `scope`, `error`) and `resource` (the server's URL). Not yet: stdio, the
+  OAuth login itself (a host API), subscriptions, and progress notifications.
+- **`openai`** (`OpenAIResponsesAdapter`, OpenAI's Responses API): stateless (`store: false`, the whole conversation
+  each call), with encrypted reasoning kept as a native part holding the reasoning item and sent back in place, its
+  summary as a thinking part, each message's `phase` kept on its text parts and sent back, and a tool call's item id
+  (`item_id`) kept and sent back. Flat function tools, `instructions`, `max_output_tokens`, usage with cached input and
+  cache writes, refusals as text, built-in tools' items as native parts, and errors from the HTTP status, an `error`
+  event, or a failed response. A provider's `store: true` lets OpenAI keep responses instead.
+- **Hosts:** `chat`, `agent`, and `count` take the request as a map (JSON from a host) and give the response or run
+  back as a map, dropping everything the call made, so `await doc.call('ai.chat', {...})` works from any host
+  (`toPlain`, new in the TypeScript SDK, turns Stof's `Map`s into plain objects). Providers the host runs:
+  `doc.aiProvider(name, provider)` in TypeScript (an async generator, or any iterable, of common events) and
+  `doc.ai_provider(name, provider)` in Python (a generator or any iterable) give the document the `AiHost` library
+  (`open`, `next`, `close`), which the new `host` adapter (`HostAdapter`) calls, streamed: hooks, tools, retries,
+  fallback, and agents work with them as with any other provider, and a call that ends early closes the host's
+  generator. Any adapter can stream a call's events itself the same way: `send` gives true, then `next(ctx)` gives
+  events and `close(ctx)` stops it. `official/ai/live/anthropic.ts` checks the package against Anthropic's API from a
+  TypeScript host with a real key.
+- **MCP login (OAuth):** `doc.mcpLogin(options)` in TypeScript (`web/mcp.ts`) and `doc.mcp_login(...)` in Python
+  log in to an MCP server as the MCP authorization spec says: the server's protected resource metadata (from its
+  challenge, by asking the server, or the well-known URLs), the authorization server's metadata (RFC 8414 or OpenID
+  Connect, its issuer checked), a client id (pre-registered, a Client ID Metadata Document, or dynamic registration),
+  PKCE (S256, required), the `resource` parameter, the answer's state and issuer checked (RFC 9207), and the code
+  traded for tokens. The document gets the access token as the McpServer's key, and `mcpRefresh` / `mcp_refresh`
+  trade the refresh token for a new one. The host opens the browser (`authorize(url)` gives back the URL it came back
+  to). Tested against a fake OAuth server in `tests/js/check.mjs` and `tests/python/smoke.py` (registration, PKCE
+  checked by the server, refresh, a forged state, another issuer's answer, another issuer's metadata).
+- **Built in:** the package is compiled (`official/ai/ai.bstf`, made by `stof run project.stof -a ai`, which `main`
+  runs too) and built into Stof, so there's nothing to install. Stof code imports it with `import '@formata/ai'`
+  (the crate's new `ai` feature, part of `full`, so the CLI and the Python module have it); a file in the package
+  directory is used instead when there is one. TypeScript: `await doc.ai()` (the SDK ships it as its own module,
+  `web/ai_bstf.ts`, imported only when `ai()` is first called, so bundlers split it off and browsers load it like any
+  module). Python: `doc.ai()`. Rust: `Graph::load_ai()`. A document has it once: loading or importing it again is
+  skipped. `tests/ai.rs` (`built_in`) checks the built-in package matches the source (every field and function, so a
+  package change without generating it again fails), and the imports.
+- **Skills:** a request's `skills` (`<Ai>.skill(text, files)` makes one from a SKILL.md: its front matter's `name`
+  and `description`, its content, and its files) are listed in the system prompt by name and description, and the
+  model reads the ones a task needs with the `read_skill` tool (a skill or one of its files), through the hooks like
+  any tool; a skill with `inline: true` is in the system prompt whole. Tests: `tests/skills.stof`.
+- **Live checks:** `official/ai/live/mcp.ts` checks the MCP client against DeepWiki's public server (its revision,
+  tools, and a call), an agent using its tools (with an Anthropic key), and a server that needs an OAuth login
+  (`MCP_OAUTH_SERVER`, in your browser). `official/ai/live/openai.ts` checks both OpenAI adapters (`openai_chat` and
+  `openai`) against OpenAI's APIs: a call from the host, streamed events, an agent with a tool, and a wrong key for
+  each, then the Responses API taking back encrypted reasoning, phases, and call item ids across turns, and cached
+  input on a repeated prefix (`OPENAI_API_KEY`, `MODEL`). `live/package.ts` has what the live scripts share.
+- **Guides:** `official/ai/docs/`: getting started, providers, tools and agents, hooks (metering, routing, allowing
+  tools), MCP servers (OAuth included), and hosts (TypeScript, Python, Rust). Their examples run as written (the mock
+  provider stands in for keys). They aren't in the package; the README stays the reference.
+- **The Stof skill knows it:** `SKILL.md` (in `content/` and `plugin/skills/stof/`) has an AI section, and
+  `references/ai.md` is the package's README (`npm run skill` in `web/` copies it, with the library references);
+  `content/stof.zip` is rebuilt from the plugin's skill, and the plugin is 0.14.0.
+- **Numbers from JavaScript hosts:** a JavaScript number is a float in Stof, so `max_tokens: 100` from a TypeScript
+  host went out as `100.0`, which Anthropic refuses ("Input should be a valid integer"). Request bodies (`<Ai>.json`)
+  now write whole floats as integers, all the way down (`<Ai>.whole`): JSON has one kind of number.
+- **Parts and events for every adapter:** thinking parts keep a `signature` (event `thinking_signature`), an
+  adapter can give a whole part (event `part`), Ex. a `native` one, text parts keep a message's `phase` (a new phase
+  starts a new part), and tool call parts the provider's `item_id`.
+- **Tests:** each test file is an Ai of its own. `tests/ai.rs` runs them (also one at a time, failing any that leaves
+  objects behind), checks that the prod profile leaves the tests out, and makes calls over HTTP to a local server
+  playing recorded Chat Completions and Anthropic responses and MCP servers, modern and legacy (`--features http`).
+
+### A document can give its own keys
+
+`Http::secret(name, key, hosts)` gives the document a key of its own, for the CLI (which has no host to give keys) and
+your own scripts: `Http::secret('openai', env('OPENAI_API_KEY'), ['api.openai.com'])`. It goes only to its hosts, like
+a host's key, and the placeholder is the same, so `key: 'openai'` on an AI provider works either way. A key the host
+gave with that name wins (the document's is ignored, and a host's key given later replaces it), so the same document
+runs in an app with the app's key. The document has the key, so this is for documents you wrote; a confined sealed part
+can't give keys. Like the rest of `Http`, it's there once the host allows `Http`: the CLI does before it
+parses (so an `#[init]` function can give keys), and an app gives a document its keys after `allowHttp`. `Http::secret(name)` is unchanged.
+
+- **Rust:** `HttpSecret` has `document` (whether the document gave it).
+- **TypeScript:** Stof adds the document's keys to `Http.fetch` and `Http.stream` calls (after the confined part's
+  hosts), and the SDK uses them when the host gave no key with that name.
+- **Tests:** `document_secret_goes_to_its_host`, `document_secret_keeps_its_hosts`, `host_secret_wins`,
+  `confined_part_cant_give_secrets`, and a check.mjs check.
+
+### Built-in packages, and bstf of one object
+
+- **`Graph::register_package(name, bstf)`** (JS: `registerPackage`): a package without a file. `import '@name'` uses
+  it when the package directory has no file for it (or the document can't read files), once per document.
+- **A bstf of one object** (`blobify('bstf', self.package)`) imported into an object brings that object's contents.
+  Before, nothing came: only a main root was absorbed, and such a bstf has none.
+
+### Caught errors stay quiet
+
+The runtime printed an "await error" report each time an awaited process failed, and a timeout report each time an
+await or sleep ran out of time, even when the code caught the error: retries, fallbacks, and any `try` around an
+`await` printed noise. Nothing is printed there now. An error nobody catches is reported as before, and its report
+now says where it started: an awaited process's frames follow the caller's, under "in the awaited call:".
+
+- **A thrown map or list reads as data** in the message a host sees: `error thrown: {kind: "auth", status: 401}`,
+  not Rust's debug form (`Map({Inline(Str("kind")): ..})`). Test: `error::tests` (`thrown_values_read_as_data`).
+- **Rust:** `Error::AwaitError` carries the awaited process's frames: `AwaitError(Box<Error>, Vec<String>)`.
+- Test: `runtime::stop_tests` (`an_awaited_error_says_where_it_started`).
+
+### TypeScript SDK: doc.ts in three files
+
+`web/doc.ts` keeps the document (`StofDoc`); the Http library it gives documents (fetch, streams, keys, and the host
+checks) is in `web/http.ts`, and the AI host providers (`aiProvider`) and `toPlain` in `web/ai.ts`. Nothing about the
+API changed: `doc.js` exports the same names.
+
+### `Std::random`
+
+`random(min = 0, max = 1)` gives a float from `min` (included) to `max` (not included), from the system's secure
+random generator (through `nanoid`, so it needs no new dependency and works in every build, wasm included). Ex. jitter
+for a retry's wait: the AI package uses it. Test: `libs/std.stof` (`random_numbers`, `random_range_errors`).
+
+### A value thrown in an async function reaches the caller's catch
+
+`try { await self.load(); } catch (e: map) { .. }` now receives the value `load` threw, as it would without the
+await; before, the catch got the error's debug text (`'AwaitError(Thrown(..))'`). A runtime error's code is also the
+same as without the await (Ex. `'NullArithmetic(..)'`, not `'AwaitError(NullArithmetic(..))'`). The message (the
+second catch variable) is unchanged: it still says the error came from an awaited process. Test:
+`lang/async/mod.stof` (`thrown_values_through_await`).
+
+### An await that can't resolve is an error; a test that never finishes fails
+
+- **Awaiting a promise again** (a promise gives its result to one await), or awaiting a promise from another call,
+  used to wait forever: the call ended with "not implemented", and a test hung there counted as passed. It's now an
+  error the awaiting code can catch: `PromiseLost` ("this promise can't resolve: it was already awaited ..., or it's
+  from another call"). It's checked only when nothing else is running, so busy steps cost nothing.
+- **The test runner** counted every test that didn't fail as passed, including tests that never finished (Ex. two
+  processes awaiting each other). A test passes now only when it finished; the rest are reported as unfinished and
+  fail.
+- Tests: `lang/async/mod.stof` (`awaiting_twice_is_an_error`), and `runtime::stop_tests` (`a_promise_from_another_call`,
+  `an_unfinished_test_fails`). Limitr's 395 tests pass on it.
+
+### AI layer foundations: streaming HTTP, keys, and stopping calls
+
+The runtime pieces the AI package (`official/ai`) and Limitr's routing build on. Spec: "Stof AI Layer — Design Spec".
+
+- **`Http::stream`, `Http::next`, `Http::close`:** `await Http::stream(url, ...)` takes `Http::fetch`'s arguments plus
+  `idle` (the most time between chunks) and returns once the status and headers are in (the same map, with no
+  `bytes`). `await Http::next(resp)` gives the next chunk as a blob, or with `'sse'` the next server-sent event as a
+  map (`event`, `data`, `id`), and null at the end; an error (too large for `max`, `idle` passed, the connection
+  dropped) is thrown once. `Http::close(resp)` stops the download. A stream belongs to its document and to the host
+  call that opened it: any process in that call can read it, and it closes once the call is over. Natively a
+  background task reads into a 64-chunk buffer, so a slow reader slows the download instead of filling memory;
+  without tokio, `next` reads from the connection. Server-sent events are parsed in Rust, by the same parser in every
+  host (the JS host uses it through `StofSse`).
+- **`Http::secret(name)`, keys code can use but not read:** the host gives `secret(name, key, hosts)` (Rust
+  `Graph::http_secret`, Python `doc.secret`, JS `doc.secret`; and `remove_secret` / `removeSecret`). `Http::secret`
+  gives a placeholder (`{{stof.secret:name}}`); the host puts the key in its place in header values and `bearer`
+  only, and only for that key's hosts. A request carrying it anywhere else, or naming a key that isn't there, fails.
+  A request with a key follows redirects only on the same host natively and in Node (reqwest strips `Authorization`
+  on other hosts, but not custom headers like `x-api-key`), and none in browsers.
+- **Stopping a call from the host:** `CallToken` (Rust): `Runtime::call_stoppable` / `call_source_stoppable` /
+  `eval_stoppable` take one, and `token.stop()` from any thread ends the call's processes at their next step (busy
+  loops included, checked with the clock every 256 instructions), closing its streams; the result is void. Python:
+  `doc.call(.., id='run-1')` and `doc.exit('run-1')` from another thread (it returns None). JS: `doc.call` is unchanged;
+  `doc.procCall(path, args, options)` gives `{ id, result }`, and `doc.exit(id)` stops it, even before its first step
+  (its result is undefined).
+- **A call's own time limit:** a long run (Ex. an agent's loop) gets its own limit in place of the document's max
+  execution time (2 minutes by default), and every other call keeps the document's. Rust: `CallToken::with_limit(..)`
+  (`None` for no limit). Python: `doc.call(.., timeout=1800)` and `call_source(.., timeout=..)`, in seconds
+  (`math.inf` for none). JS: `doc.procCall(path, args, { timeout: 30 * 60_000 })`, in milliseconds (`null` for none).
+  Async processes the call starts share its limit.
+- **JavaScript: a busy loop no longer freezes the page.** A step ran a process until it finished or waited, so a loop
+  with nothing to wait on held the event loop until the max execution time (2 minutes by default). The JavaScript
+  host's calls now hand back control every 20ms (`Runtime::slice`, between instructions), so timers, other work, and
+  `doc.exit(id)` get their turn. Native calls are unchanged.
+- **`await` binds to the value right after it**, like `typeof`, `!`, and `-`: `await x == null` is
+  `(await x) == null`, and `await a() + await b()` adds the two results. Before, it took the whole rest of the
+  expression, so `await x == null` awaited the comparison (`false`). A call chain is still one value, awaited whole
+  (`await self.open().next()`, as in JavaScript), and `await async { .. }` awaits the block it starts. Code that meant
+  to await a larger expression needs parentheses: `await (a ?? b)`. Tested in `lang/async` (`await_binds_tightly`).
+- **`Fn::params(func, true)`:** each parameter as a map: `name`, `type`, `default` (whether it has one).
+- **JS: request times and sizes keep their units:** `Http.fetch(url, timeout = 500ms)` waited 500 seconds in JS
+  (a JS number has no units); `timeout` and `idle` now arrive in seconds and `max` in bytes, as natively.
+- **Error messages from requests** include their cause (Ex. why a redirect wasn't followed), not only reqwest's
+  outer message.
+- Measured for the AI package: parsing a streamed event's JSON into a `using` object and dropping it costs about
+  11 us, so the package uses `parse` and `stringify` (no new JSON functions).
+- The Http import test that reads a PNG only reads it with the "image" feature (`served::any_format` runs without it).
+- Tests: `http::tests` (keys, streams, SSE split anywhere, limits, closing, hand-off between processes, stopping),
+  `http::sse` (the parser), `runtime::stop_tests`, `libs/fn.stof` (`params_detailed`), `tests/python/smoke.py`
+  (AI primitives), and `tests/js/check.mjs` (the same for the JS host).
+- **Rust:** `HttpIns::SendRequest` takes a bool (streamed); `ProcEnv::stop`, `Runtime::stop` / `set_stop`.
+
+### Assignment gaps closed, `++`, `--`, and `??=`
+
+- **Compound assignment on an item or a computed field:** `l[i] += 1`, `m['k'] *= 2`, `t[0] -= 1`, `nested[0][1] <<= 2`,
+  `self.customer(id).count += 1`, and `objs[0].inner.n -= 1` work as `x op= v` does on a variable. What's before
+  the place is evaluated once (`f()[i()] += 1` calls `f` and `i` once), then the current value (an object's own
+  `get`, or its library's), then `v`, then the place is set (`set`). Binary operators no longer take the start of a
+  compound assignment (`m['b'] <<= 2` was a parse error).
+- **Destructuring assignment:** `[a, b] = [b, a];` swaps (the whole value is taken first), `(key, value) = pair;`,
+  `[self.first, _] = list;`, and nested `[a, [b, c]] = ...` assign variables or fields that exist, as `a = v` does
+  (a list taken apart is copied, and a constant can't be assigned). A missing item is null.
+- **`Tup.set`:** `t[i] = v` sets a tuple's item, as a reference to it (`&t[i]`) already could. Its length never changes.
+- **Increment and decrement:** `x++` and `x--` add or subtract 1 and give the value before; `++x` and `--x` give the
+  value after. On a variable, a field, an item (`l[i]++`, `m['k']--`), or a field of a computed object
+  (`self.customer(id).count++`), with what's before the place evaluated once, as in a compound assignment. A number
+  only (anything else, null included, is an error), and a constant can't change. `++` on anything else (`5++`,
+  `self.f()++`) is a parse error that says so; `--5` is still `-(-5)`.
+- **Null assignment:** `x ??= v` assigns `v` when `x` is null, and only then evaluates it (null only: `0` and `''`
+  stay). In the same places as `++`; a field that isn't there is created, as `=` does. It gives the place's value
+  after, so `(groups[k] ??= []).push_back(x)` adds to the list in the map (assigning stores a copy of a collection).
+  The rest of the expression is the value (`x ??= a ?? b`). `5 ??= 1` is a parse error that says so.
+- **A hyphen in a name needs a letter, digit, `_`, or `@` after it:** `my-field` and `api-key-2` are names as before,
+  but `i--` is now `i` then `--` (it was a name, `i--`), and `a--b` is `a--` then `b`. A name can't end in a hyphen.
+- **A `for` loop's third part can be any expression** (`for (let i = 0; i < n; i++)`), not only an assignment. Its
+  value isn't kept.
+- Tested in `lang/assignment.stof` (`compound_assignment_on_items`, `compound_assignment_on_computed_fields`,
+  `destructuring_assignment`, `tuple_items`, `increment_and_decrement`, `increment_fields`, `increment_errors`, `null_assignment`,
+  `null_assignment_errors`), which
+  fail on 0.13.0, and `parser::ident` (`hyphens`).
+- **Rust:** new instructions `CompoundAssignIns` (with `CompoundTarget::Index` or `Field`), `DestructureAssignIns`,
+  `StepIns` (with `StepTarget::Variable`, `Index`, or `Field`), and `NullAssignIns`.
+
 ## 0.13.0
 
 ### Performance: instructions run in frames

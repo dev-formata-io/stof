@@ -1,0 +1,28 @@
+{
+  "id": "msg_01Aq9w938a90dw8q",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-5-5",
+  "content": [
+    {
+      "type": "text",
+      "text": "Looking it up."
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_01A09q90qw90lq917835",
+      "name": "lookup_order",
+      "input": {
+        "id": 1042
+      }
+    }
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 388,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 21
+  }
+}

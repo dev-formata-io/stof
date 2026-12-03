@@ -45,6 +45,10 @@ pub mod libraries;
 pub mod cautious;
 
 pub mod seal;
+
+#[cfg(feature = "ai")]
+/// Packages built into the crate (Ex. the AI package, with the "ai" feature).
+pub mod builtin;
 pub use seal::{Seals, SealOptions};
 pub use libraries::*;
 

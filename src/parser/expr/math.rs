@@ -15,8 +15,8 @@
 //
 
 use std::sync::Arc;
-use nom::{IResult, Parser, branch::alt, bytes::complete::tag, character::complete::{char, space0}, combinator::map, multi::{many0, many0_count}, sequence::{pair, preceded}};
-use crate::{parser::{doc::StofParseError, expr::{async_expr, await_expr, block_expr, fmt_str::{formatted_string_expr, triple_string_expr}, graph::graph_expr, list_expr, literal::literal_expr, map_expr, set_expr, switch_expr, paren_expr, typename_expr, typeof_expr}, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{block::Block, empty::value_of, ops::{Op, OpIns}, Base, NOOP, NOT_TRUTHY, TRUTHY}, Num, Val}};
+use nom::{IResult, Parser, branch::alt, bytes::complete::tag, character::complete::{char, space0}, combinator::{map, not}, multi::{many0, many0_count}, sequence::{pair, preceded, terminated}};
+use crate::{parser::{doc::StofParseError, expr::{async_expr, await_expr, block_expr, fmt_str::{formatted_string_expr, triple_string_expr}, graph::graph_expr, list_expr, literal::literal_expr, map_expr, set_expr, switch_expr, paren_expr, typename_expr, typeof_expr}, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{block::Block, call::FuncCall, empty::value_of, step::{StepIns, StepTarget}, ops::{Op, OpIns}, Base, NOOP, NOT_TRUTHY, TRUTHY}, Num, Val}};
 
 
 /// Parse a math expr.
@@ -68,10 +68,10 @@ pub(self) fn compare(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofPar
             map(preceded(pair(tag("<="), whitespace), add_sub), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::LessOrEq, rhs: value_of(ins) }
             }),
-            map(preceded(pair(char('>'), whitespace), add_sub), |ins| {
+            map(preceded(pair(terminated(char('>'), not(tag(">="))), whitespace), add_sub), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::Greater, rhs: value_of(ins) }
             }),
-            map(preceded(pair(char('<'), whitespace), add_sub), |ins| {
+            map(preceded(pair(terminated(char('<'), not(tag("<="))), whitespace), add_sub), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::Less, rhs: value_of(ins) }
             })
         ))
@@ -88,10 +88,10 @@ pub(self) fn add_sub(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofPar
     let (input, mut lhs) = mul_div(input)?;
     let (input, ops) = many0(
         alt((
-            map(preceded(pair(char('-'), whitespace), mul_div), |ins| {
+            map(preceded(pair(terminated(char('-'), not(char('='))), whitespace), mul_div), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::Sub, rhs: value_of(ins) }
             }),
-            map(preceded(pair(char('+'), whitespace), mul_div), |ins| {
+            map(preceded(pair(terminated(char('+'), not(char('='))), whitespace), mul_div), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::Add, rhs: value_of(ins) }
             })
         ))
@@ -108,13 +108,13 @@ pub(self) fn mul_div(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofPar
     let (input, mut lhs) = bitwise(input)?;
     let (input, ops) = many0(
         alt((
-            map(preceded(pair(char('*'), whitespace), bitwise), |ins| {
+            map(preceded(pair(terminated(char('*'), not(char('='))), whitespace), bitwise), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::Mul, rhs: value_of(ins) }
             }),
-            map(preceded(pair(char('/'), whitespace), bitwise), |ins| {
+            map(preceded(pair(terminated(char('/'), not(char('='))), whitespace), bitwise), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::Div, rhs: value_of(ins) }
             }),
-            map(preceded(pair(char('%'), whitespace), bitwise), |ins| {
+            map(preceded(pair(terminated(char('%'), not(char('='))), whitespace), bitwise), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::Mod, rhs: value_of(ins) }
             })
         ))
@@ -131,19 +131,19 @@ pub(self) fn bitwise(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofPar
     let (input, mut lhs) = primary(input)?;
     let (input, ops) = many0(
         alt((
-            map(preceded(pair(char('&'), whitespace), primary), |ins| {
+            map(preceded(pair(terminated(char('&'), not(char('='))), whitespace), primary), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::BAND, rhs: value_of(ins) }
             }),
-            map(preceded(pair(char('|'), whitespace), primary), |ins| {
+            map(preceded(pair(terminated(char('|'), not(char('='))), whitespace), primary), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::BOR, rhs: value_of(ins) }
             }),
-            map(preceded(pair(char('^'), whitespace), primary), |ins| {
+            map(preceded(pair(terminated(char('^'), not(char('='))), whitespace), primary), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::BXOR, rhs: value_of(ins) }
             }),
-            map(preceded(pair(tag("<<"), whitespace), primary), |ins| {
+            map(preceded(pair(terminated(tag("<<"), not(char('='))), whitespace), primary), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::BSHL, rhs: value_of(ins) }
             }),
-            map(preceded(pair(tag(">>"), whitespace), primary), |ins| {
+            map(preceded(pair(terminated(tag(">>"), not(char('='))), whitespace), primary), |ins| {
                 OpIns { lhs: NOOP.clone(), op: Op::BSHR, rhs: value_of(ins) }
             })
         ))
@@ -162,7 +162,7 @@ pub(crate) fn primary(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofPa
 
     let (input, not_count) = many0_count(char('!')).parse(input)?;
     if not_count > 0 {
-        let (input, ins) = atom.parse(input)?;
+        let (input, ins) = operand.parse(input)?;
         
         let mut block = Block::default();
         block.ins.push_back(ins);
@@ -178,13 +178,77 @@ pub(crate) fn primary(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofPa
     }
 
     let (input, ins) = alt((
-        atom,
-        map(preceded(char('-'), atom), |ins| {
+        operand,
+        map(preceded(char('-'), operand), |ins| {
             Arc::new(OpIns { lhs: Arc::new(Base::Literal(Val::Num(Num::Int(-1)))), op: Op::Mul, rhs: value_of(ins) }) as Arc<dyn Instruction>
         })
     )).parse(input)?;
     let (input, _) = space0(input)?;
     Ok((input, ins))
+}
+
+/// An atom, or an increment or decrement of one: `x++`, `x--` (the value before), `++x`, `--x` (the value after).
+/// The operator is next to the variable, field, or item it changes. `--5` is still `-(-5)`.
+fn operand(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofParseError> {
+    for (op, inc) in [("++", true), ("--", false)] {
+        if let Some(rest) = input.strip_prefix(op) {
+            if let Ok((rest, target)) = atom(rest) {
+                if let Some(step) = step_of(&target, inc, false) { return Ok((rest, step)); }
+            }
+            if inc { return Err(nom::Err::Failure(StofParseError::from("'++' changes a variable, field, or item"))); }
+        }
+    }
+    let (rest, target) = atom(input)?;
+    for (op, inc) in [("++", true), ("--", false)] {
+        if let Some(after) = rest.strip_prefix(op) {
+            if let Some(step) = step_of(&target, inc, true) { return Ok((after, step)); }
+            if inc { return Err(nom::Err::Failure(StofParseError::from("'++' changes a variable, field, or item"))); }
+        }
+    }
+    Ok((rest, target))
+}
+
+/// The increment or decrement of what `target` loads, if it's a place that can be set (see place_of).
+fn step_of(target: &Arc<dyn Instruction>, inc: bool, post: bool) -> Option<Arc<dyn Instruction>> {
+    let (mut block, target) = place_of(target)?;
+    block.ins.push_back(Arc::new(StepIns { target, inc, post }));
+    Some(if block.ins.len() == 1 { block.ins.pop_back()? } else { Arc::new(block) })
+}
+
+/// The place `target` loads from, if it can be set: a variable or field by path (`x`, `self.count`), an item (`l[i]`,
+/// `f()[0]`), or a field of a computed object (`self.customer(id).count`). The block puts what the place needs on the
+/// stack (the collection and key, or the object), evaluated once.
+pub(crate) fn place_of(target: &Arc<dyn Instruction>) -> Option<(Block, StepTarget)> {
+    let any = target.as_dyn_any();
+    let mut block = Block::default();
+    if let Some(Base::LoadVariable(path, false, false)) = any.downcast_ref::<Base>() {
+        return Some((block, StepTarget::Variable(path.clone())));
+    }
+    let index = |call: &FuncCall| (!call.as_ref && !call.cnull && call.args.len() == 1).then(|| call.args[0].clone());
+    if let Some(call) = any.downcast_ref::<FuncCall>() {
+        // `l[i]` is `l.get(i)`
+        let path = call.search.as_deref()?.strip_suffix(".get")?;
+        if call.stack || path.is_empty() { return None; }
+        block.ins.push_back(Arc::new(Base::LoadVariable(path.into(), false, false)));
+        block.ins.push_back(value_of(index(call)?));
+        return Some((block, StepTarget::Index));
+    }
+    let steps = any.downcast_ref::<Block>()?;
+    if steps.ins.len() < 2 { return None; }
+    block.ins = steps.ins.clone();
+    let last = block.ins.pop_back()?;
+    let last = last.as_dyn_any();
+    if let Some(call) = last.downcast_ref::<FuncCall>() {
+        // `f()[i]`, `l[0][1]`: what's before, then `.get(i)`
+        if !call.stack || call.search.as_deref() != Some("get") { return None; }
+        block.ins.push_back(value_of(index(call)?));
+        return Some((block, StepTarget::Index));
+    }
+    if let Some(Base::LoadVariable(path, true, false)) = last.downcast_ref::<Base>() {
+        // `self.customer(id).count`: the object, then the field
+        return Some((block, StepTarget::Field(path.clone())));
+    }
+    None
 }
 
 /// Smallest instruction in a math expr.

@@ -1,0 +1,46 @@
+{
+  "id": "chatcmpl-CdQ2a1bF0z7uWm3oYkH9xR4tL6pVe",
+  "object": "chat.completion",
+  "created": 1764600100,
+  "model": "gpt-4o-2024-08-06",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "refusal": null,
+        "tool_calls": [
+          {
+            "id": "call_Zr3kP0aQm1",
+            "type": "function",
+            "function": {
+              "name": "lookup_order",
+              "arguments": "{\"id\":1042}"
+            }
+          }
+        ],
+        "annotations": []
+      },
+      "logprobs": null,
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 388,
+    "completion_tokens": 17,
+    "total_tokens": 405,
+    "prompt_tokens_details": {
+      "cached_tokens": 0,
+      "audio_tokens": 0
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 0,
+      "audio_tokens": 0,
+      "accepted_prediction_tokens": 0,
+      "rejected_prediction_tokens": 0
+    }
+  },
+  "service_tier": "default",
+  "system_fingerprint": "fp_6b1a2a8c4e"
+}

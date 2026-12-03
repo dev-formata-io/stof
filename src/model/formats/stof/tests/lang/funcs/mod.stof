@@ -26,6 +26,7 @@ import './libcalls' as self.LibCalls;
 import './scoping' as self.Scoping;
 import './expr_body' as self.ExprBody;
 import './calls' as self.Calls;
+import './intents' as self.Intents;
 
 
 #[test]

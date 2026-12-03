@@ -1,0 +1,397 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+// Tests of intents run by an Ai: functions a model writes (in a sandbox, checked by examples and checks) the first
+// time they're called and runs every call after, and intents a model does on every call. A mock model is the writer;
+// each intent names this Ai as its executor (#[ai(self)]).
+
+Ai IntentTests: {
+    fn mock(name: str, script: list) -> str {
+        self.provider(name, {'adapter': 'mock', 'script': script});
+        name
+    }
+
+    /// A model's reply that defines the code.
+    fn define(code: str) -> map {
+        {'tool_calls': [{'name': 'define', 'args': {'code': code}}]}
+    }
+
+    /// The model calls a provider got.
+    fn calls(provider: str) -> int {
+        self.providers.get(provider).requests.len()
+    }
+
+    /// The tool results the model saw on its last call.
+    fn results(provider: str) -> list {
+        const out = [];
+        for (const message in self.providers.get(provider).requests.back().get('messages')) {
+            if (message.get('role') != 'tool') continue;
+            for (const part in message.get('content')) out.push_back(part.get('content'));
+        }
+        out
+    }
+
+    /// What an intent wrote (its Intent).
+    fn work(func: fn) -> obj {
+        for (const work in self.intents.children()) if (work.at == <Ai>.intent_at(func) && work.accepted) return work;
+        null
+    }
+
+
+    #[ai(self)]
+    #[model('intent-greet/m')]
+    #[examples([(['Ada'], 'Hello, Ada!')])]
+    intent fn greet(name: str) -> str { 'a greeting for the name' }
+
+    #[test]
+    fn written_once_then_run_without_a_model() {
+        self.mock('intent-greet', [
+            self.define("fn greet(name: str) -> str { 'Hi ' + name }"),
+            self.define("fn greet(name: str) -> str { `Hello, ${name}!` }"),
+            {'text': 'Done.'},
+        ]);
+        assert_eq(self.greet('Grace'), 'Hello, Grace!');
+        assert_eq(self.results('intent-greet'), [
+            'defined, but with ["Ada"] it gave "Hi Ada", not "Hello, Ada!". Fix it and define it again.',
+            'defined, and it passed: reply that you are done.',
+        ], 'the examples must pass');
+        assert_eq(self.greet('CJ'), 'Hello, CJ!');
+        assert_eq(self.calls('intent-greet'), 3, 'written once: no model after');
+        assert_eq(self.intent_source(self.greet), "fn greet(name: str) -> str { `Hello, ${name}!` }");
+
+        const sent = self.providers.get('intent-greet').requests[0];
+        assert(sent.get('messages')[0].get('content').contains('Write this Stof function: `fn greet(name: str) -> str`\n\nIt should: a greeting for the name'));
+
+        const sandbox = sealed(self.work(self.greet).code);
+        assert(sandbox.get('removable'));
+        const confined = sandbox.get('confined')[0];
+        const libs = <Intent>.default_libs();
+        libs.sort();
+        assert_eq(confined.get('libs'), libs);
+        assert_eq(confined.get('hosts'), [], 'no network');
+        assert_eq(confined.get('time'), 1s);
+        assert(self.forget_intent(self.greet), 'what was written stays until it is forgotten');
+        assert_eq(self.intent_source(self.greet), null);
+    }
+
+    fn says_hi(polite: fn) {
+        assert_eq(polite('Bo'), 'Hi, Bo.', 'a greeting with a period');
+    }
+
+    checked: {
+        #[ai(super)]
+        #[model('intent-checked/m')]
+        #[checks(super.says_hi)]
+        intent fn polite(name: str) -> str { 'a polite greeting' }
+    }
+
+    #[test]
+    fn checks_must_pass() {
+        self.mock('intent-checked', [
+            self.define("fn polite(name: str) -> str { 'Hi ' + name }"),
+            self.define("fn polite(name: str) -> str { `Hi, ${name}.` }"),
+            {'text': 'Done.'},
+        ]);
+        assert_eq(self.checked.polite('Ada'), 'Hi, Ada.');
+        assert(self.results('intent-checked')[0].contains('the check says_hi failed: assertion failed: a greeting with a period'), self.results('intent-checked')[0]);
+        assert_eq(self.check_intents(self.checked), 1, 'checked again');
+        self.forget_intent(self.checked.polite);
+    }
+
+    #[ai(self)]
+    #[model('intent-meta/m')]
+    intent fn adds_one(func: fn) { 'check that the function adds one to a number: throw when it does not' }
+
+    #[ai(self)]
+    #[model('intent-meta/m')]
+    #[checks(self.adds_one)]
+    intent fn plus_one(n: int) -> int { 'add one to n' }
+
+    #[test]
+    fn a_check_can_be_an_intent() {
+        // plus_one's writer defines it; its check (an intent too) is written then, and checks it
+        self.mock('intent-meta', [
+            self.define('fn plus_one(n: int) -> int { n + 1 }'),
+            self.define("fn adds_one(func: fn) { if (self.call_given(func, [1]) != 2) throw('it does not add one'); }"),
+            {'text': 'Done.'},
+            {'text': 'Done.'},
+        ]);
+        assert_eq(self.plus_one(41), 42);
+        assert_eq(self.calls('intent-meta'), 4);
+        assert(self.intent_source(self.adds_one).contains('call_given'));
+        self.forget_intent(self.plus_one);
+        self.forget_intent(self.adds_one);
+    }
+
+    #[ai(self)]
+    #[model('intent-never/m')]
+    #[turns(3)]
+    #[examples([([], 1)])]
+    intent fn never() -> int { 'never right' }
+
+    #[test]
+    fn an_intent_that_isnt_written_is_an_error() {
+        self.mock('intent-never', [self.define('fn never() -> int { 2 }'), self.define('fn never() -> str { 1 }'), {'text': 'I give up.'}]);
+        let error = null;
+        try { self.never(); } catch (e: map) { error = e; }
+        assert_eq(error.get('kind'), 'intent');
+        assert(error.get('message').contains("the intent never wasn't written: its signature is `fn never() -> str`, not `fn never() -> int`"), error.get('message'));
+        assert_eq(self.intent_source(self.never), null, 'nothing kept');
+        assert_eq(self.work(self.never), null);
+    }
+
+    catalog: {
+        int apples: 3
+        int pears: 5
+    }
+
+    fn price(fruit: str) -> int { fruit == 'apples' ? 2 : 4 }
+
+    secret_place: {
+        str code: 'not for the model'
+    }
+
+    #[ai(self)]
+    #[model('intent-grants/m')]
+    #[reads(self.catalog)]
+    #[calls(self.price)]
+    #[examples([([], 26)])]
+    #[time(10s)]   // wall-clock time, and the package's tests run at once
+    intent fn total() -> int { 'the cost of all the fruit in the catalog' }
+
+    #[test]
+    fn it_uses_only_what_it_was_given() {
+        self.mock('intent-grants', [
+            self.define("fn total() -> int { str(env('HOME')).len() }"),
+            self.define("fn total() -> int { root.TestAiIntent.secret_place.code.len() }"),
+            self.define('fn total() -> int { let sum = 0; for (const (name, count) in self.catalog.fields()) sum += count * self.price(name); sum }'),
+            {'text': 'Done.'},
+        ]);
+        assert_eq(self.total(), 26);
+        const [env, elsewhere, passed] = self.results('intent-grants');
+        assert(env.contains('it threw'), `no environment: ${env}`);
+        assert(elsewhere.contains('it threw') || elsewhere.contains('it gave'), elsewhere);
+        assert(!elsewhere.contains('17'), 'nothing outside what it was given');
+        assert(passed.contains('passed'));
+        const prompt = self.providers.get('intent-grants').requests[0].get('messages')[0].get('content');
+        assert(prompt.contains('It can read self.catalog') && prompt.contains('It can call `fn price(fruit: str) -> int` as self.price(..)'), prompt);
+        self.forget_intent(self.total);
+    }
+
+    str doubling: 'double the number'
+
+    #[ai(self)]
+    #[model('intent-change/m')]
+    intent fn twice(n: int) -> int { self.doubling }
+
+    #[test]
+    fn a_changed_intent_is_written_again() {
+        self.mock('intent-change', [self.define('fn twice(n: int) -> int { n * 2 }'), {'text': 'Done.'}, self.define('fn twice(n: int) -> int { n + n }'), {'text': 'Done.'}]);
+        assert_eq(self.twice(2), 4);
+        assert_eq(self.twice(5), 10);
+        assert_eq(self.calls('intent-change'), 2, 'the same intent: written once');
+        self.doubling = 'double the number, by adding it to itself';   // its text is worked out on each call
+        assert_eq(self.twice(3), 6);
+        assert_eq(self.calls('intent-change'), 4, 'written again');
+        let kept = 0;
+        for (const work in self.intents.children()) if (work.at == <Ai>.intent_at(self.twice)) kept += 1;
+        assert_eq(kept, 1, 'the old one is dropped');
+        assert_eq(self.intent_source(self.twice), 'fn twice(n: int) -> int { n + n }');
+        assert(self.forget_intent(self.twice));
+    }
+
+    built: {
+        #[ai(super)]
+        #[model('intent-build/m')]
+        intent fn halve(n: int) -> int { 'half the number, rounded down' }
+    }
+
+    #[test]
+    fn built_ahead_then_run_without_writing() {
+        self.mock('intent-build', [self.define('fn halve(n: int) -> int { n / 2 }'), {'text': 'Done.'}]);
+        assert_eq(self.build_intents(self.built), 1, 'written when built');
+        assert_eq(self.build_intents(self.built), 0, 'once');
+        assert_eq(self.calls('intent-build'), 2);
+        self.write = false;   // from here, it only runs what was written
+        assert_eq(self.built.halve(9), 4);
+        self.write = true;
+        assert_eq(self.calls('intent-build'), 2, 'no model when it runs');
+        self.forget_intent(self.built.halve);
+    }
+
+    #[ai(self)]
+    #[model('intent-unwritten/m')]
+    intent fn unwritten() -> int { 'never written' }
+
+    #[test]
+    fn an_ai_that_doesnt_write() {
+        self.write = false;
+        let error = null;
+        try { self.unwritten(); } catch (e: map) { error = e; }
+        self.write = true;
+        assert(error.get('message').contains("isn't written for what it says now, and this Ai doesn't write intents (write: false)"), error.get('message'));
+    }
+
+    #[ai(self)]
+    #[each]
+    #[model('intent-each/m')]
+    intent fn sentiment(text: str) -> str { `the sentiment of this text, positive or negative: ${text}` }
+
+    #[ai(self)]
+    #[each]
+    #[model('intent-each-map/m')]
+    #[calls(self.price)]
+    intent fn prices(text: str) -> map { 'the price of each fruit named in the text' }
+
+    #[test]
+    fn each_call_asks_the_model() {
+        self.mock('intent-each', [{'text': 'positive'}, {'text': '"negative"'}]);
+        assert_eq(self.sentiment('I love it'), 'positive');
+        assert_eq(self.sentiment('I hate it'), 'negative');
+        assert_eq(self.calls('intent-each'), 2);
+        assert(self.providers.get('intent-each').requests[0].get('messages')[0].get('content').starts_with('the sentiment of this text, positive or negative: I love it'), 'its text, with the arguments');
+
+        self.mock('intent-each-map', [
+            {'tool_calls': [{'name': 'price', 'args': {'fruit': 'apples'}}]},
+            {'text': '```json\n{"apples": 2}\n```'},
+        ]);
+        assert_eq(self.prices('apples, please'), {'apples': 2});
+        assert_eq(self.results('intent-each-map'), ['2'], 'its calls are tools');
+    }
+
+    /// House defaults for intents.
+    #[type]
+    HouseIntent: {
+        str model: 'intent-house/m'
+        list examples: [([2], 4)]
+    }
+
+    HouseIntent house: {}
+
+    #[ai(self)]
+    #[intent_with(self.house)]
+    intent fn squared(n: int) -> int { 'the number squared' }
+
+    #[test]
+    fn defaults_from_an_object() {
+        self.mock('intent-house', [self.define('fn squared(n: int) -> int { n + n }'), self.define('fn squared(n: int) -> int { n * n }'), {'text': 'Done.'}]);
+        assert_eq(self.squared(3), 9, 'its model and examples from house');
+        assert_eq(self.calls('intent-house'), 3);
+        self.forget_intent(self.squared);
+    }
+
+    #[ai(self)]
+    intent fn unmodeled() -> str { 'no model for this one' }
+
+    #[test]
+    fn an_intent_needs_a_model() {
+        let error = null;
+        try { self.unmodeled(); } catch (e: map) { error = e; }
+        assert(error.get('message').contains("an intent needs a model"), error.get('message'));
+    }
+
+    billing: {
+        int rate: 3
+        fn charge(units: int) -> int { units * self.rate }
+
+        rules: {
+            fn discount(total: int) -> int { total > 10 ? total - 1 : total }
+        }
+    }
+
+    #[ai(self)]
+    #[model('intent-api/m')]
+    #[calls(self.billing)]
+    #[examples([([5], 14)])]
+    intent fn bill(units: int) -> int { 'charge for the units, then the discount' }
+
+    #[test]
+    fn a_whole_object_to_call() {
+        self.mock('intent-api', [
+            self.define('fn bill(units: int) -> int { self.billing.rules.discount(self.billing.charge(units)) }'),
+            {'text': 'Done.'},
+        ]);
+        assert_eq(self.bill(5), 14, "its functions and its children's, each with its own object as self");
+        assert_eq(self.bill(2), 6);
+        const prompt = self.providers.get('intent-api').requests[0].get('messages')[0].get('content');
+        assert(prompt.contains("It can call self.billing's functions: `fn charge(units: int) -> int` as self.billing.charge(..), `fn discount(total: int) -> int` as self.billing.rules.discount(..)"), prompt);
+        assert(prompt.contains('"rate":3'), 'and read its fields');
+        self.forget_intent(self.bill);
+    }
+
+    #[ai(self)]
+    #[each]
+    #[model('intent-api-each/m')]
+    #[calls(self.billing)]
+    intent fn quote(units: int) -> int { 'charge for the units, then the discount' }
+
+    #[test]
+    fn a_whole_object_as_tools() {
+        self.mock('intent-api-each', [
+            {'tool_calls': [{'name': 'charge', 'args': {'units': 5}}]},
+            {'tool_calls': [{'name': 'rules_discount', 'args': {'total': 15}}]},
+            {'text': '14'},
+        ]);
+        assert_eq(self.quote(5), 14);
+        assert_eq(self.results('intent-api-each'), ['15', '14'], "a child's function is a tool named by its path");
+    }
+
+    #[ai(self)]
+    #[model('intent-libs/m')]
+    #[libs(['Fn'])]
+    intent fn listed() -> int { 'one' }
+
+    #[ai(self)]
+    #[model('intent-all/m')]
+    #[libs('all')]
+    intent fn anything() -> int { 'two' }
+
+    #[test]
+    fn libraries_add_to_the_defaults() {
+        self.mock('intent-libs', [self.define('fn listed() -> int { 1 }'), {'text': 'Done.'}]);
+        self.mock('intent-all', [self.define('fn anything() -> int { 2 }'), {'text': 'Done.'}]);
+        assert_eq(self.listed(), 1);
+        assert_eq(self.anything(), 2);
+
+        const libs = <Intent>.default_libs();
+        libs.push_back('Fn');
+        libs.sort();
+        assert_eq(sealed(self.work(self.listed).code).get('confined')[0].get('libs'), libs, 'the defaults, and Fn');
+        assert_eq(sealed(self.work(self.anything).code).get('confined')[0].get('libs'), null, 'any library: for development');
+
+        const prompt = self.providers.get('intent-libs').requests[0].get('messages')[0].get('content');
+        assert(prompt.contains('Fn has: ') && prompt.contains('Fn::call_on(fn: fn'), "a library beyond the defaults, with its functions' signatures");
+        self.forget_intent(self.listed);
+        self.forget_intent(self.anything);
+    }
+
+    #[test]
+    fn known_providers_set_themselves_up() {
+        using ai = new Ai {};
+        const (provider, model) = ai.resolve('anthropic/claude-sonnet-5-5');
+        assert_eq(model, 'claude-sonnet-5-5');
+        assert_eq(provider.adapter, 'anthropic');
+        assert_eq(provider.key, 'anthropic', 'the key of the same name');
+        assert_eq(ai.resolve('openai/gpt-5.6').get(0).adapter, 'openai');
+
+        ai.provider('anthropic', {'adapter': 'openai_chat', 'url': 'http://localhost:8080/v1'});
+        assert_eq(ai.resolve('anthropic/m').get(0).adapter, 'openai_chat', 'configured: yours');
+        let error = null;
+        try { ai.resolve('nobody/m'); } catch (e: map) { error = e; }
+        assert(error.get('message').contains("no provider named 'nobody'"));
+    }
+}

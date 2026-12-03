@@ -435,6 +435,44 @@ Libs: {
     }
 }
 
+Random: {
+    #[test]
+    /// Floats from min (included) to max (not included), spread over the whole range.
+    fn random_numbers() {
+        let low = 1.0;
+        let high = 0.0;
+        const seen = set();
+        for (let i = 0; i < 2000; i++) {
+            const r = random();
+            assert(r >= 0 && r < 1, r);
+            if (r < low) low = r;
+            if (r > high) high = r;
+            seen.insert(r);
+        }
+        assert(low < 0.05 && high > 0.95, `${low} to ${high}`);
+        assert(seen.len() > 1990, 'not the same numbers over and over');
+
+        for (let i = 0; i < 500; i++) {
+            const die = Num::floor(random(1, 7)) as int;
+            assert(die >= 1 && die <= 6, die);
+            const r = Std.random(-2.5, 2.5);
+            assert(r >= -2.5 && r < 2.5, r);
+        }
+        assert_eq(random(3, 3), 3.0, 'an empty range is its one number');
+        assert_eq(typeof random(1, 2), 'float');
+    }
+
+    #[test]
+    fn random_range_errors() {
+        for (const range in [(2, 1), (0, Std.inf())]) {
+            let caught = '';
+            try random(range[0], range[1]);
+            catch (e, message) caught = message;
+            assert(caught.contains('random needs min <= max'), caught);
+        }
+    }
+}
+
 Ids: {
     #[test]
     fn nanoids() {
@@ -713,4 +751,16 @@ fn sha256_of_text_and_bytes() {
     assert_eq(sha256('abc' as blob), sha256('abc'), 'text is its UTF-8 bytes');
     assert_eq(sha256('héllo'), sha256('héllo' as blob));
     assert_neq(sha256('abc'), sha256('abd'));
+}
+
+#[test]
+fn lib_funcs() {
+    const funcs = lib_funcs('Str');
+    assert(funcs.contains('Str::upper(val: str)'), 'a return type when the library declares one');
+    assert(funcs.contains('Str::split(val: str, sep: str = ..)'), 'a parameter with a default');
+    assert(lib_funcs('Std').contains('Std::pln(..)'), 'any number of arguments');
+    assert_eq(lib_funcs('Dne'), [], 'a library the document does not have');
+    const sorted = copy(funcs);
+    sorted.sort();
+    assert_eq(funcs, sorted);
 }

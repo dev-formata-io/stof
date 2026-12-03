@@ -255,6 +255,76 @@ def network_checks(port):
     doc.seal('tool', hosts=['127.0.0.1'])
     assert doc.call('tool.f') == 'hi'
 
+def ai_primitives():
+    # a key (Http.secret) reaches the server but never the code; a streamed body reads as server-sent events; a call
+    # with an id stops from another thread, closing its stream
+    import http.server, threading
+    seen = []
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.0'
+        def do_GET(self):
+            seen.append(self.headers.get('x-api-key'))
+            self.send_response(200); self.send_header('content-type', 'text/event-stream'); self.end_headers()
+            if self.path == '/forever':
+                try:
+                    while True: self.wfile.write(b'data: tick\n\n'); self.wfile.flush(); time.sleep(0.05)
+                except OSError: return
+            self.wfile.write(b'event: a\ndata: one\n\n'); self.wfile.flush(); time.sleep(0.05)
+            self.wfile.write(b'data: two\n\n')
+        def log_message(self, *args): pass
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    try:
+        doc = Doc(); doc.allow_http_hosts(['127.0.0.1'])
+        doc.secret('api', 'sk-123', ['127.0.0.1'])
+        doc.parse('''
+            fn events(url: str) -> str {
+                const resp = await Http::stream(url, headers = { 'x-api-key': Http::secret('api') });
+                const out = [Http::secret('api')];
+                loop { const ev = await Http::next(resp, 'sse'); if (ev == null) break; out.push_back(ev['event'] + '=' + ev['data']); }
+                out.join(' ')
+            }
+            fn forever(url: str) -> int {
+                const resp = await Http::stream(url);
+                let n = 0;
+                loop { if (await Http::next(resp, 'sse') == null) break; n += 1; }
+                n
+            }
+        ''')
+        assert doc.call('events', [f'http://127.0.0.1:{port}/']) == '{{stof.secret:api}} a=one message=two'
+        assert seen == ['sk-123'], seen
+        assert doc.remove_secret('api') and not doc.remove_secret('api')
+
+        stopper = threading.Timer(0.3, lambda: doc.exit('run-1'))
+        stopper.start(); start = time.time()
+        assert doc.call('forever', [f'http://127.0.0.1:{port}/forever'], id='run-1') is None
+        assert time.time() - start < 3
+        assert not doc.exit('run-1'), 'the id is gone once the call ends'
+        assert doc.call('forever', [f'http://127.0.0.1:{port}/'], id='run-1') == 2, 'the id can be used again'
+    finally:
+        server.shutdown()
+
+def call_timeouts():
+    # a call's own time limit in place of the document's: longer, none, or shorter; the document's stays as it was
+    import math
+    doc = Doc(); doc.quiet()
+    doc.parse('fn nap() -> int { sleep(150ms); 1 } fn add(a: int, b: int) -> int { a + b }')
+    doc.set_max_execution_time(0.05)
+    try: doc.call('nap'); raise AssertionError('the document limit should end it')
+    except ValueError: pass
+    assert doc.call('nap', timeout=10) == 1
+    assert doc.call('nap', timeout=math.inf, id='run-1') == 1
+    assert doc.call_source('fn later() -> int { sleep(150ms); 3 }', timeout=10) == 3
+    try: doc.call('nap'); raise AssertionError('the document limit is unchanged')
+    except ValueError: pass
+    doc.set_max_execution_time(None)
+    try: doc.call('nap', timeout=0.05); raise AssertionError('a shorter limit should end it')
+    except ValueError: pass
+    assert doc.call('add', [1, 2], timeout=0.05) == 3
+    try: doc.call('add', [1, 2], timeout=-1); raise AssertionError('a negative timeout is refused')
+    except ValueError: pass
+
 def html():
     doc = Doc()
     doc.parse("#[tag('p')] view: { #[attr] style: 'position:fixed'; #[attr] title: 'x'; }")
@@ -350,6 +420,208 @@ def gates():
     assert "Host library isn't one it may use" in message, message
     assert doc.sealed('tool')['confined'][0]['calls'] == ['root.link.request']
 
+def ai_providers():
+    doc = Doc()
+    doc.parse('''
+        fn run(name: str) -> list {
+            const handle = await AiHost::open(name, {'provider': name, 'model': 'm', 'stream': true, 'request': {'messages': [{'role': 'user', 'content': 'hi'}]}});
+            const events = [];
+            loop {
+                const event = await AiHost::next(handle);
+                if (event == null) break;
+                events.push_back(event);
+            }
+            events
+        }
+        fn first(name: str) -> list {
+            const handle = await AiHost::open(name, {'model': 'm'});
+            const event = await AiHost::next(handle);
+            [event.get('type'), AiHost::close(handle), AiHost::close(handle)]
+        }
+        fn failing(name: str) -> str {
+            try {
+                const handle = await AiHost::open(name, {'model': 'm'});
+                await AiHost::next(handle);
+                await AiHost::next(handle);
+            } catch (e, message) {
+                return message;
+            }
+            'no error'
+        }''')
+    doc.quiet()
+    seen = []
+    finished = []
+    def gen(call):
+        seen.append(call)
+        try:
+            yield {'type': 'start', 'id': 'r1', 'model': call['model']}
+            yield {'type': 'text', 'text': 'hello'}
+            yield {'type': 'usage', 'usage': {'input': 3, 'output': 2}}
+            yield {'type': 'stop', 'stop': 'end'}
+        finally:
+            finished.append(True)
+    def broken(call):
+        yield {'type': 'start'}
+        raise RuntimeError('SDK exploded')
+    doc.ai_provider('gen', gen)
+    doc.ai_provider('list', lambda call: [{'type': 'start'}, {'type': 'stop', 'stop': 'end'}])
+    doc.ai_provider('broken', broken)
+    events = doc.call('run', ['gen'])
+    assert [event['type'] for event in events] == ['start', 'text', 'usage', 'stop'], events
+    assert events[2]['usage']['input'] == 3
+    assert seen[0]['request']['messages'][0]['content'] == 'hi', 'the provider gets dicts'
+    assert finished == [True], 'the generator finished'
+    assert len(doc.call('run', ['list'])) == 2, 'a list (any iterable) works too'
+    assert doc.call('first', ['gen']) == ['start', True, False], 'close stops it once'
+    assert len(finished) == 2, "closing ran the generator's finally"
+    assert 'SDK exploded' in doc.call('failing', ['broken'])
+    assert "there's no AI provider named 'nobody'" in doc.call('failing', ['nobody'])
+
+class FakeOAuth:
+    """A fake MCP server with OAuth: protected resource metadata, an authorization server with registration, and
+    PKCE, redirect, client, and resource checks on the token request."""
+
+    def __init__(self):
+        import hashlib, base64, json, threading, urllib.parse
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        fake = self
+        self.seen = {'registered': [], 'authorized': [], 'tokens': [], 'mcp': []}
+        self.state = None
+        self.answer_issuer = None
+        codes = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, status, value, headers=None):
+                body = json.dumps(value).encode()
+                self.send_response(status)
+                self.send_header('content-type', 'application/json')
+                for key, item in (headers or {}).items():
+                    self.send_header(key, item)
+                self.send_header('content-length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def handle_any(self):
+                url = urllib.parse.urlsplit(self.path)
+                length = int(self.headers.get('content-length') or 0)
+                body = self.rfile.read(length).decode() if length else ''
+                base = fake.base
+                if url.path == '/mcp':
+                    auth = self.headers.get('authorization')
+                    fake.seen['mcp'].append(auth)
+                    if auth not in ('Bearer at-1', 'Bearer at-2'):
+                        return self.reply(401, {'error': 'unauthorized'}, {'www-authenticate': f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp", scope="files:read"'})
+                    return self.reply(200, {'jsonrpc': '2.0', 'id': 1, 'result': {'ok': True}})
+                if url.path == '/.well-known/oauth-protected-resource/mcp':
+                    return self.reply(200, {'resource': f'{base}/mcp', 'authorization_servers': [f'{base}/auth'], 'scopes_supported': ['files:read']})
+                if url.path == '/.well-known/oauth-authorization-server/auth':
+                    return self.reply(200, {'issuer': f'{base}/auth', 'authorization_endpoint': f'{base}/auth/authorize', 'token_endpoint': f'{base}/auth/token',
+                        'registration_endpoint': f'{base}/auth/register', 'code_challenge_methods_supported': ['S256'], 'authorization_response_iss_parameter_supported': True})
+                if url.path == '/auth/register':
+                    fake.seen['registered'].append(json.loads(body))
+                    return self.reply(201, {'client_id': 'client-7'})
+                if url.path == '/auth/authorize':
+                    params = dict(urllib.parse.parse_qsl(url.query))
+                    fake.seen['authorized'].append(params)
+                    code = f"code-{len(fake.seen['authorized'])}"
+                    codes[code] = params
+                    back = params['redirect_uri'] + '?' + urllib.parse.urlencode({'code': code, 'state': fake.state or params['state'], 'iss': fake.answer_issuer or f'{base}/auth'})
+                    self.send_response(302)
+                    self.send_header('location', back)
+                    self.send_header('content-length', '0')
+                    self.end_headers()
+                    return
+                if url.path == '/auth/token':
+                    params = dict(urllib.parse.parse_qsl(body))
+                    fake.seen['tokens'].append(params)
+                    if params.get('grant_type') == 'authorization_code':
+                        asked = codes.get(params.get('code'))
+                        challenge = base64.urlsafe_b64encode(hashlib.sha256(params.get('code_verifier', '').encode()).digest()).decode().rstrip('=')
+                        if not asked or asked['code_challenge'] != challenge or asked['redirect_uri'] != params.get('redirect_uri') or asked['client_id'] != params.get('client_id') or asked['resource'] != params.get('resource'):
+                            return self.reply(400, {'error': 'invalid_grant'})
+                        return self.reply(200, {'access_token': 'at-1', 'token_type': 'Bearer', 'expires_in': 3600, 'refresh_token': 'rt-1', 'scope': asked.get('scope')})
+                    if params.get('grant_type') == 'refresh_token' and params.get('refresh_token') == 'rt-1':
+                        return self.reply(200, {'access_token': 'at-2', 'token_type': 'Bearer', 'expires_in': 3600})
+                    return self.reply(400, {'error': 'invalid_grant'})
+                self.reply(404, {'error': 'not found'})
+
+            do_GET = handle_any
+            do_POST = handle_any
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.base = f'http://127.0.0.1:{self.server.server_address[1]}'
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def browser(self, url):
+        """The browser's part: follow the login URL to its redirect, and give back where it pointed."""
+        import http.client, urllib.parse
+        parts = urllib.parse.urlsplit(url)
+        connection = http.client.HTTPConnection(parts.netloc)
+        connection.request('GET', parts.path + '?' + parts.query)
+        location = connection.getresponse().getheader('location')
+        connection.close()
+        return location
+
+    def close(self):
+        self.server.shutdown()
+
+def mcp_login():
+    fake = FakeOAuth()
+    try:
+        doc = Doc()
+        doc.allow_http()
+        doc.allow_http_hosts([fake.base.split('//')[1]])
+        doc.allow_private_network()
+        doc.parse(f"""
+            fn status() -> int {{ const resp = await Http::fetch('{fake.base}/mcp', 'post', '{{}}', null, bearer = Http::secret('docs')); resp.get('status') }}
+        """)
+        doc.quiet()
+        tokens = doc.mcp_login(f'{fake.base}/mcp', 'docs', 'http://127.0.0.1:9999/callback', fake.browser)
+        assert tokens['access_token'] == 'at-1' and tokens['refresh_token'] == 'rt-1' and tokens['client_id'] == 'client-7', tokens
+        assert tokens['scope'] == 'files:read' and tokens['resource'] == f'{fake.base}/mcp'
+        asked = fake.seen['authorized'][0]
+        assert asked['code_challenge_method'] == 'S256' and asked['resource'] == f'{fake.base}/mcp' and asked['scope'] == 'files:read', asked
+        assert fake.seen['registered'][0]['application_type'] == 'native' and fake.seen['registered'][0]['token_endpoint_auth_method'] == 'none'
+        assert doc.call('status') == 200 and fake.seen['mcp'][-1] == 'Bearer at-1', 'the document sends the token'
+        fresh = doc.mcp_refresh('docs', tokens)
+        assert fresh['access_token'] == 'at-2' and fresh['refresh_token'] == 'rt-1'
+        assert doc.call('status') == 200 and fake.seen['mcp'][-1] == 'Bearer at-2', 'and the new one after a refresh'
+        fake.state = 'forged'
+        try:
+            doc.mcp_login(f'{fake.base}/mcp', 'docs', 'http://127.0.0.1:9999/callback', fake.browser)
+            raise AssertionError('a forged state was accepted')
+        except ValueError as error:
+            assert 'state' in str(error), error
+        fake.state = None
+        fake.answer_issuer = 'https://evil.example'
+        try:
+            doc.mcp_login(f'{fake.base}/mcp', 'docs', 'http://127.0.0.1:9999/callback', fake.browser)
+            raise AssertionError('an answer from another issuer was accepted')
+        except ValueError as error:
+            assert 'evil.example' in str(error), error
+    finally:
+        fake.close()
+
+def ai_package():
+    doc = Doc()
+    doc.ai()
+    doc.parse("""
+        Ai ai: {}
+        #[init] fn mock() { self.ai.provider('test', {'adapter': 'mock', 'script': [{'text': 'built in'}, {'text': 'again'}]}); }
+        fn ask() -> str { const response = await self.ai.chat({'model': 'test/m', 'messages': []}); response.get('text') }
+    """)
+    assert doc.call('ask') == 'built in'
+    doc.ai()
+    doc.parse("import '@formata/ai' as self.again;")
+    assert doc.call('ask') == 'again', 'still one package'
+    assert doc.get('again.AiAdapters') is None, 'the import after ai() added nothing'
+    other = Doc()
+    other.parse("import '@formata/ai';\nAi ai: {}")
+    assert other.get('AiAdapters') is not None, "import '@formata/ai' without a file"
+
 def keys():
     secret = Doc.generate_key(); public = Doc.public_key(secret)
     assert secret != Doc.generate_key()
@@ -364,7 +636,7 @@ def keys():
     assert doc.call('check', [order, public, signature]) is True
 
 for name, fn in [('empty document', empty_document), ('calls', calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('values', values), ('memory limit', memory_limit),
-                 ('sandbox', sandbox), ('network', network), ('html', html)]:
+                 ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login), ('AI package', ai_package)]:
     check(name, fn)
 print(f'{failed} failed' if failed else 'all ok')
 raise SystemExit(1 if failed else 0)

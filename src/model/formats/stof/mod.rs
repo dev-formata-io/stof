@@ -206,9 +206,15 @@ impl Format for BstfFormat {
                 }
 
                 if let Some(node) = node {
-                    // absorb the main root onto this graph node
-                    if let Some(main) = imported.ensure_main_root().node(&imported) {
-                        graph.absorb_external_node(&imported, main, &node, true);
+                    // absorb the main root onto this graph node (or the only root, for an object exported on its own:
+                    // blobify('bstf', self.package))
+                    let source = match imported.main_root() {
+                        Some(main) => Some(main),
+                        None if imported.roots.len() == 1 => imported.roots.iter().next().cloned(),
+                        None => None,
+                    };
+                    if let Some(source) = source.and_then(|source| source.node(&imported)) {
+                        graph.absorb_external_node(&imported, source, &node, true);
                     }
                 } else {
                     // insert all roots into the graph

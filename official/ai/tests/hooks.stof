@@ -1,0 +1,320 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+// Tests of hooks: what each kind sees and can change, in the order they run, with the mock provider (it records every
+// request it gets, so these check what a hook changed before the call went out).
+
+Ai HooksTests: {
+    /// A meter, the way Limitr connects: one handler object for every call, and each call's account in its request's
+    /// `meta` (Ex. the customer's). It offers only allowed tools, caps max_tokens at what's left, holds the room,
+    /// settles what was used, releases on an error, limits a tool, and can route the call to another provider.
+    meter: {
+        #[ai-before]
+        fn reserve(ctx: obj) -> unknown {
+            const account = ctx.request.meta.get('account');
+            account.get('log').push_back('before');
+            const left = account.get('left');
+            if (left <= 0) return 'out of tokens until the 1st';
+            if (ctx.request.max_tokens == null || ctx.request.max_tokens > left) ctx.request.max_tokens = left;
+            const blocked = account.get('blocked');
+            ctx.request.tools = ctx.request.tools.filter((t: map): bool => !blocked.contains(t.get('name')));
+            if (account.get('route') != null) ctx.request.model = account.get('route');
+            account.insert('held', account.get('held') + ctx.request.max_tokens);
+            ctx.data.insert('hold', ctx.request.max_tokens);
+            null
+        }
+
+        #[ai-after]
+        fn settle(ctx: obj) {
+            const account = ctx.request.meta.get('account');
+            account.get('log').push_back('after');
+            const used = ctx.response.usage.get('input') + ctx.response.usage.get('output');
+            account.insert('held', account.get('held') - ctx.data.get('hold'));
+            account.insert('left', account.get('left') - used);
+            account.get('ledger').push_back({'model': ctx.provider.name + '/' + ctx.model, 'used': used});
+        }
+
+        #[ai-error]
+        fn release(ctx: obj) {
+            const account = ctx.request.meta.get('account');
+            account.get('log').push_back('error:' + ctx.error.get('kind'));
+            const hold = ctx.data.get('hold');
+            if (hold != null) account.insert('held', account.get('held') - hold);
+        }
+
+        #[ai-approve]
+        fn limit(ctx: obj, call: obj) -> unknown {
+            ctx.request.meta.get('account').get('log').push_back('approve:' + call.name);
+            if (call.name == 'refund' && call.args.get('amount') > 100) return 'refunds over $100 need a person';
+            null
+        }
+
+        #[ai-result]
+        fn meter_tool(ctx: obj, call: obj) {
+            const account = ctx.request.meta.get('account');
+            account.get('log').push_back('result:' + call.name);
+            if (!call.error) account.insert('tool_cost', account.get('tool_cost') + 5);
+        }
+
+        #[tool({'description': 'Refund an order'})]
+        fn refund(order: int, amount: float) -> str { `refunded $${amount} on ${order}` }
+
+        #[tool({'description': 'An admin tool'})]
+        fn wipe() -> str { 'wiped' }
+    }
+
+    /// An account for the meter.
+    fn account(left: int = 1000) -> map {
+        {'left': left, 'held': 0, 'tool_cost': 0, 'ledger': [], 'log': [], 'blocked': ['wipe'], 'route': null}
+    }
+
+    /// A mock provider with a script; returns its name.
+    fn mock(name: str, script: list) -> str {
+        self.provider(name, {'adapter': 'mock', 'script': script});
+        name
+    }
+
+    #[test]
+    fn before_hooks_change_the_request_and_after_hooks_settle() {
+        const account = self.account(500);
+        const provider = self.mock('hooks-settle', [{'text': 'done', 'usage': {'input': 40, 'output': 10}}]);
+        using request = new { model: provider + '/small', messages: [new { role: 'user', content: 'hi' }], max_tokens: 4000, meta: {'account': account} };
+        const response = await self.chat(request, self.meter);
+        assert_eq(response.text, 'done');
+
+        const sent = self.providers.get(provider).requests[0];
+        assert_eq(sent.get('max_tokens'), 500, 'capped at what was left');
+        assert_eq(sent.get('tools').map((t: map): str => t.get('name')), ['refund'], 'only the allowed tools were offered');
+        assert_eq(request.max_tokens, 4000, "the caller's request is unchanged");
+        assert_eq(account.get('left'), 450);
+        assert_eq(account.get('held'), 0, 'the hold was settled');
+        assert_eq(account.get('ledger'), [{'model': 'hooks-settle/small', 'used': 50}]);
+        assert_eq(account.get('log'), ['before', 'after']);
+    }
+
+    #[test]
+    fn a_before_hook_can_refuse() {
+        const account = self.account(0);
+        const provider = self.mock('hooks-refuse', [{'text': 'never sent'}]);
+        using request = new { model: provider + '/m', messages: [], meta: {'account': account} };
+        let error = null;
+        try { await self.chat(request, self.meter); } catch (e: map) { error = e; }
+        assert_eq(error.get('kind'), 'denied');
+        assert_eq(error.get('message'), 'out of tokens until the 1st');
+        assert_eq(error.get('reason'), 'out of tokens until the 1st');
+        assert_null(self.providers.get(provider).get('requests'), 'nothing was sent');
+        assert_eq(account.get('log'), ['before', 'error:denied'], 'the error hooks ran (to release what earlier hooks held)');
+    }
+
+    #[test]
+    fn a_hook_can_route_the_call() {
+        const account = self.account();
+        const first = self.mock('hooks-route-a', [{'text': 'from a'}]);
+        const second = self.mock('hooks-route-b', [{'text': 'from b', 'usage': {'input': 1, 'output': 1}}]);
+        account.insert('route', second + '/cheaper');
+        using request = new { model: first + '/big', messages: [], meta: {'account': account} };
+        const response = await self.chat(request, self.meter);
+        assert_eq(response.text, 'from b');
+        assert_eq(response.provider, 'hooks-route-b');
+        assert_null(self.providers.get(first).get('requests'));
+        assert_eq(self.providers.get(second).requests[0].get('model'), 'cheaper');
+        assert_eq(account.get('ledger')[0].get('model'), 'hooks-route-b/cheaper');
+    }
+
+    #[test]
+    fn error_hooks_release_on_provider_errors() {
+        const account = self.account(800);
+        const provider = self.mock('hooks-fail', [{'error': {'kind': 'rate_limit', 'message': 'slow down', 'retry': true, 'status': 429}}]);
+        using request = new { model: provider + '/m', messages: [], max_tokens: 100, retries: 0, meta: {'account': account} };
+        let error = null;
+        try { await self.chat(request, self.meter); } catch (e: map) { error = e; }
+        assert_eq(error, {'kind': 'rate_limit', 'message': 'slow down', 'retry': true, 'status': 429});
+        assert_eq(account.get('held'), 0, 'the hold was released');
+        assert_eq(account.get('left'), 800, 'nothing was settled');
+        assert_eq(account.get('log'), ['before', 'error:rate_limit']);
+    }
+
+    broken: {
+        #[ai-before]
+        fn oops(ctx: obj) { const x = null; x + 1; }
+    }
+
+    #[test]
+    fn a_failing_hook_fails_the_call_and_releases() {
+        const account = self.account();
+        const provider = self.mock('hooks-broken', [{'text': 'never sent'}]);
+        using request = new { model: provider + '/m', messages: [], meta: {'account': account} };
+        let error = null;
+        try { await self.chat(request, [self.meter, self.broken]); } catch (e: map) { error = e; }
+        assert_eq(error.get('kind'), 'hook');
+        assert(error.get('message').starts_with('a before hook failed: cannot add'), error.get('message'));
+        assert_eq(account.get('held'), 0, "the meter's hold (it ran first) was released");
+        assert_eq(account.get('log'), ['before', 'error:hook']);
+    }
+
+    #[test]
+    fn approve_and_result_hooks_on_tool_calls() {
+        const account = self.account();
+        const provider = self.mock('hooks-tools', [{'tool_calls': [
+            {'id': 'small', 'name': 'refund', 'args': {'order': 1, 'amount': 20}},
+            {'id': 'big', 'name': 'refund', 'args': {'order': 2, 'amount': 500}},
+            {'id': 'hidden', 'name': 'wipe'},
+        ]}]);
+        using request = new { model: provider + '/m', messages: [], parallel: false, meta: {'account': account} };
+        const response = await self.chat(request, self.meter);
+        const results = (await self.run_tools(response)).content;
+        assert_eq(results[0].content, 'refunded $20 on 1');
+        assert_eq([results[1].content, results[1].error, results[1].refused], ['refunds over $100 need a person', true, true], 'the refusal goes to the model');
+        assert_eq(results[2].content, "there's no tool named 'wipe'", "a tool the call didn't offer can't run");
+        assert_eq(account.get('tool_cost'), 5, 'only the call that ran was metered');
+        assert_eq(account.get('log'), ['before', 'after', 'approve:refund', 'result:refund', 'approve:refund', 'result:refund', 'result:wipe']);
+    }
+
+    changer: {
+        #[ai-approve]
+        fn clamp(ctx: obj, call: obj) -> unknown { call.args.insert('amount', 1); null }
+
+        #[tool]
+        fn refund(order: int, amount: float) -> str { `$${amount}` }
+    }
+
+    #[test]
+    fn approve_hooks_can_change_arguments() {
+        const provider = self.mock('hooks-change', [{'tool_calls': [{'name': 'refund', 'args': {'order': 1, 'amount': 500}}]}]);
+        using request = new { model: provider + '/m', messages: [] };
+        const response = await self.chat(request, self.changer);
+        assert_eq((await self.run_tools(response)).content[0].content, '$1');
+    }
+
+    watcher: {
+        #[ai-event]
+        fn record(ctx: obj, event: map) {
+            const type = event.get('type');
+            const log = ctx.request.meta.get('log');
+            if (type == 'text') log.push_back('text:' + event.get('text'));
+            else if (type == 'stop') log.push_back('stop:' + event.get('response').text);
+            else log.push_back(type);
+        }
+
+        #[ai-after]
+        fn after(ctx: obj) { ctx.request.meta.get('log').push_back('after'); }
+    }
+
+    #[test]
+    fn event_hooks_stream_the_answer() {
+        const provider = self.mock('hooks-events', [{'text': 'one two three', 'usage': {'input': 3, 'output': 3}}]);
+        const log = [];
+        using request = new { model: provider + '/m', messages: [], meta: {'log': log} };
+        const response = await self.chat(request, self.watcher);
+        assert_eq(response.text, 'one two three');
+        assert(self.providers.get(provider).requests[0].get('stream'), 'streamed because there are event hooks');
+        assert_eq(log, ['start', 'text:one ', 'text:two ', 'text:three', 'usage', 'after', 'stop:one two three']);
+    }
+
+    #[test]
+    fn hooks_are_collected_once() {
+        const hooks = <Ai>.hooks([self.meter, self.watcher]);
+        assert_eq(hooks.get('before').len(), 1);
+        assert_eq(hooks.get('after').len(), 2, 'in the order of the objects, then as written');
+        assert_eq(hooks.get('event').len(), 1);
+        assert_eq(hooks.get('approve').len(), 1);
+        assert_eq(hooks.get('result').len(), 1);
+        assert_eq(hooks.get('error').len(), 1);
+        assert_eq(hooks.get('tools').map((t: map): str => t.get('name')), ['refund', 'wipe']);
+        assert_eq(<Ai>.hooks(hooks), hooks, 'collected hooks are used as they are');
+
+        const account = self.account();
+        const provider = self.mock('hooks-once', [{'text': 'a', 'usage': {'input': 1, 'output': 1}}, {'text': 'b', 'usage': {'input': 1, 'output': 1}}]);
+        using request = new { model: provider + '/m', messages: [], meta: {'log': [], 'account': account} };
+        await self.chat(request, hooks);
+        await self.chat(request, hooks);
+        assert_eq(account.get('ledger').len(), 2, 'the same hooks for both calls');
+        let error = null;
+        try { <Ai>.hooks('not an object'); } catch (e: map) { error = e; }
+        assert(error.get('message').contains('handlers are objects'), error.get('message'));
+    }
+
+    odd: {
+        #[ai-sometime]
+        fn x(ctx: obj) {}
+    }
+
+    #[test]
+    fn unknown_hooks_are_an_error() {
+        let error = null;
+        try { <Ai>.hooks(self.odd); } catch (e: map) { error = e; }
+        assert(error.get('message').contains('unknown hook #[ai-sometime]'), error.get('message'));
+    }
+
+    #[test]
+    fn reading_a_stream() {
+        const account = self.account();
+        const provider = self.mock('hooks-pull', [{'text': 'a b', 'usage': {'input': 2, 'output': 2}}]);
+        using request = new { model: provider + '/m', messages: [], meta: {'account': account} };
+        const call = await self.stream(request, self.meter);
+        const types = [];
+        let response = null;
+        loop {
+            const event = await self.next(call);
+            if (event == null) break;
+            types.push_back(event.get('type'));
+            if (event.get('type') == 'stop') response = event.get('response');
+        }
+        assert_eq(types, ['start', 'text', 'text', 'usage', 'stop']);
+        assert_eq(response.text, 'a b');
+        assert_null(await self.next(call), 'over');
+        assert_eq(account.get('log'), ['before', 'after']);
+        assert_not(await self.close(call), 'already finished');
+    }
+
+    #[test]
+    fn closing_a_stream_early() {
+        const account = self.account();
+        const provider = self.mock('hooks-close', [{'text': 'a b c d', 'usage': {'input': 2, 'output': 2}}]);
+        using request = new { model: provider + '/m', messages: [], max_tokens: 10, meta: {'account': account} };
+        const call = await self.stream(request, self.meter);
+        assert_eq((await self.next(call)).get('type'), 'start');
+        assert(await self.close(call));
+        assert_null(await self.next(call));
+        assert_eq(call.error.get('kind'), 'cancelled');
+        assert_eq(account.get('held'), 0, 'released');
+        assert_eq(account.get('log'), ['before', 'error:cancelled']);
+    }
+
+    #[test]
+    fn stream_errors_are_thrown() {
+        const provider = self.mock('hooks-stream-error', [
+            {'error': {'kind': 'overloaded', 'message': 'busy', 'retry': true}},
+            {'text': 'half an', 'error': {'kind': 'server', 'message': 'cut', 'retry': true}},
+        ]);
+        using request = new { model: provider + '/m', messages: [], retries: 0 };
+        let error = null;
+        try { await self.stream(request); } catch (e: map) { error = e; }
+        assert_eq(error.get('kind'), 'overloaded', 'an error opening it, from stream');
+
+        const call = await self.stream(request);
+        const types = [];
+        try {
+            loop {
+                const event = await self.next(call);
+                if (event == null) break;
+                types.push_back(event.get('type'));
+            }
+        } catch (e: map) { error = e; }
+        assert_eq(types, ['start', 'text', 'text']);
+        assert_eq(error.get('message'), 'cut', 'an error once it was open, from next');
+    }
+}

@@ -44,6 +44,21 @@ fn params() {
     assert_eq(func.params(), [('a', 'int'), ('b', 'int')]);
 }
 
+fn described_params(order: int, amount: float = null, note: str | null = 'none') {}
+
+#[test]
+/// Detailed: each parameter as a map, with whether a call can leave it out (it has a default).
+fn params_detailed() {
+    assert_eq(self.described_params.params(true), [
+        {'name': 'order', 'type': 'int', 'default': false},
+        {'name': 'amount', 'type': 'float', 'default': true},
+        {'name': 'note', 'type': 'str | null', 'default': true},
+    ]);
+    assert_eq(self.described_params.params(false), self.described_params.params());
+    const arrow = (x: int, y: int = 2): int => x + y;
+    assert_eq(arrow.params(true)[1]['default'], true);
+}
+
 #[test]
 fn return_type() {
     const func = self.test_function;
@@ -167,4 +182,34 @@ fn attributes_decide_what_runs() {
     assert_eq(funcs('fn_attr_test_event').len(), 1);
     func.remove_attribute('fn_attr_test_event');
     assert_eq(funcs('fn_attr_test_event').len(), 0);
+}
+
+
+#[type]
+CallOnGreeter: {
+    str name: 'none'
+    fn greet(greeting: str = 'Hi') -> str { `${greeting}, ${self.name}` }
+}
+#[type]
+#[extends('CallOnGreeter')]
+CallOnFriend: {}
+CallOnGreeter call_on_ada: { name: 'Ada' }
+CallOnFriend call_on_grace: { name: 'Grace' }
+call_on_other: { name: 'Other' }
+
+#[test]
+fn call_on() {
+    const greet = self.call_on_ada.prototype().greet;
+    assert_eq(greet.call_on(self.call_on_ada), 'Hi, Ada', 'self is the object it was called on');
+    assert_eq(greet.call_on(self.call_on_ada, 'Hello'), 'Hello, Ada');
+    assert_eq(greet.call_expanded_on(self.call_on_ada, ['Hey']), 'Hey, Ada');
+    assert_eq(greet.call_on(self.call_on_grace), 'Hi, Grace', "a type's type's function");
+    assert_eq(self.expand_call.call_on(self), null, 'its own function');
+}
+
+#[test]
+#[errors]
+fn call_on_an_object_without_the_function() {
+    const greet = self.call_on_ada.prototype().greet;
+    greet.call_on(self.call_on_other); // not its function: it would read another object as self
 }

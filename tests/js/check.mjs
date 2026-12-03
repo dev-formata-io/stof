@@ -24,7 +24,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.resolve(process.argv[2] ?? path.join(here, '../../web/dist'));
-const { StofDoc, initStof } = await import(pathToFileURL(path.join(dist, 'doc.js')).href);
+const { StofDoc, initStof, toPlain } = await import(pathToFileURL(path.join(dist, 'doc.js')).href);
 await initStof();
 
 let failed = 0;
@@ -382,6 +382,371 @@ await check('keys: sign on the host, verify in the document, and the other way a
 });
 
 // last: a crash (no memory limit, so the engine runs out of memory and traps)
+// streamed bodies, keys, and stopping calls (the AI layer's primitives), the same as the native runtime
+const seenKeys = [];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const streamServer = http.createServer(async (req, res) => {
+    seenKeys.push(req.headers['x-api-key'] ?? null);
+    if (req.url === '/sse') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        for (const [chunk, pause] of [['event: start\ndata: {"n":', 0], ['1}\n\n: ping\n\nda', 30], ['ta: two\r\ndata: lines\r\n\r\n', 30], ['event: stop\ndata: end\n\n', 30]]) {
+            await sleep(pause); res.write(chunk);
+        }
+        res.end(); return;
+    }
+    if (req.url === '/forever') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const timer = setInterval(() => res.write('data: tick\n\n'), 30);
+        req.on('close', () => clearInterval(timer)); res.on('close', () => clearInterval(timer));
+        return;
+    }
+    if (req.url === '/slow') { res.writeHead(200); res.write('a'); await sleep(800); res.end('b'); return; }
+    if (req.url === '/big') { res.writeHead(200); res.write('x'.repeat(64)); await sleep(20); res.end('y'.repeat(64)); return; }
+    if (req.url === '/away') { res.writeHead(302, { location: `http://localhost:${streamServer.address().port}/landed` }); res.end(); return; }
+    if (req.url === '/here') { res.writeHead(302, { location: '/landed' }); res.end(); return; }
+    if (req.url === '/missing') { res.writeHead(404); res.end('no such thing'); return; }
+    res.writeHead(200); res.end('landed');
+}).listen(0, '127.0.0.1');
+await new Promise((resolve) => streamServer.once('listening', resolve));
+const streamUrl = `http://127.0.0.1:${streamServer.address().port}`;
+await check('ai: Http.stream reads server-sent events split anywhere, and bytes', async () => {
+    const doc = await StofDoc.new(`
+        fn events() -> str {
+            const resp = await Http::stream('${streamUrl}/sse');
+            const seen = [];
+            loop { const ev = await Http::next(resp, 'sse'); if (ev == null) break; seen.push_back(\`\${ev['event']}=\${ev['data']}\`); }
+            \`\${resp['status']} \${resp['ok']} \${resp.contains('bytes')} \${seen.join('|')}\`
+        }
+        fn bytes() -> str {
+            const resp = await Http::stream('${streamUrl}/missing');
+            let body = '';
+            loop { const chunk = await Http::next(resp); if (chunk == null) break; body += chunk as str; }
+            \`\${resp['status']} \${resp['ok']} \${body} \${(await Http::next(resp)) == null}\`
+        }`);
+    doc.allowHttp(['127.0.0.1']);
+    assert(await doc.call('events') === '200 true false start={"n":1}|message=two\nlines|stop=end', await doc.call('events'));
+    assert(await doc.call('bytes') === '404 false no such thing true', 'an error status keeps its body');
+});
+await check('ai: Http.close stops a stream; idle and max are errors; a call\'s streams close with it', async () => {
+    const doc = await StofDoc.new(`
+        fn first() -> str {
+            const resp = await Http::stream('${streamUrl}/forever');
+            const ev = await Http::next(resp, 'sse');
+            \`\${ev['data']} \${Http::close(resp)} \${Http::close(resp)} \${(await Http::next(resp)) == null}\`
+        }
+        fn limits() -> str {
+            let idle = '';
+            try { const slow = await Http::stream('${streamUrl}/slow', idle = 150ms); loop { if ((await Http::next(slow)) == null) break; } } catch (e, message) { idle = message; }
+            let max = '';
+            try { const big = await Http::stream('${streamUrl}/big', max = 100bytes); loop { if ((await Http::next(big)) == null) break; } } catch (e, message) { max = message; }
+            \`\${idle} || \${max}\`
+        }
+        fn leave_open() -> map { await Http::stream('${streamUrl}/forever') }`);
+    doc.allowHttp(['127.0.0.1']);
+    const start = Date.now();
+    assert(await doc.call('first') === 'tick true false true', 'closed');
+    assert(Date.now() - start < 2000, 'didn\'t wait');
+    const [idle, max] = String(await doc.call('limits')).split(' || ');
+    assert(idle.includes('idle'), idle);
+    assert(max.includes('larger than 100 bytes'), max);
+    await doc.call('leave_open');
+    assert(doc.streams.size === 0, 'closed when its call ended');
+});
+await check('ai: Http.secret keys go in headers for their hosts only, never to the code', async () => {
+    const doc = await StofDoc.new(`
+        fn keyed(path: str) -> str {
+            const placeholder = Http::secret('api');
+            const res = await Http::fetch('${streamUrl}' + path, headers = { 'x-api-key': placeholder });
+            \`\${placeholder} \${res.get('error') ?? Http::text(res)}\`
+        }
+        fn bearer() -> str { Http::text(await Http::fetch('${streamUrl}/', bearer = Http::secret('api'))) }
+        fn refused(name: str) -> str {
+            try { await Http::fetch('${streamUrl}/', headers = { 'x-api-key': Http::secret(name) }); 'sent' } catch (e, message) { message }
+        }`);
+    doc.allowHttp(['127.0.0.1', 'localhost']);
+    doc.secret('api', 'sk-123', [`127.0.0.1:${streamServer.address().port}`]);
+    doc.secret('other', 'sk-999', ['api.example.com']);
+    seenKeys.length = 0;
+    assert(await doc.call('keyed', '/') === '{{stof.secret:api}} landed', 'filled in, code sees the placeholder');
+    assert(seenKeys[0] === 'sk-123', `sent ${seenKeys[0]}`);
+    assert(await doc.call('keyed', '/here') === '{{stof.secret:api}} landed', 'same-host redirect followed');
+    seenKeys.length = 0;
+    const away = await doc.call('keyed', '/away').catch((e) => String(e?.message ?? e));
+    assert(String(away).includes('another host, with a key from Http::secret'), String(away));
+    assert(!seenKeys.slice(1).includes('sk-123'), 'the key never went to the other host');
+    assert(await doc.call('bearer') === 'landed', 'bearer');
+    assert(String(await doc.call('refused', 'other')).includes("the key 'other' may not go to"), 'other host');
+    assert(String(await doc.call('refused', 'nope')).includes("no key named 'nope'"), 'unknown');
+    assert(doc.removeSecret('api') && !doc.removeSecret('api'), 'removeSecret');
+    let bad = ''; try { doc.secret('a b', 'x', []); } catch (e) { bad = String(e?.message ?? e); }
+    assert(bad.includes("isn't a key name"), bad);
+});
+await check('ai: a document gives itself keys with Http.secret(name, key, hosts); the host\'s win', async () => {
+    const port = streamServer.address().port;
+    const doc = await StofDoc.new(`
+        fn keys() { Http::secret('own', 'sk-doc', ['127.0.0.1:${port}']); Http::secret('api', 'sk-doc-api', ['127.0.0.1:${port}']); }
+        fn send(name: str) -> str { Http::text(await Http::fetch('${streamUrl}/', headers = { 'x-api-key': Http::secret(name) })) }
+        fn elsewhere() -> str {
+            Http::secret('far', 'sk-far', ['api.example.com']);
+            try { await Http::fetch('${streamUrl}/', headers = { 'x-api-key': Http::secret('far') }); 'sent' } catch (e, message) { message }
+        }`);
+    doc.allowHttp(['127.0.0.1']);
+    await doc.call('keys');   // Http (Http.secret too) is there once the host allows it
+    doc.secret('api', 'sk-123', [`127.0.0.1:${port}`]);
+    seenKeys.length = 0;
+    assert(await doc.call('send', 'own') === 'landed' && seenKeys[0] === 'sk-doc', `sent ${seenKeys[0]}`);
+    assert(await doc.call('send', 'api') === 'landed' && seenKeys[1] === 'sk-123', `the host's key: ${seenKeys[1]}`);
+    const far = String(await doc.call('elsewhere'));
+    assert(far.includes("the key 'far' may not go to") && !far.includes('sk-far'), far);
+});
+await check('ai: doc.procCall gives an id, doc.exit(id) stops it (even before it starts), and its stream closes', async () => {
+    const doc = await StofDoc.new(`
+        fn forever() -> int {
+            const resp = await Http::stream('${streamUrl}/forever');
+            let n = 0;
+            loop { if (await Http::next(resp, 'sse') == null) break; n += 1; }
+            n
+        }
+        fn spin() -> int { let i = 0; loop { i += 1; } i }
+        fn add(a: int, b: int) -> int { a + b }`);
+    doc.allowHttp(['127.0.0.1']);
+    const proc = doc.procCall('forever');
+    assert(typeof proc.id === 'string' && proc.result instanceof Promise, 'an id and a result');
+    setTimeout(() => assert(doc.exit(proc.id), 'running'), 200);
+    const start = Date.now();
+    assert(await proc.result === undefined, 'stopped: undefined');
+    assert(Date.now() - start < 2000, 'promptly');
+    assert(!doc.exit(proc.id), 'the id is gone once it ends');
+    assert(doc.streams.size === 0, 'its stream closed');
+    const spin = doc.procCall('spin');
+    setTimeout(() => doc.exit(spin.id), 100);
+    assert(await spin.result === undefined, 'a busy loop stops too');
+    const early = doc.procCall('add', [1, 2]);
+    assert(doc.exit(early.id), 'stopped before its first step');
+    assert(await early.result === undefined, 'never ran');
+    assert(await doc.procCall('add', [1, 2]).result === 3, 'a result');
+    assert(await doc.call('add', 1, 2) === 3, 'call is unchanged: the value');
+    assert(!doc.exit('nope'), 'unknown id');
+});
+await check('ai: doc.procCall takes its own time limit in place of the document\'s', async () => {
+    const doc = await StofDoc.new(`fn nap() -> int { sleep(150ms); 1 } fn add(a: int, b: int) -> int { a + b }`);
+    doc.quiet(true);
+    doc.setMaxExecutionTime(50);
+    assert(await doc.call('nap').then(() => false, () => true), 'the document limit ends it');
+    assert(await doc.procCall('nap', [], { timeout: 10_000 }).result === 1, 'a longer limit');
+    assert(await doc.procCall('nap', [], { timeout: null }).result === 1, 'no limit');
+    assert(await doc.procCall('nap').result.then(() => false, () => true), 'no options: the document limit');
+    assert(await doc.call('nap').then(() => false, () => true), 'the document limit is unchanged');
+    doc.setMaxExecutionTime(null);
+    assert(await doc.procCall('nap', [], { timeout: 50 }).result.then(() => false, () => true), 'a shorter limit');
+    assert(await doc.procCall('add', [1, 2], { timeout: 50 }).result === 3, 'in time');
+    let bad = ''; try { await doc.procCall('add', [1, 2], { timeout: -1 }).result; } catch (e) { bad = String(e?.message ?? e); }
+    assert(bad.includes('timeout must be'), bad);
+});
+await check('ai: request timeouts and idle keep their units (500ms is half a second)', async () => {
+    const doc = await StofDoc.new(`fn f() -> str { try { await Http::fetch('${streamUrl}/slow', timeout = 300ms); 'waited' } catch (e, message) { 'timed out' } }`);
+    doc.allowHttp(['127.0.0.1']);
+    const start = Date.now();
+    const res = await doc.call('f');
+    assert(res === 'timed out' && Date.now() - start < 700, `${res} after ${Date.now() - start}ms`);
+});
+streamServer.close();
+
+await check('ai: doc.aiProvider gives the AiHost library: open, next, close (the package\'s host adapter)', async () => {
+    const doc = await StofDoc.new(`
+        fn run(name: str) -> list {
+            const handle = await AiHost::open(name, {'provider': name, 'model': 'm', 'stream': true, 'request': {'messages': [{'role': 'user', 'content': 'hi'}], 'options': map()}});
+            const events = [];
+            loop {
+                const event = await AiHost::next(handle);
+                if (event == null) break;
+                events.push_back(event);
+            }
+            events
+        }
+        fn first(name: str) -> unknown {
+            const handle = await AiHost::open(name, {'model': 'm'});
+            const event = await AiHost::next(handle);
+            [event.get('type'), AiHost::close(handle), AiHost::close(handle)]
+        }
+        fn leave_open(name: str) -> str {
+            const handle = await AiHost::open(name, {'model': 'm'});
+            await AiHost::next(handle);
+            'left open'
+        }
+        fn failing(name: str) -> str {
+            try {
+                const handle = await AiHost::open(name, {'model': 'm'});
+                await AiHost::next(handle);
+                await AiHost::next(handle);
+            } catch (e, message) {
+                return message;
+            }
+            'no error'
+        }`);
+    doc.quiet();
+    let seen = null;
+    let finished = 0;
+    doc.aiProvider('gen', async function* (call) {
+        seen = call;
+        try {
+            yield { type: 'start', id: 'r1', model: call.model };
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            yield { type: 'text', text: 'hel' };
+            yield { type: 'text', text: 'lo' };
+            yield { type: 'usage', usage: { input: 3, output: 2 } };
+            yield { type: 'stop', stop: 'end' };
+        } finally {
+            finished += 1;
+        }
+    });
+    doc.aiProvider('list', (call) => [{ type: 'start', id: 'r2', model: call.model }, { type: 'stop', stop: 'end' }]);
+    doc.aiProvider('broken', async function* () { yield { type: 'start' }; throw new Error('SDK exploded'); });
+
+    const events = toPlain(await doc.call('run', 'gen'));
+    assert(JSON.stringify(events.map((e) => e.type)) === '["start","text","text","usage","stop"]', JSON.stringify(events));
+    assert(events[3].usage.input === 3, 'nested values');
+    assert(!(seen instanceof Map) && seen.request.messages[0].content === 'hi', 'the provider gets plain objects');
+    assert(finished === 1, 'the generator finished');
+    assert((await doc.call('run', 'list')).length === 2, 'a list (any iterable) works too');
+
+    const first = await doc.call('first', 'gen');
+    assert(JSON.stringify(first) === '["start",true,false]', `close stops it once: ${JSON.stringify(first)}`);
+    assert(finished === 2, 'closing ran the generator\'s finally');
+    assert(await doc.call('leave_open', 'gen') === 'left open');
+    assert(finished === 3, 'a call\'s open provider calls close when it\'s over');
+
+    assert((await doc.call('failing', 'broken')).includes('SDK exploded'), 'a thrown error reaches the document');
+    assert((await doc.call('failing', 'nobody')).includes("there's no AI provider named 'nobody'"), 'an unknown provider');
+});
+
+/** A fake MCP server with OAuth: protected resource metadata, an authorization server with registration, and PKCE,
+ * redirect, client, and resource checks on the token request. */
+function fakeOAuth() {
+    const seen = { registered: [], authorized: [], tokens: [], mcp: [] };
+    const codes = new Map();
+    let base = '';
+    const options = { iss: true, metadataIssuer: null };
+    const server = http.createServer(async (req, res) => {
+        const url = new URL(req.url, base);
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        const json = (status, value, headers = {}) => { res.writeHead(status, { 'content-type': 'application/json', ...headers }); res.end(JSON.stringify(value)); };
+        if (url.pathname === '/mcp') {
+            seen.mcp.push(req.headers.authorization ?? null);
+            if (!['Bearer at-1', 'Bearer at-2'].includes(req.headers.authorization)) {
+                return json(401, { error: 'unauthorized' }, { 'www-authenticate': `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp", scope="files:read"` });
+            }
+            return json(200, { jsonrpc: '2.0', id: 1, result: { ok: true } });
+        }
+        if (url.pathname === '/.well-known/oauth-protected-resource/mcp') {
+            return json(200, { resource: `${base}/mcp`, authorization_servers: [`${base}/auth`], scopes_supported: ['files:read', 'files:write'] });
+        }
+        if (url.pathname === '/.well-known/oauth-authorization-server/auth') {
+            return json(200, {
+                issuer: options.metadataIssuer ?? `${base}/auth`,
+                authorization_endpoint: `${base}/auth/authorize`,
+                token_endpoint: `${base}/auth/token`,
+                registration_endpoint: `${base}/auth/register`,
+                code_challenge_methods_supported: ['S256'],
+                authorization_response_iss_parameter_supported: options.iss,
+            });
+        }
+        if (url.pathname === '/auth/register') {
+            seen.registered.push(JSON.parse(body));
+            return json(201, { client_id: 'client-7' });
+        }
+        if (url.pathname === '/auth/authorize') {
+            const p = Object.fromEntries(url.searchParams);
+            seen.authorized.push(p);
+            const code = `code-${seen.authorized.length}`;
+            codes.set(code, p);
+            const back = new URL(p.redirect_uri);
+            back.searchParams.set('code', code);
+            back.searchParams.set('state', options.state ?? p.state);
+            if (options.iss) back.searchParams.set('iss', options.answerIssuer ?? `${base}/auth`);
+            res.writeHead(302, { location: back.toString() });
+            return res.end();
+        }
+        if (url.pathname === '/auth/token') {
+            const p = Object.fromEntries(new URLSearchParams(body));
+            seen.tokens.push(p);
+            if (p.grant_type === 'authorization_code') {
+                const asked = codes.get(p.code);
+                const challenge = createHash('sha256').update(p.code_verifier ?? '').digest('base64url');
+                if (!asked || asked.code_challenge !== challenge || asked.redirect_uri !== p.redirect_uri || asked.client_id !== p.client_id || p.resource !== asked.resource) {
+                    return json(400, { error: 'invalid_grant', error_description: 'PKCE, redirect, client, or resource mismatch' });
+                }
+                return json(200, { access_token: 'at-1', token_type: 'Bearer', expires_in: 3600, refresh_token: 'rt-1', scope: asked.scope });
+            }
+            if (p.grant_type === 'refresh_token' && p.refresh_token === 'rt-1') return json(200, { access_token: 'at-2', token_type: 'Bearer', expires_in: 3600 });
+            return json(400, { error: 'invalid_grant' });
+        }
+        json(404, { error: 'not found' });
+    });
+    return new Promise((resolve) => server.listen(0, '127.0.0.1', () => {
+        base = `http://127.0.0.1:${server.address().port}`;
+        resolve({ base, seen, options, close: () => server.close() });
+    }));
+}
+
+/** The browser's part of a login: follow the login URL to its redirect, and give back where it pointed. */
+async function browser(url) {
+    const response = await fetch(url, { redirect: 'manual' });
+    return response.headers.get('location');
+}
+
+await check('ai: doc.ai() gives the document the AI package, built in (once; import too)', async () => {
+    const doc = await StofDoc.new();
+    await doc.ai();
+    doc.parse(`
+        Ai ai: {}
+        #[init] fn mock() { self.ai.provider('test', {'adapter': 'mock', 'script': [{'text': 'built in'}, {'text': 'again'}]}); }
+        fn ask() -> str { const response = await self.ai.chat({'model': 'test/m', 'messages': []}); response.get('text') }
+    `);
+    assert(await doc.call('ask') === 'built in', 'a call with the package');
+    await doc.ai();
+    doc.parse("import '@formata/ai' as self.again;");
+    assert(await doc.call('ask') === 'again', 'still one package (loading or importing it again is skipped)');
+    assert(doc.get('again.AiAdapters') == null, 'the import after ai() added nothing');
+
+    const other = await StofDoc.new();
+    await other.ai();
+    assert(other.get('AiPackage.AiAdapters') != null, 'each document loads it');
+});
+
+await check('mcp: doc.mcpLogin logs in with OAuth (registration, PKCE, state and issuer checks), and refreshes', async () => {
+    const fake = await fakeOAuth();
+    try {
+        const doc = await StofDoc.new(`fn status() -> int { const resp = await Http::fetch('${fake.base}/mcp', 'post', '{}', null, bearer = Http::secret('docs')); resp.get('status') }`);
+        doc.quiet();
+        doc.allowHttp(['127.0.0.1']);
+        doc.allowPrivateNetwork();
+        const login = { server: `${fake.base}/mcp`, secret: 'docs', redirectUri: 'http://127.0.0.1:9999/callback', authorize: browser };
+        const tokens = await doc.mcpLogin(login);
+        assert(tokens.accessToken === 'at-1' && tokens.refreshToken === 'rt-1' && tokens.clientId === 'client-7', JSON.stringify(tokens));
+        assert(tokens.scope === 'files:read' && tokens.resource === `${fake.base}/mcp` && tokens.expiresAt > Date.now(), JSON.stringify(tokens));
+        const asked = fake.seen.authorized[0];
+        assert(asked.code_challenge_method === 'S256' && asked.resource === `${fake.base}/mcp` && asked.scope === 'files:read', JSON.stringify(asked));
+        assert(fake.seen.registered[0].application_type === 'native' && fake.seen.registered[0].token_endpoint_auth_method === 'none', 'a public native client');
+        assert(await doc.call('status') === 200 && fake.seen.mcp.at(-1) === 'Bearer at-1', 'the document sends the token');
+        const fresh = await doc.mcpRefresh('docs', tokens);
+        assert(fresh.accessToken === 'at-2' && fresh.refreshToken === 'rt-1', JSON.stringify(fresh));
+        assert(await doc.call('status') === 200 && fake.seen.mcp.at(-1) === 'Bearer at-2', 'and the new one after a refresh');
+
+        fake.options.state = 'forged';
+        await rejects(doc.mcpLogin(login), /state doesn't match/);
+        fake.options.state = undefined;
+        fake.options.answerIssuer = 'https://evil.example';
+        await rejects(doc.mcpLogin(login), /answered from 'https:\/\/evil.example'/);
+        fake.options.answerIssuer = undefined;
+        fake.options.metadataIssuer = 'https://evil.example';
+        await rejects(doc.mcpLogin(login), /is for 'https:\/\/evil.example'/);
+    } finally {
+        fake.close();
+    }
+});
+
 await check('crash: the call fails, the process lives, the document says it crashed, others work', async () => {
     const doc = await StofDoc.new(doubling);
     doc.setMaxMemory(null);

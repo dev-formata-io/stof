@@ -56,19 +56,37 @@ use tokio::sync::Semaphore;
 #[cfg(feature = "http")]
 lazy_static! {
     // many APIs (Ex. GitHub) reject requests without a User-Agent; requests can still set their own
-    static ref HTTP_CLIENT: Arc<Client> = Arc::new(client!(Client, false));
+    static ref HTTP_CLIENT: Arc<Client> = Arc::new(client!(Client, false, false));
     /// For documents allowed any host but not the private network (the default with `allow_http()`): refuses
     /// private addresses after DNS and on every redirect.
-    static ref HTTP_CLIENT_PUBLIC: Arc<Client> = Arc::new(client!(Client, true));
+    static ref HTTP_CLIENT_PUBLIC: Arc<Client> = Arc::new(client!(Client, true, false));
+    /// For requests carrying a key (`Http::secret`): redirects only on the same host, so a key in a header (which
+    /// reqwest only strips for Authorization and cookies) never follows a redirect to another host.
+    static ref HTTP_CLIENT_KEYED: Arc<Client> = Arc::new(client!(Client, false, true));
+    static ref HTTP_CLIENT_PUBLIC_KEYED: Arc<Client> = Arc::new(client!(Client, true, true));
+}
+
+#[cfg(feature = "http")]
+/// The shared client for a request: public-only or not, keyed (same-host redirects) or not.
+fn shared_client(public: bool, keyed: bool) -> &'static Client {
+    match (public, keyed) {
+        (false, false) => &HTTP_CLIENT,
+        (true, false) => &HTTP_CLIENT_PUBLIC,
+        (false, true) => &HTTP_CLIENT_KEYED,
+        (true, true) => &HTTP_CLIENT_PUBLIC_KEYED,
+    }
 }
 
 #[cfg(feature = "http")]
 /// An HTTP client (async or blocking), public-only or not.
 macro_rules! client {
-    ($client:ty, $public:expr) => {{
+    ($client:ty, $public:expr, $keyed:expr) => {{
         let mut builder = <$client>::builder().user_agent(USER_AGENT);
         if $public {
-            builder = builder.dns_resolver(Arc::new(PublicDns)).redirect(public_redirects());
+            builder = builder.dns_resolver(Arc::new(PublicDns));
+        }
+        if $public || $keyed {
+            builder = builder.redirect(redirects($public, $keyed));
         }
         builder.build().unwrap_or_else(|_| <$client>::new())
     }};
@@ -149,20 +167,103 @@ impl reqwest::dns::Resolve for PublicDns {
 }
 
 #[cfg(feature = "http")]
-/// Follow redirects (up to 10, like the default), but never to a private network host.
-fn public_redirects() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
+/// Follow redirects (up to 10, like the default): never to a private network host when `public`, and only on the
+/// request's own host when `keyed` (it carries a key from `Http::secret`).
+fn redirects(public: bool, keyed: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
         }
-        match public_url(attempt.url()) {
-            Ok(()) => attempt.follow(),
-            Err(error) => {
-                let message = format!("redirected to {}: {error}, which this document may not reach", attempt.url());
-                attempt.error(message)
-            },
+        if keyed {
+            let first = attempt.previous().first().map(|url| (url.host_str().map(str::to_lowercase), url.port_or_known_default()));
+            let next = (attempt.url().host_str().map(str::to_lowercase), attempt.url().port_or_known_default());
+            if first.is_some_and(|first| first != next) {
+                let message = format!("redirected to {}, another host, with a key from Http::secret (not followed)", attempt.url());
+                return attempt.error(message);
+            }
         }
+        if public {
+            if let Err(error) = public_url(attempt.url()) {
+                let message = format!("redirected to {}: {error}, which this document may not reach", attempt.url());
+                return attempt.error(message);
+            }
+        }
+        attempt.follow()
     })
+}
+
+
+/// The start of a key's placeholder (`Http::secret`); the key's name and `}}` follow.
+pub const SECRET_OPEN: &str = "{{stof.secret:";
+/// The end of a key's placeholder.
+pub const SECRET_CLOSE: &str = "}}";
+
+/// Is this a name a key can have (letters, digits, `_`, `-`, `.`)?
+pub fn secret_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+/// The placeholder for a key: what `Http::secret(name)` gives document code.
+pub fn secret_placeholder(name: &str) -> String {
+    format!("{SECRET_OPEN}{name}{SECRET_CLOSE}")
+}
+
+/// A document's own key (`Http::secret(name, key, hosts)`): kept unless the host gave a key with that name.
+fn document_secret(graph: &mut Graph, name: &str, key: &str, hosts: Val) -> Result<(), Error> {
+    if !graph.confined.is_empty() {
+        return Err(Error::HttpArgs("a confined sealed part can't give keys".into()));
+    }
+    let mut listed = Vec::new();
+    if let Val::List(items) = hosts {
+        for item in *items {
+            match &*item.read() {
+                Val::Str(host) if !host.trim().is_empty() => listed.push(host.to_string()),
+                _ => return Err(Error::HttpArgs("Http::secret's hosts must be host names (Ex. ['api.openai.com'])".into())),
+            }
+        }
+    }
+    if listed.is_empty() {
+        return Err(Error::HttpArgs(format!("the key '{name}' needs the hosts it may go to (Ex. Http::secret('{name}', key, ['api.example.com']))")));
+    }
+    if graph.http_secrets.as_ref().and_then(|secrets| secrets.get(name)).is_some_and(|secret| !secret.document) {
+        return Ok(()); // the host's key wins
+    }
+    graph.http_secret(name, key, listed);
+    if let Some(secret) = graph.http_secrets.as_mut().and_then(|secrets| Arc::make_mut(secrets).get_mut(name)) {
+        secret.document = true;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "http")]
+/// Put the host's keys in place of their placeholders in a header value (or bearer token) for a request to `url`.
+/// Returns the value and whether it carries a key. A key that isn't there, or isn't for this URL's host, is an error.
+fn fill_secrets(value: &str, url: &str, graph: &Graph) -> Result<(String, bool), Error> {
+    if !value.contains(SECRET_OPEN) { return Ok((value.to_string(), false)); }
+    let mut filled = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find(SECRET_OPEN) {
+        filled.push_str(&rest[..start]);
+        let after = &rest[start + SECRET_OPEN.len()..];
+        let Some(end) = after.find(SECRET_CLOSE) else {
+            filled.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let name = &after[..end];
+        let secret = graph.http_secrets.as_ref().and_then(|secrets| secrets.get(name));
+        let Some(secret) = secret else {
+            return Err(Error::HttpSendError(format!("no key named '{name}' for Http::secret (the host gives keys with secret(..), or the document with Http::secret(name, key, hosts))")));
+        };
+        let allowed = reqwest::Url::parse(url).is_ok_and(|parsed| host_allowed(&parsed, &Some(Arc::new(secret.hosts.clone()))));
+        if !allowed {
+            return Err(Error::HttpSendError(format!("the key '{name}' may not go to {url} (the host gave it for other hosts)")));
+        }
+        filled.push_str(&secret.key);
+        rest = &after[end + SECRET_CLOSE.len()..];
+    }
+    filled.push_str(rest);
+    Ok((filled, true))
 }
 
 
@@ -171,6 +272,12 @@ lazy_static! {
     static ref HTTP_BACKPRESSURE_SEMAPHORE: Arc<Semaphore> = Arc::new(Semaphore::new(100));
 }
 
+
+pub mod sse;
+#[cfg(feature = "http")]
+pub mod stream;
+#[cfg(feature = "http")]
+use stream::{HttpStream, Source, Waiter};
 
 /// Http library name.
 pub(self) const HTTP_LIB: ArcStr = literal!("Http");
@@ -182,6 +289,34 @@ const USER_AGENT: &str = concat!("stof/", env!("CARGO_PKG_VERSION"));
 
 /// Insert the Http library into a graph.
 pub fn insert_http_lib(graph: &mut Graph) {
+    // Http.secret(name: str, key: str = null, hosts: list = null) -> str
+    graph.insert_libfunc(LibFunc {
+        library: HTTP_LIB.clone(),
+        name: "secret".into(),
+        is_async: false,
+        docs: r#"# Http::secret(name: str, key: str = null, hosts: list = null) -> str
+A placeholder for a key (Ex. an API key), to use in a request's headers or `bearer`. When the request is sent, the key goes in place of the placeholder, but only for the hosts it was given for: a request that carries it anywhere else fails, and it follows redirects only on the same host. Printing, storing, or sending the placeholder anywhere else gives the placeholder.
+
+Hosts give keys with `secret(name, key, hosts)` (`StofDoc.secret`, `Doc.secret`, `Graph::http_secret`), and code never sees them. A document can give its own too, with `key` and `hosts` (Ex. from an environment variable when the CLI runs it): it has the key then, so this is for your own documents. A key the host gave with that name wins (the document's is ignored), so an app can always give its own. A confined sealed part can't give keys.
+```rust
+const resp = await Http::fetch('https://api.anthropic.com/v1/models', headers = { 'x-api-key': Http::secret('anthropic') });
+Http::secret('openai', env('OPENAI_API_KEY'), ['api.openai.com']); // the document's own key
+```"#.into(),
+        params: crate::params![
+            Param { name: "name".into(), param_type: Type::Str, default: None },
+            Param { name: "key".into(), param_type: Type::Str, default: Some(Arc::new(Base::Literal(Val::Null))) },
+            Param { name: "hosts".into(), param_type: Type::List, default: Some(Arc::new(Base::Literal(Val::Null))) },
+        ],
+        return_type: None,
+        unbounded_args: false,
+        args_to_symbol_table: false,
+        func: Arc::new(move |_as_ref, _arg_count, _env, _graph| {
+            let mut instructions = Instructions::default();
+            instructions.push(Arc::new(HttpIns::Secret));
+            Ok(instructions)
+        })
+    });
+
     #[cfg(feature = "http")]
     // Http.fetch(url: str, method: str, body: blob | str, headers: map, timeout: s, query: map, bearer: str) -> map;
     graph.insert_libfunc(LibFunc {
@@ -210,8 +345,105 @@ assert(Http::text(resp).len() > 100); // response map: status, ok, headers, cont
         func: Arc::new(move |_as_ref, _arg_count, _env, _graph| {
             let wake_ref = WakeRef::default();
             let mut instructions = Instructions::default();
-            instructions.push(Arc::new(HttpIns::SendRequest(wake_ref.clone())));
+            instructions.push(Arc::new(HttpIns::SendRequest(wake_ref.clone(), false)));
             instructions.push(Arc::new(Base::CtrlSleepRef(wake_ref)));
+            Ok(instructions)
+        })
+    });
+
+    #[cfg(feature = "http")]
+    // Http.stream(url, method, body, headers, timeout, query, bearer, max, idle) -> map
+    graph.insert_libfunc(LibFunc {
+        library: HTTP_LIB.clone(),
+        name: "stream".into(),
+        is_async: true,
+        docs: r#"# async Http::stream(url: str, method: str = "get", body: str | blob = null, headers: map = null, timeout: seconds = null, query: map = null, bearer: str = null, max: bytes = null, idle: seconds = null) -> Promise<map>
+Make an HTTP request whose body is read as it arrives (Ex. a model's answer streamed as server-sent events). It returns once the response's status and headers are in: the same map as `Http::fetch` (`status`, `ok`, `headers`, `content_type`, or `error`), without `bytes`. Read the body with `Http::next`, and stop early with `Http::close`. `max` caps the whole body (by default the call's memory limit), `idle` caps the time between chunks, and `timeout` the whole request. The stream closes once the call that opened it is over, and any process in that call can read it.
+```rust
+const resp = await Http::stream('https://api.example.com/events', 'post', body, headers, idle = 30s);
+if (!resp['ok']) throw(resp['status']);
+loop {
+    const ev = await Http::next(resp, 'sse');
+    if (ev == null) break;
+    pln(ev['event'], ': ', ev['data']);
+}
+```"#.into(),
+        params: crate::params![
+            Param { name: "url".into(), param_type: Type::Str, default: None },
+            Param { name: "method".into(), param_type: Type::Str, default: Some(Arc::new(Base::Literal(Val::Str("get".into())))) },
+            Param { name: "body".into(), param_type: Type::Union(vector![Type::Blob, Type::Str]), default: Some(Arc::new(Base::Literal(Val::Null))) },
+            Param { name: "headers".into(), param_type: Type::Map, default: Some(Arc::new(Base::Literal(Val::Null))) },
+            Param { name: "timeout".into(), param_type: Type::Num(NumT::Float), default: Some(Arc::new(Base::Literal(Val::Null))) },
+            Param { name: "query".into(), param_type: Type::Map, default: Some(Arc::new(Base::Literal(Val::Null))) },
+            Param { name: "bearer".into(), param_type: Type::Str, default: Some(Arc::new(Base::Literal(Val::Null))) },
+            Param { name: "max".into(), param_type: Type::Num(NumT::Float), default: Some(Arc::new(Base::Literal(Val::Null))) },
+            Param { name: "idle".into(), param_type: Type::Num(NumT::Float), default: Some(Arc::new(Base::Literal(Val::Null))) },
+        ],
+        return_type: None,
+        unbounded_args: false,
+        args_to_symbol_table: false,
+        func: Arc::new(move |_as_ref, _arg_count, _env, _graph| {
+            let wake_ref = WakeRef::default();
+            let mut instructions = Instructions::default();
+            instructions.push(Arc::new(HttpIns::SendRequest(wake_ref.clone(), true)));
+            instructions.push(Arc::new(Base::CtrlSleepRef(wake_ref)));
+            Ok(instructions)
+        })
+    });
+
+    #[cfg(feature = "http")]
+    // Http.next(response: map, mode: str = null) -> blob | map | null
+    graph.insert_libfunc(LibFunc {
+        library: HTTP_LIB.clone(),
+        name: "next".into(),
+        is_async: true,
+        docs: r#"# async Http::next(response: map, mode: str = null) -> Promise<blob | map | null>
+The next part of a streamed body (`Http::stream`), once it arrives (other processes run meanwhile): a blob of the bytes that came in, or with `mode` 'sse', the next server-sent event as a map (`event`, 'message' when the server named none; `data`, its data lines joined; `id`, the last event ID or null). Null once the body has ended (or the stream was closed). An error the download hit (too large, `idle` passed, the connection dropped) is thrown, once.
+```rust
+const resp = await Http::stream(url);
+let body = '';
+loop {
+    const chunk = await Http::next(resp);
+    if (chunk == null) break;
+    body += chunk as str;
+}
+```"#.into(),
+        params: crate::params![
+            Param { name: "response".into(), param_type: Type::Map, default: None },
+            Param { name: "mode".into(), param_type: Type::Str, default: Some(Arc::new(Base::Literal(Val::Null))) },
+        ],
+        return_type: None,
+        unbounded_args: false,
+        args_to_symbol_table: false,
+        func: Arc::new(move |_as_ref, _arg_count, _env, _graph| {
+            let mut instructions = Instructions::default();
+            instructions.push(Arc::new(HttpIns::NextChunk));
+            Ok(instructions)
+        })
+    });
+
+    #[cfg(feature = "http")]
+    // Http.close(response: map) -> bool
+    graph.insert_libfunc(LibFunc {
+        library: HTTP_LIB.clone(),
+        name: "close".into(),
+        is_async: false,
+        docs: r#"# Http::close(response: map) -> bool
+Stop reading a streamed body (`Http::stream`): the download stops and the connection closes. Returns whether it was still open. A stream also closes once it ends, and once the call that opened it is over.
+```rust
+const resp = await Http::stream(url);
+const first = await Http::next(resp);
+Http::close(resp);
+```"#.into(),
+        params: crate::params![
+            Param { name: "response".into(), param_type: Type::Map, default: None },
+        ],
+        return_type: None,
+        unbounded_args: false,
+        args_to_symbol_table: false,
+        func: Arc::new(move |_as_ref, _arg_count, _env, _graph| {
+            let mut instructions = Instructions::default();
+            instructions.push(Arc::new(HttpIns::CloseStream));
             Ok(instructions)
         })
     });
@@ -415,6 +647,9 @@ pub(self) struct HTTPRequest {
 
     /// The host lists of the confined sealed parts that made this request (each must allow it, after redirects too).
     pub scopes: Vec<Arc<FxHashSet<String>>>,
+
+    /// Does it carry a key from `Http::secret`? Then it follows redirects only on the same host.
+    pub keyed: bool,
 }
 #[cfg(feature = "http")]
 impl HTTPRequest {
@@ -427,7 +662,7 @@ impl HTTPRequest {
             if let Some(handle) = &env.tokio_runtime {
                 handle.spawn(async move {
                     let _permit = HTTP_BACKPRESSURE_SEMAPHORE.acquire().await;
-                    let client: &Client = if self.public_only { &HTTP_CLIENT_PUBLIC } else { &HTTP_CLIENT };
+                    let client: &Client = shared_client(self.public_only, self.keyed);
                     let mut builder = client.request(self.method, self.url);
                     builder = builder.headers(self.headers);
                     
@@ -488,7 +723,7 @@ impl HTTPRequest {
                                 let mut results = self.results.write();
                                 match results.deref_mut() {
                                     Val::Map(results) => {
-                                        results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(error.to_string().into())));
+                                        results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(describe(&error).into())));
                                     },
                                     _ => {},
                                 }
@@ -499,7 +734,7 @@ impl HTTPRequest {
                 });
             } else {
                 // no runtime to work with, so fall back on a blocking client... boo
-                let client = client!(reqwest::blocking::Client, self.public_only);
+                let client = client!(reqwest::blocking::Client, self.public_only, self.keyed);
                 let mut builder = client.request(self.method, self.url);
                 builder = builder.headers(self.headers);
                 
@@ -560,7 +795,7 @@ impl HTTPRequest {
                             let mut results = self.results.write();
                             match results.deref_mut() {
                                 Val::Map(results) => {
-                                    results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(error.to_string().into())));
+                                    results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(describe(&error).into())));
                                 },
                                 _ => {},
                             }
@@ -573,7 +808,7 @@ impl HTTPRequest {
 
         #[cfg(not(feature = "tokio"))]
         {
-            let client: &Client = if self.public_only { &HTTP_CLIENT_PUBLIC } else { &HTTP_CLIENT };
+            let client: &Client = shared_client(self.public_only, self.keyed);
             let mut builder = client.request(self.method, self.url);
             builder = builder.headers(self.headers);
             
@@ -634,7 +869,7 @@ impl HTTPRequest {
                         let mut results = self.results.write();
                         match results.deref_mut() {
                             Val::Map(results) => {
-                                results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(error.to_string().into())));
+                                results.insert(Item::new(Val::Str("error".into())), Item::new(Val::Str(describe(&error).into())));
                             },
                             _ => {},
                         }
@@ -642,6 +877,119 @@ impl HTTPRequest {
                 }
             }
             wake(&self.waker); // wake the process that is waiting
+        }
+    }
+}
+
+
+#[cfg(feature = "http")]
+impl HTTPRequest {
+    /// Send this request with a streamed body: its results map gets the status and headers (or an error), plus the
+    /// id of the stream `Http::next` reads, registered in the graph for the host call making it.
+    pub fn open_stream(self, env: &mut ProcEnv, graph: &mut Graph, idle: Option<Duration>) {
+        let alive = Arc::downgrade(&env.alive);
+
+        #[cfg(feature = "tokio")]
+        if let Some(handle) = &env.tokio_runtime {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, String>>(stream::STREAM_BUFFER);
+            let waiter = Waiter::default();
+            let id = graph.http_streams.insert(HttpStream::new(alive, Source::Channel { rx, waiter: waiter.clone(), task: None }));
+            self.set_stream_id(id);
+
+            let task = handle.spawn(async move {
+                let permit = HTTP_BACKPRESSURE_SEMAPHORE.acquire().await;
+                let client: &Client = shared_client(self.public_only, self.keyed);
+                let mut builder = client.request(self.method, self.url).headers(self.headers);
+                if let Some(bearer) = self.bearer { builder = builder.bearer_auth(bearer); }
+                if let Some(body) = self.body { builder = builder.body(body); }
+                if let Some(timeout) = self.timeout { builder = builder.timeout(timeout); }
+                if let Some(query) = self.query { builder = builder.query(&query); }
+                let request = match builder.build() {
+                    Ok(request) => request,
+                    Err(error) => { error_result(&self.results, describe(&error)); wake(&self.waker); return; },
+                };
+                let mut response = match client.execute(request).await {
+                    Ok(response) if !host_allowed(response.url(), &self.hosts) || !scopes_allow(&self.scopes, response.url()) => {
+                        error_result(&self.results, format!("redirected to {}, which is not an allowed host", response.url()));
+                        wake(&self.waker);
+                        return;
+                    },
+                    Ok(response) => response,
+                    Err(error) => { error_result(&self.results, describe(&error)); wake(&self.waker); return; },
+                };
+                drop(permit); // the request is made: a long stream doesn't hold back other requests
+                head_into(&self.results, response.status(), response.headers());
+                wake(&self.waker); // Http::stream returns with the head
+
+                let mut read = 0usize;
+                loop {
+                    let next = match idle {
+                        Some(idle) => match tokio::time::timeout(idle, response.chunk()).await {
+                            Ok(next) => next,
+                            Err(_) => {
+                                let _ = tx.send(Err(format!("nothing arrived for {}s (Http.stream's idle)", idle.as_secs_f64()))).await;
+                                break;
+                            },
+                        },
+                        None => response.chunk().await,
+                    };
+                    match next {
+                        Ok(Some(chunk)) => {
+                            read += chunk.len();
+                            if self.max.is_some_and(|max| read > max) {
+                                let _ = tx.send(Err(too_large_stream(self.max.unwrap_or_default()))).await;
+                                break;
+                            }
+                            if tx.send(Ok(chunk)).await.is_err() { break; } // closed: stop reading
+                            waiter.notify();
+                        },
+                        Ok(None) => break,
+                        Err(error) => {
+                            let _ = tx.send(Err(describe(&error))).await;
+                            break;
+                        },
+                    }
+                }
+                drop(tx);
+                waiter.notify();
+            });
+            if let Some(stream) = graph.http_streams.get_mut(id) {
+                if let Source::Channel { task: slot, .. } = &mut stream.source { *slot = Some(task.abort_handle()); }
+            }
+            return;
+        }
+
+        // no runtime to work with: read the body from the connection as Http::next asks for it
+        let _ = idle; // the client's timeout is the only limit here
+        let client = client!(reqwest::blocking::Client, self.public_only, self.keyed);
+        let mut builder = client.request(self.method.clone(), self.url.clone()).headers(self.headers.clone());
+        if let Some(bearer) = &self.bearer { builder = builder.bearer_auth(bearer); }
+        if let Some(body) = &self.body { builder = builder.body(body.clone()); }
+        if let Some(timeout) = self.timeout { builder = builder.timeout(timeout); }
+        if let Some(query) = &self.query { builder = builder.query(query); }
+        let source = match builder.build().map(|request| client.execute(request)) {
+            Ok(Ok(response)) if !host_allowed(response.url(), &self.hosts) || !scopes_allow(&self.scopes, response.url()) => {
+                error_result(&self.results, format!("redirected to {}, which is not an allowed host", response.url()));
+                Source::Failed
+            },
+            Ok(Ok(response)) => {
+                head_into(&self.results, response.status(), response.headers());
+                Source::Blocking { response: Some(response), read: 0, max: self.max }
+            },
+            Ok(Err(error)) | Err(error) => {
+                error_result(&self.results, describe(&error));
+                Source::Failed
+            },
+        };
+        let id = graph.http_streams.insert(HttpStream::new(alive, source));
+        self.set_stream_id(id);
+        wake(&self.waker);
+    }
+
+    /// Put the stream's id in the results map.
+    fn set_stream_id(&self, id: u64) {
+        if let Val::Map(results) = self.results.write().deref_mut() {
+            results.insert(Item::new(Val::Str("stream".into())), Item::new(Val::Num(Num::Int(id as i64))));
         }
     }
 }
@@ -704,6 +1052,20 @@ fn read_body(response: reqwest::blocking::Response, max: Option<usize>) -> Resul
 }
 
 #[cfg(feature = "http")]
+/// A request error with its causes (reqwest's own message is often only the outer one, Ex. "error following
+/// redirect", while the reason is in its source).
+fn describe(error: &reqwest::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) { text.push_str(": "); text.push_str(&cause_text); }
+        source = cause.source();
+    }
+    text
+}
+
+#[cfg(feature = "http")]
 fn too_large(max: usize) -> String {
     format!("the response is larger than {max} bytes (Http.fetch's max, by default the call's memory limit)")
 }
@@ -717,12 +1079,145 @@ fn error_result(results: &crate::runtime::ValRef<Val>, error: String) {
 }
 
 
+#[cfg(feature = "http")]
+/// Put a response's status and headers into its results map.
+fn head_into(results: &crate::runtime::ValRef<Val>, status: reqwest::StatusCode, headers: &HeaderMap) {
+    if let Val::Map(results) = results.write().deref_mut() {
+        results.insert(Item::new(Val::Str("status".into())), Item::new(Val::Num(Num::Int(status.as_u16() as i64))));
+        results.insert(Item::new(Val::Str("ok".into())), Item::new(Val::Bool(status.is_success())));
+        let mut result_headers = OrdMap::default();
+        for (k, v) in headers {
+            if let Ok(val) = v.to_str() {
+                result_headers.insert(Item::new(Val::Str(k.as_str().into())), Item::new(Val::Str(val.into())));
+            }
+        }
+        results.insert(Item::new(Val::Str("headers".into())), Item::new(Val::Map(result_headers)));
+        if let Some(ctype) = headers.get(CONTENT_TYPE) {
+            if let Ok(val) = ctype.to_str() {
+                results.insert(Item::new(Val::Str("content_type".into())), Item::new(Val::Str(val.into())));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "http")]
+/// What `Http::next` gives: a value now, or wait for this waker and read again.
+enum Next {
+    Value(Val),
+    Wait(WakeRef),
+}
+
+#[cfg(feature = "http")]
+/// Read the next chunk (or server-sent event) of a stream. Null once it has ended (or was closed); an error the
+/// download hit (Ex. too large, idle too long, the connection dropped) is thrown once, and the stream closes.
+fn next_chunk(graph: &mut Graph, id: u64, sse: bool) -> Result<Next, Error> {
+    graph.http_streams.prune();
+    let Some(stream) = graph.http_streams.get_mut(id) else { return Ok(Next::Value(Val::Null)) };
+    loop {
+        // what's already read first
+        if sse {
+            if let Some(event) = stream.sse.next_event(&mut stream.buffer, stream.ended) {
+                let mut map = OrdMap::default();
+                map.insert(Item::new(Val::Str("event".into())), Item::new(Val::Str(event.event.into())));
+                map.insert(Item::new(Val::Str("data".into())), Item::new(Val::Str(event.data.into())));
+                map.insert(Item::new(Val::Str("id".into())), Item::new(match event.id { Some(id) => Val::Str(id.into()), None => Val::Null }));
+                return Ok(Next::Value(Val::Map(map)));
+            }
+        } else if !stream.buffer.is_empty() {
+            let bytes = stream.buffer.split().freeze();
+            return Ok(Next::Value(Val::Blob(bytes.to_vec().into())));
+        }
+        if stream.ended {
+            graph.http_streams.remove(id);
+            return Ok(Next::Value(Val::Null));
+        }
+
+        // then more from the download
+        let more: Result<Option<Bytes>, Option<WakeRef>> = match &mut stream.source {
+            #[cfg(feature = "tokio")]
+            Source::Channel { rx, waiter, .. } => {
+                use tokio::sync::mpsc::error::TryRecvError;
+                match rx.try_recv() {
+                    Ok(Ok(bytes)) => Ok(Some(bytes)),
+                    Ok(Err(error)) => {
+                        graph.http_streams.remove(id);
+                        return Err(Error::HttpSendError(error));
+                    },
+                    Err(TryRecvError::Disconnected) => Ok(None),
+                    Err(TryRecvError::Empty) => {
+                        // leave a waker, then look once more: the task sends before it wakes, so either this sees
+                        // what it sent, or its wake sees this waker
+                        let waker = WakeRef::default();
+                        waiter.set(waker.clone());
+                        match rx.try_recv() {
+                            Ok(Ok(bytes)) => { waiter.clear(); Ok(Some(bytes)) },
+                            Ok(Err(error)) => {
+                                graph.http_streams.remove(id);
+                                return Err(Error::HttpSendError(error));
+                            },
+                            Err(TryRecvError::Disconnected) => { waiter.clear(); Ok(None) },
+                            Err(TryRecvError::Empty) => Err(Some(waker)),
+                        }
+                    },
+                }
+            },
+            Source::Blocking { response, read, max } => {
+                use std::io::Read;
+                match response {
+                    None => Ok(None),
+                    Some(body) => {
+                        let mut buf = vec![0u8; 16 * 1024];
+                        match body.read(&mut buf) {
+                            Ok(0) => Ok(None),
+                            Ok(n) => {
+                                *read += n;
+                                if max.is_some_and(|max| *read > max) {
+                                    let max = max.unwrap_or_default();
+                                    graph.http_streams.remove(id);
+                                    return Err(Error::HttpSendError(too_large_stream(max)));
+                                }
+                                buf.truncate(n);
+                                Ok(Some(Bytes::from(buf)))
+                            },
+                            Err(error) => {
+                                graph.http_streams.remove(id);
+                                return Err(Error::HttpSendError(error.to_string()));
+                            },
+                        }
+                    },
+                }
+            },
+            Source::Failed => Ok(None),
+        };
+        match more {
+            Ok(Some(bytes)) => stream.buffer.extend_from_slice(&bytes),
+            Ok(None) => stream.ended = true,
+            Err(Some(waker)) => return Ok(Next::Wait(waker)),
+            Err(None) => return Ok(Next::Value(Val::Null)),
+        }
+    }
+}
+
+#[cfg(feature = "http")]
+fn too_large_stream(max: usize) -> String {
+    format!("the streamed response is larger than {max} bytes (Http.stream's max, by default the call's memory limit)")
+}
+
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// HTTP instructions.
 pub(self) enum HttpIns {
+    /// The placeholder for a host's key (Http.secret).
+    Secret,
     #[cfg(feature = "http")]
-    /// Send an HTTP request, creating a map on the stack with results.
-    SendRequest(WakeRef),
+    /// Send an HTTP request, creating a map on the stack with results (with a streamed body when true).
+    SendRequest(WakeRef, bool),
+    #[cfg(feature = "http")]
+    /// The next chunk of a streamed body, or server-sent event: Http.next.
+    NextChunk,
+    #[cfg(feature = "http")]
+    /// Close a streamed body: Http.close.
+    CloseStream,
     /// Parse an HTTP response map into an object context, using the recieved content_type (or STOF/JSON by default..)
     ParseResponse,
     /// Extract a text response body.
@@ -742,15 +1237,46 @@ pub(self) enum HttpIns {
 impl Instruction for HttpIns {
     fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
         match self {
+            Self::Secret => {
+                let hosts = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+                let key = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
+                let name = match env.stack.pop().map(|var| var.get()) {
+                    Some(Val::Str(name)) => name,
+                    _ => return Err(Error::HttpArgs("Http::secret needs the key's name (a string)".into())),
+                };
+                if !secret_name(&name) {
+                    return Err(Error::HttpArgs(format!("'{name}' isn't a key name (letters, digits, '_', '-', and '.')")));
+                }
+                match key {
+                    Val::Null | Val::Void => {},
+                    Val::Str(key) => document_secret(graph, &name, &key, hosts)?,
+                    _ => return Err(Error::HttpArgs("Http::secret's key must be a string".into())),
+                }
+                env.stack.push(Variable::val(Val::Str(secret_placeholder(&name).into())));
+            },
             #[cfg(feature = "http")]
             // Http.fetch(..) -> map
-            Self::SendRequest(waker) => {
+            Self::SendRequest(waker, streamed) => {
                 // create the HTTPRequest and use the sender to send it off to be executed in the background
                 // Http.send(url: str, method: str, body: blob | str, headers: map, timeout: ms, query: map, bearer: str) -> map;
+                // Http.stream(.., idle: s) -> map, the same with a streamed body
+                let mut idle = None;
+                if *streamed {
+                    match env.stack.pop().map(|var| var.get()) {
+                        None | Some(Val::Void) | Some(Val::Null) => {},
+                        Some(Val::Num(num)) => {
+                            let seconds = num.float(Some(Units::Seconds));
+                            if !(seconds > 0.) || !seconds.is_finite() { return Err(Error::HttpArgs(format!("idle must be more than 0"))); }
+                            idle = Some(Duration::from_secs_f64(seconds));
+                        },
+                        Some(_) => return Err(Error::HttpArgs(format!("idle must be a time (Ex. 30s)"))),
+                    }
+                }
                 let mut url = String::default();
                 let mut method = Method::GET;
                 let mut headers = HeaderMap::default();
-                let mut bearer = None;
+                let mut raw_headers: Vec<(HeaderName, String)> = Vec::new();
+                let mut bearer: Option<String> = None;
                 let mut body = None;
                 let mut timeout = None;
                 let mut query = None;
@@ -829,9 +1355,7 @@ impl Instruction for HttpIns {
                             for (k, v) in header_map {
                                 let key = k.read().print(&graph);
                                 if let Ok(name) = HeaderName::from_str(&key) {
-                                    if let Ok(value) = v.read().print(&graph).parse() { // invalid header values are skipped
-                                        headers.insert(name, value);
-                                    }
+                                    raw_headers.push((name, v.read().print(&graph))); // keys filled in once the URL is known
                                 }
                             }
                         },
@@ -913,6 +1437,23 @@ impl Instruction for HttpIns {
                     }
                 }
 
+                // the host's keys (Http::secret) go in header values and the bearer token, for their own hosts only
+                let mut keyed = false;
+                for (name, value) in raw_headers {
+                    let (value, has_key) = fill_secrets(&value, &url, graph)?;
+                    keyed |= has_key;
+                    if let Ok(value) = value.parse() { // invalid header values are skipped
+                        headers.insert(name, value);
+                    } else if has_key {
+                        return Err(Error::HttpSendError(format!("the header '{name}' isn't a valid header value with its key")));
+                    }
+                }
+                if let Some(token) = bearer.take() {
+                    let (token, has_key) = fill_secrets(&token, &url, graph)?;
+                    keyed |= has_key;
+                    bearer = Some(token);
+                }
+
                 let map = crate::runtime::ValRef::new(Val::Map(OrdMap::default())); // the request's results, filled in as it completes
                 let request = HTTPRequest {
                     url,
@@ -928,9 +1469,55 @@ impl Instruction for HttpIns {
                     hosts: graph.http_hosts.clone(),
                     public_only,
                     scopes: graph.confined_hosts(),
+                    keyed,
                 };
                 env.stack.push(Variable::refval(map));
-                request.send(env);
+                if *streamed {
+                    request.open_stream(env, graph, idle);
+                } else {
+                    request.send(env);
+                }
+            },
+            #[cfg(feature = "http")]
+            Self::NextChunk => {
+                let Some(mode) = env.stack.pop() else { return Err(Error::StackError) };
+                let sse = match mode.get() {
+                    Val::Null | Val::Void => false,
+                    Val::Str(mode) if mode.as_str() == "sse" => true,
+                    Val::Str(mode) if mode.as_str() == "bytes" => false,
+                    _ => return Err(Error::HttpArgs("Http::next's mode is 'sse', or null for bytes".into())),
+                };
+                let Some(response) = env.stack.pop() else { return Err(Error::StackError) };
+                let id = match response.get() {
+                    Val::Map(map) => match map.get(&Item::new(Val::Str("stream".into()))).map(|item| item.get()) {
+                        Some(Val::Num(num)) => num.int() as u64,
+                        _ => return Err(Error::HttpArgs("Http::next needs a response from Http::stream".into())),
+                    },
+                    _ => return Err(Error::HttpArgs("Http::next needs a response from Http::stream".into())),
+                };
+                match next_chunk(graph, id, sse)? {
+                    Next::Value(val) => env.stack.push(Variable::val(val)),
+                    Next::Wait(waker) => {
+                        // sleep until the download has more, then read again
+                        let mut instructions = Instructions::default();
+                        instructions.push(Arc::new(Base::CtrlSleepRef(waker)));
+                        instructions.push(Arc::new(Base::Variable(response)));
+                        instructions.push(Arc::new(Base::Variable(mode)));
+                        instructions.push(Arc::new(HttpIns::NextChunk));
+                        return Ok(Some(instructions));
+                    },
+                }
+            },
+            #[cfg(feature = "http")]
+            Self::CloseStream => {
+                let Some(response) = env.stack.pop() else { return Err(Error::StackError) };
+                let mut closed = false;
+                if let Val::Map(map) = response.get() {
+                    if let Some(Val::Num(num)) = map.get(&Item::new(Val::Str("stream".into()))).map(|item| item.get()) {
+                        closed = graph.http_streams.remove(num.int() as u64);
+                    }
+                }
+                env.stack.push(Variable::val(Val::Bool(closed)));
             },
 
             // Http.parse(response: map, context: obj = self) -> obj
@@ -1246,5 +1833,468 @@ mod tests {
         let mut graph = Graph::default();
         graph.allow_http_hosts(["127.0.0.1"]); // listing it allows it
         assert_eq!(fetch_local(&mut graph, port), Val::from("hi"));
+    }
+
+
+    /// What a scripted server sends back: a status line, headers, then body chunks, each after a pause (ms). The
+    /// body ends when the connection closes (no content-length), so chunks arrive as they're written.
+    pub(super) struct Reply {
+        pub status: &'static str,
+        pub headers: Vec<String>,
+        pub chunks: Vec<(Vec<u8>, u64)>,
+    }
+    impl Reply {
+        pub fn ok(body: &str) -> Self {
+            Self { status: "200 OK", headers: vec![], chunks: vec![(body.as_bytes().to_vec(), 0)] }
+        }
+        pub fn redirect(to: &str) -> Self {
+            Self { status: "302 Found", headers: vec![format!("location: {to}")], chunks: vec![] }
+        }
+    }
+
+    /// A server on this machine that answers each request with `reply(request head)`, and records every request
+    /// head it got (method, path, and headers).
+    pub(super) fn script_server(reply: impl Fn(&str) -> Reply + Send + Sync + 'static) -> (u16, Arc<parking_lot::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let reply = Arc::new(reply);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let record = record.clone();
+                let reply = reply.clone();
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(1) => head.push(buf[0]),
+                            _ => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_string();
+                    let length = head.lines()
+                        .find_map(|line| line.to_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse::<usize>().unwrap_or(0)))
+                        .unwrap_or(0);
+                    let mut body = vec![0u8; length];
+                    let _ = stream.read_exact(&mut body);
+                    record.lock().push(head.clone());
+                    let out = reply(&head);
+                    let mut start = format!("HTTP/1.1 {}\r\nconnection: close\r\n", out.status);
+                    for header in &out.headers { start.push_str(header); start.push_str("\r\n"); }
+                    start.push_str("\r\n");
+                    if stream.write_all(start.as_bytes()).is_err() { return; }
+                    let _ = stream.flush();
+                    for (chunk, pause) in out.chunks {
+                        if pause > 0 { std::thread::sleep(std::time::Duration::from_millis(pause)); }
+                        if stream.write_all(&chunk).is_err() { return; }
+                        let _ = stream.flush();
+                    }
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// Run one Stof function (the first in `src`) with this graph and give its result.
+    pub(super) fn run(graph: &mut Graph, src: &str) -> Val {
+        graph.parse_stof_src(src, None, Profile::default()).unwrap();
+        let name = src.split("fn ").nth(1).and_then(|rest| rest.split('(').next()).unwrap().trim().to_string();
+        graph.call(&name, None, vec![]).unwrap()
+    }
+
+    fn keyed_graph(port: u16) -> Graph {
+        let mut graph = Graph::default();
+        graph.allow_http_hosts(["127.0.0.1", "localhost"]);
+        graph.http_secret("api", "sk-123", [format!("127.0.0.1:{port}")]);
+        graph
+    }
+
+    #[test]
+    fn secret_goes_in_headers_for_its_host() {
+        let (port, seen) = script_server(|_| Reply::ok("hi"));
+        let mut graph = keyed_graph(port);
+        let res = run(&mut graph, &format!(r#"
+            fn keyed() -> str {{
+                const placeholder = Http::secret('api');
+                const res = await Http::fetch('http://127.0.0.1:{port}/', headers = {{ 'x-api-key': placeholder, 'x-note': 'key=' + placeholder }});
+                const bearer = await Http::fetch('http://127.0.0.1:{port}/b', bearer = Http::secret('api'));
+                `${{placeholder}} ${{Http::text(res)}} ${{Http::text(bearer)}}`
+            }}
+        "#));
+        // code only ever has the placeholder
+        assert_eq!(res, Val::from("{{stof.secret:api}} hi hi"));
+        let seen = seen.lock();
+        assert!(seen[0].contains("x-api-key: sk-123\r\n"), "{}", seen[0]);
+        assert!(seen[0].contains("x-note: key=sk-123\r\n"), "a placeholder inside a value is filled too: {}", seen[0]);
+        assert!(seen[1].contains("authorization: Bearer sk-123\r\n"), "{}", seen[1]);
+    }
+
+    #[test]
+    fn secret_refused_for_other_hosts() {
+        let (port, seen) = script_server(|_| Reply::ok("hi"));
+        let mut graph = Graph::default();
+        graph.allow_http_hosts(["127.0.0.1"]);
+        graph.http_secret("api", "sk-123", ["api.example.com"]);
+        let res = run(&mut graph, &format!(r#"
+            fn elsewhere() -> str {{
+                try {{ await Http::fetch('http://127.0.0.1:{port}/', headers = {{ 'x-api-key': Http::secret('api') }}); 'sent' }}
+                catch (e, message) {{ message }}
+            }}
+        "#)).to_string();
+        assert!(res.contains("the key 'api' may not go to"), "{res}");
+        assert!(!res.contains("sk-123"), "the error never shows the key: {res}");
+
+        let res = run(&mut graph, &format!(r#"
+            fn unknown() -> str {{
+                try {{ await Http::fetch('http://127.0.0.1:{port}/', bearer = Http::secret('nope')); 'sent' }}
+                catch (e, message) {{ message }}
+            }}
+        "#)).to_string();
+        assert!(res.contains("no key named 'nope'"), "{res}");
+        assert!(seen.lock().is_empty(), "nothing was sent");
+
+        let res = run(&mut graph, r#"fn bad_name() -> str { try { Http::secret('a b') } catch (e, message) { message } }"#).to_string();
+        assert!(res.contains("isn't a key name"), "{res}");
+    }
+
+    #[test]
+    fn secret_follows_redirects_only_on_its_host() {
+        let (other, other_seen) = script_server(|_| Reply::ok("other"));
+        let (port, seen) = script_server(move |head| {
+            if head.starts_with("GET /away ") { Reply::redirect(&format!("http://localhost:{other}/")) }
+            else if head.starts_with("GET /here ") { Reply::redirect("/landed") }
+            else { Reply::ok("landed") }
+        });
+        let mut graph = keyed_graph(port);
+        let res = run(&mut graph, &format!(r#"
+            fn redirects() -> str {{
+                const here = await Http::fetch('http://127.0.0.1:{port}/here', headers = {{ 'x-api-key': Http::secret('api') }});
+                const away = await Http::fetch('http://127.0.0.1:{port}/away', headers = {{ 'x-api-key': Http::secret('api') }});
+                const plain = await Http::fetch('http://127.0.0.1:{port}/away');
+                `${{Http::text(here)}} | ${{away.get('error') ?? 'followed'}} | ${{Http::text(plain)}}`
+            }}
+        "#)).to_string();
+        let parts: Vec<&str> = res.split(" | ").collect();
+        assert_eq!(parts[0], "landed", "{res}");
+        assert!(parts[1].contains("another host, with a key from Http::secret"), "{res}");
+        assert_eq!(parts[2], "other", "a request without a key follows redirects as before: {res}");
+        let seen = seen.lock();
+        assert!(seen.iter().any(|head| head.starts_with("GET /landed ") && head.contains("x-api-key: sk-123")), "same-host redirect keeps the key");
+        let other_seen = other_seen.lock();
+        assert_eq!(other_seen.len(), 1, "only the request without a key reached the other host");
+        assert!(!other_seen[0].contains("sk-123"));
+    }
+
+    #[test]
+    fn document_secret_goes_to_its_host() {
+        let (port, seen) = script_server(|_| Reply::ok("hi"));
+        let mut graph = Graph::default();
+        graph.allow_http_hosts(["127.0.0.1"]);
+        let res = run(&mut graph, &format!(r#"
+            fn own() -> str {{
+                const placeholder = Http::secret('own', 'sk-doc-1', ['127.0.0.1:{port}']);
+                await Http::fetch('http://127.0.0.1:{port}/', bearer = Http::secret('own'));
+                Http::secret('own', 'sk-doc-2', ['127.0.0.1:{port}']); // its own key, replaced
+                await Http::fetch('http://127.0.0.1:{port}/', headers = {{ 'x-api-key': placeholder }});
+                placeholder
+            }}
+        "#));
+        assert_eq!(res, Val::from("{{stof.secret:own}}"), "the placeholder, as for a host's key");
+        let seen = seen.lock();
+        assert!(seen[0].contains("authorization: Bearer sk-doc-1\r\n"), "{}", seen[0]);
+        assert!(seen[1].contains("x-api-key: sk-doc-2\r\n"), "{}", seen[1]);
+        assert!(graph.http_secrets.as_ref().unwrap().get("own").unwrap().document);
+    }
+
+    #[test]
+    fn document_secret_keeps_its_hosts() {
+        let (port, seen) = script_server(|_| Reply::ok("hi"));
+        let mut graph = Graph::default();
+        graph.allow_http_hosts(["127.0.0.1"]);
+        let res = run(&mut graph, &format!(r#"
+            fn elsewhere() -> str {{
+                Http::secret('own', 'sk-doc', ['api.example.com']);
+                try {{ await Http::fetch('http://127.0.0.1:{port}/', bearer = Http::secret('own')); 'sent' }}
+                catch (e, message) {{ message }}
+            }}
+        "#)).to_string();
+        assert!(res.contains("the key 'own' may not go to") && !res.contains("sk-doc"), "{res}");
+        assert!(seen.lock().is_empty(), "nothing was sent");
+
+        for (call, expected) in [
+            ("Http::secret('own', 'sk-doc')", "needs the hosts it may go to"),
+            ("Http::secret('own', 'sk-doc', [])", "needs the hosts it may go to"),
+            ("Http::secret('own', 'sk-doc', [42])", "must be host names"),
+        ] {
+            let res = run(&mut graph, &format!("fn bad() -> str {{ try {{ {call}; 'given' }} catch (e, message) {{ message }} }}")).to_string();
+            assert!(res.contains(expected), "{call}: {res}");
+        }
+    }
+
+    #[test]
+    fn host_secret_wins() {
+        let (port, seen) = script_server(|_| Reply::ok("hi"));
+        let mut graph = keyed_graph(port);
+        run(&mut graph, &format!(r#"
+            fn shadow() {{
+                Http::secret('api', 'sk-doc', ['127.0.0.1:{port}']);
+                await Http::fetch('http://127.0.0.1:{port}/', bearer = Http::secret('api'));
+            }}
+        "#));
+        assert!(seen.lock()[0].contains("authorization: Bearer sk-123\r\n"), "the host's key, not the document's");
+        assert!(!graph.http_secrets.as_ref().unwrap().get("api").unwrap().document);
+
+        // and a host's key replaces a document's
+        run(&mut graph, &format!(r#"fn own() {{ Http::secret('later', 'sk-doc', ['127.0.0.1:{port}']); }}"#));
+        graph.http_secret("later", "sk-host", [format!("127.0.0.1:{port}")]);
+        run(&mut graph, &format!(r#"fn again() {{ Http::secret('later', 'sk-doc', ['127.0.0.1:{port}']); await Http::fetch('http://127.0.0.1:{port}/', bearer = Http::secret('later')); }}"#));
+        assert!(seen.lock()[1].contains("authorization: Bearer sk-host\r\n"), "{}", seen.lock()[1]);
+    }
+
+    #[test]
+    fn confined_part_cant_give_secrets() {
+        let mut graph = Graph::default();
+        graph.allow_http_hosts(["api.example.com"]);
+        let res = run(&mut graph, r#"
+            fn confined() -> str {
+                seal(self.plugin, hosts = ['api.example.com']);
+                self.plugin.give()
+            }
+            plugin: {
+                fn give() -> str {
+                    try { Http::secret('own', 'sk-plugin', ['api.example.com']); 'given' }
+                    catch (e, message) { message }
+                }
+            }
+        "#).to_string();
+        assert!(res.contains("a confined sealed part can't give keys"), "{res}");
+        assert!(graph.http_secrets.is_none(), "no key");
+    }
+
+    #[test]
+    fn secret_never_printed() {
+        let mut graph = Graph::default();
+        graph.http_secret("api", "sk-123", ["api.example.com"]);
+        assert!(!format!("{:?}", graph.http_secrets).contains("sk-123"));
+        assert!(graph.remove_http_secret("api"));
+        assert!(!graph.remove_http_secret("api"));
+    }
+
+
+    fn local_graph() -> Graph {
+        let mut graph = Graph::default();
+        graph.allow_http_hosts(["127.0.0.1"]);
+        graph
+    }
+
+    fn chunks(parts: &[(&str, u64)]) -> Vec<(Vec<u8>, u64)> {
+        parts.iter().map(|(text, pause)| (text.as_bytes().to_vec(), *pause)).collect()
+    }
+
+    #[test]
+    fn stream_reads_chunks_as_they_arrive() {
+        let (port, _) = script_server(|_| Reply { status: "200 OK", headers: vec!["content-type: text/plain".into()], chunks: chunks(&[("ab", 0), ("cd", 60), ("ef", 60)]) });
+        let mut graph = local_graph();
+        let res = run(&mut graph, &format!(r#"
+            fn read_all() -> str {{
+                const resp = await Http::stream('http://127.0.0.1:{port}/');
+                let body = '';
+                let parts = 0;
+                loop {{
+                    const chunk = await Http::next(resp);
+                    if (chunk == null) break;
+                    body += chunk as str;
+                    parts += 1;
+                }}
+                const again = await Http::next(resp);   // ended: null from now on
+                `${{resp['status']}} ${{resp['ok']}} ${{resp['content_type']}} ${{resp.contains('bytes')}} ${{body}} ${{parts >= 2}} ${{again == null}}`
+            }}
+        "#));
+        assert_eq!(res, Val::from("200 true text/plain false abcdef true true"));
+        assert!(graph.http_streams.is_empty(), "an ended stream closes");
+    }
+
+    #[test]
+    fn stream_server_sent_events() {
+        // events cut mid-line and mid-field, with a comment and a CRLF event
+        let (port, _) = script_server(|_| Reply { status: "200 OK", headers: vec!["content-type: text/event-stream".into()], chunks: chunks(&[
+            ("event: start\ndata: {\"n\":", 0), ("1}\n\n: ping\n\nda", 30), ("ta: two\r\ndata: lines\r\n\r\n", 30), ("event: stop\ndata: end\n\n", 30),
+        ]) });
+        let mut graph = local_graph();
+        let res = run(&mut graph, &format!(r#"
+            fn events() -> str {{
+                const resp = await Http::stream('http://127.0.0.1:{port}/', 'post', '{{}}');
+                const seen = [];
+                loop {{
+                    const ev = await Http::next(resp, 'sse');
+                    if (ev == null) break;
+                    seen.push_back(`${{ev['event']}}=${{ev['data']}}`);
+                }}
+                seen.join('|')
+            }}
+        "#));
+        assert_eq!(res, Val::from("start={\"n\":1}|message=two\nlines|stop=end"));
+    }
+
+    #[test]
+    fn stream_close_stops_the_download() {
+        let (port, _) = script_server(|_| Reply { status: "200 OK", headers: vec![], chunks: chunks(&[("first", 0), ("late", 3000)]) });
+        let mut graph = local_graph();
+        let start = std::time::Instant::now();
+        let res = run(&mut graph, &format!(r#"
+            fn first_only() -> str {{
+                const resp = await Http::stream('http://127.0.0.1:{port}/');
+                const first = await Http::next(resp) as str;
+                const closed = Http::close(resp);
+                `${{first}} ${{closed}} ${{Http::close(resp)}} ${{(await Http::next(resp)) == null}}`
+            }}
+        "#));
+        assert_eq!(res, Val::from("first true false true"));
+        assert!(start.elapsed() < std::time::Duration::from_millis(2000), "didn't wait for the rest: {:?}", start.elapsed());
+        assert!(graph.http_streams.is_empty());
+    }
+
+    #[test]
+    fn stream_limits() {
+        let (port, _) = script_server(|head| {
+            if head.starts_with("GET /slow ") { Reply { status: "200 OK", headers: vec![], chunks: chunks(&[("a", 0), ("b", 800)]) } }
+            else { Reply { status: "200 OK", headers: vec![], chunks: chunks(&[(&"x".repeat(64), 0), (&"y".repeat(64), 20)]) } }
+        });
+        let mut graph = local_graph();
+        let res = run(&mut graph, &format!(r#"
+            fn limits() -> str {{
+                const slow = await Http::stream('http://127.0.0.1:{port}/slow', idle = 150ms);
+                let idle = '';
+                try {{ loop {{ if ((await Http::next(slow)) == null) break; }} }} catch (e, message) {{ idle = message; }}
+
+                const big = await Http::stream('http://127.0.0.1:{port}/big', max = 100bytes);
+                let max = '';
+                try {{ loop {{ if ((await Http::next(big)) == null) break; }} }} catch (e, message) {{ max = message; }}
+                `${{idle}} || ${{max}} || ${{(await Http::next(big)) == null}}`
+            }}
+        "#)).to_string();
+        let parts: Vec<&str> = res.split(" || ").collect();
+        #[cfg(feature = "tokio")]
+        assert!(parts[0].contains("idle"), "{res}");
+        assert!(parts[1].contains("larger than 100 bytes"), "{res}");
+        assert_eq!(parts[2], "true", "a failed stream is closed: {res}");
+        assert!(graph.http_streams.is_empty());
+    }
+
+    #[test]
+    fn stream_errors_and_hosts() {
+        let (port, seen) = script_server(|_| Reply { status: "404 Not Found", headers: vec![], chunks: chunks(&[("no such thing", 0)]) });
+        let mut graph = local_graph();
+        let res = run(&mut graph, &format!(r#"
+            fn errors() -> str {{
+                const resp = await Http::stream('http://127.0.0.1:{port}/');
+                const body = await Http::next(resp) as str;
+                let blocked = '';
+                try {{ await Http::stream('http://example.com/'); }} catch (e, message) {{ blocked = message; }}
+                let wrong = '';
+                try {{ await Http::next(map()); }} catch (e, message) {{ wrong = message; }}
+                let fetched = '';
+                try {{ await Http::next(await Http::fetch('http://127.0.0.1:{port}/')); }} catch (e, message) {{ fetched = message; }}
+                `${{resp['status']}} ${{resp['ok']}} ${{body}} | ${{blocked}} | ${{wrong}} | ${{fetched}}`
+            }}
+        "#)).to_string();
+        let parts: Vec<&str> = res.split(" | ").collect();
+        assert_eq!(parts[0], "404 false no such thing", "an error status still has its body: {res}");
+        assert!(parts[1].contains("not an allowed host"), "{res}");
+        assert!(parts[2].contains("needs a response from Http::stream"), "{res}");
+        assert!(parts[3].contains("needs a response from Http::stream"), "{res}");
+        assert_eq!(seen.lock().len(), 2, "the blocked host got nothing");
+    }
+
+    #[test]
+    fn stream_with_a_key_and_across_processes() {
+        let (port, seen) = script_server(|_| Reply { status: "200 OK", headers: vec![], chunks: chunks(&[("data: hi\n\n", 0), ("data: there\n\n", 30)]) });
+        let mut graph = keyed_graph(port);
+        graph.parse_stof_src(&format!(r#"
+            async fn open() -> map {{
+                await Http::stream('http://127.0.0.1:{port}/', headers = {{ 'x-api-key': Http::secret('api') }})
+            }}
+            fn handoff() -> str {{
+                const a = await self.open();   // opened by another process in this call
+                const b = await self.open();
+                const one = await Http::next(a, 'sse');
+                const two = await Http::next(b, 'sse');
+                const three = await Http::next(a, 'sse');
+                `${{one['data']}} ${{two['data']}} ${{three['data']}}`
+            }}
+        "#), None, Profile::default()).unwrap();
+        let res = graph.call("handoff", None, vec![]).unwrap();
+        assert_eq!(res, Val::from("hi hi there"));
+        assert!(seen.lock().iter().all(|head| head.contains("x-api-key: sk-123")));
+    }
+
+    #[test]
+    fn stream_closes_when_its_call_is_over() {
+        let (port, _) = script_server(|_| Reply { status: "200 OK", headers: vec![], chunks: chunks(&[("a", 0), ("b", 5000)]) });
+        let mut graph = local_graph();
+        let res = run(&mut graph, &format!(r#"
+            fn leave_open() -> map {{ await Http::stream('http://127.0.0.1:{port}/') }}
+        "#));
+        assert!(matches!(res, Val::Map(_)));
+        assert_eq!(graph.http_streams.len(), 1, "still registered until something prunes");
+        run(&mut graph, "fn another() -> int { 1 }");
+        assert!(graph.http_streams.is_empty(), "the next call closes what the last one left");
+
+        // a later call can't read it either: next gives null
+        let resp = res.clone();
+        graph.parse_stof_src("fn read_old(resp: map) -> bool { (await Http::next(resp)) == null }", None, Profile::default()).unwrap();
+        assert_eq!(graph.call("read_old", None, vec![resp]).unwrap(), Val::Bool(true));
+    }
+
+    #[test]
+    fn stream_slow_reader_gets_everything() {
+        // far more chunks than the 64 the stream holds ahead, each written on its own, read slowly
+        let parts: Vec<(Vec<u8>, u64)> = (0..300).map(|i| (format!("{i:04}").into_bytes(), if i % 50 == 0 { 2 } else { 0 })).collect();
+        let (port, _) = script_server(move |_| Reply { status: "200 OK", headers: vec![], chunks: parts.clone() });
+        let mut graph = local_graph();
+        let res = run(&mut graph, &format!(r#"
+            fn slow() -> str {{
+                const resp = await Http::stream('http://127.0.0.1:{port}/');
+                let body = '';
+                let reads = 0;
+                loop {{
+                    const chunk = await Http::next(resp);
+                    if (chunk == null) break;
+                    body += chunk as str;
+                    reads += 1;
+                    if (reads % 20 == 0) sleep(5ms);
+                }}
+                `${{body.len()}} ${{body.substring(0, 8)}} ${{body.substring(1192, 1200)}}`
+            }}
+        "#));
+        assert_eq!(res, Val::from("1200 00000001 02980299"));
+    }
+
+    #[test]
+    fn stopping_a_call_closes_its_stream() {
+        let ticks: Vec<(Vec<u8>, u64)> = (0..200).map(|_| (b"data: tick\n\n".to_vec(), 50)).collect();
+        let (port, _) = script_server(move |_| Reply { status: "200 OK", headers: vec![], chunks: ticks.clone() });
+        let mut graph = local_graph();
+        graph.parse_stof_src(&format!(r#"
+            fn forever() -> int {{
+                const resp = await Http::stream('http://127.0.0.1:{port}/');
+                let n = 0;
+                loop {{ if ((await Http::next(resp, 'sse')) == null) break; n += 1; }}
+                n
+            }}
+        "#), None, Profile::default()).unwrap();
+        let stop = crate::runtime::CallToken::default();
+        let handle = stop.clone();
+        std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(200)); handle.stop(); });
+        let start = std::time::Instant::now();
+        let res = crate::runtime::Runtime::call_stoppable(&mut graph, "forever", vec![], Some(stop)).unwrap();
+        assert_eq!(res, Val::Void);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+        graph.http_streams.prune();
+        assert!(graph.http_streams.is_empty(), "the stopped call's stream closed");
     }
 }

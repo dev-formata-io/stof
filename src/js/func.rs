@@ -19,7 +19,7 @@ use js_sys::{Function, Promise};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
-use crate::{js::value::{to_graph_value, to_raw_value}, model::{Graph, LibFunc, Param, stof_std::THROW}, runtime::{Error, Type, Val, ValRef, Variable, WakeRef, instruction::{Instruction, Instructions}, instructions::Base, proc::ProcEnv, wake}};
+use crate::{js::value::{to_graph_value, to_raw_value}, model::{Graph, LibFunc, Param, stof_std::THROW}, runtime::{Error, Num, Type, Units, Val, ValRef, Variable, WakeRef, instruction::{Instruction, Instructions}, instructions::Base, proc::ProcEnv, wake}};
 
 
 thread_local! {
@@ -129,9 +129,18 @@ impl Instruction for JsLibFuncIns {
         match self {
             Self::Call(docid, arg_count, library, name) => {
                 let context = JsValue::from(Val::Obj(env.self_ptr()));
-                // Http.fetch: its max (by default the call's memory limit) and, from a confined sealed part, the host
-                // lists it may reach (checked on every redirect too) go to the fetch, after its eight parameters
-                let fetch_scopes = if library == "Http" && name == "fetch" { Some(graph.confined_hosts()) } else { None };
+                // Http.fetch and Http.stream: their max (by default the call's memory limit) and, from a confined sealed
+                // part, the host lists it may reach (checked on every redirect too) go to the request, after its
+                // parameters (fetch has eight, stream nine: idle last)
+                let request_params = if library == "Http" && name == "fetch" { 8 } else if library == "Http" && name == "stream" { 9 } else { 0 };
+                let fetch_scopes = if request_params > 0 { Some(graph.confined_hosts()) } else { None };
+                // and the keys the document gave itself (Http::secret(name, key, hosts)), after the scopes
+                let document_keys: Vec<(String, String, Vec<String>)> = if request_params > 0 {
+                    graph.http_secrets.iter().flat_map(|secrets| secrets.iter())
+                        .filter(|(_, secret)| secret.document)
+                        .map(|(name, secret)| (name.clone(), secret.key.clone(), secret.hosts.iter().cloned().collect()))
+                        .collect()
+                } else { Vec::new() };
                 let fetch_max = env.max_memory;
                 let res = JS_FUNCTIONS.with_borrow(|map| {
                     if let Some(doc) = map.get(docid) {
@@ -141,14 +150,23 @@ impl Instruction for JsLibFuncIns {
                                     Err(JsValue::from_str(&format!("{library}.{name}: missing arguments")))
                                 } else {
                                     // arguments are on the stack in order (last on top)
-                                    let mut args: Vec<JsValue> = Vec::with_capacity(*arg_count);
+                                    let mut vals: Vec<Val> = Vec::with_capacity(*arg_count);
                                     for _ in 0..*arg_count {
-                                        if let Some(var) = env.stack.pop() { args.push(var.get().into()); }
+                                        if let Some(var) = env.stack.pop() { vals.push(var.get()); }
                                     }
-                                    args.reverse();
+                                    vals.reverse();
+                                    if request_params > 0 {
+                                        // a JS number has no units: timeout and idle in seconds, max in bytes, as the
+                                        // native runtime reads them (Ex. 500ms is 0.5, 1MB is 1000000)
+                                        for (index, val) in vals.iter_mut().enumerate() {
+                                            let units = match index { 4 | 8 => Units::Seconds, 7 => Units::Bytes, _ => continue };
+                                            if let Val::Num(num) = val { *val = Val::Num(Num::Float(num.float(Some(units)))); }
+                                        }
+                                    }
+                                    let mut args: Vec<JsValue> = vals.into_iter().map(JsValue::from).collect();
                                     if let Some(scopes) = &fetch_scopes {
-                                        args.truncate(8);
-                                        while args.len() < 8 { args.push(JsValue::NULL); }
+                                        args.truncate(request_params);
+                                        while args.len() < request_params { args.push(JsValue::NULL); }
                                         if args[7].is_null() || args[7].is_undefined() {
                                             if let Some(max) = fetch_max { args[7] = JsValue::from_f64(max as f64); }
                                         }
@@ -160,6 +178,20 @@ impl Instruction for JsLibFuncIns {
                                                 lists.push(&list);
                                             }
                                             args.push(lists.into());
+                                        } else if !document_keys.is_empty() {
+                                            args.push(JsValue::NULL);
+                                        }
+                                        if !document_keys.is_empty() {
+                                            let keys = js_sys::Object::new();
+                                            for (name, key, hosts) in &document_keys {
+                                                let entry = js_sys::Object::new();
+                                                let list = js_sys::Array::new();
+                                                for host in hosts { list.push(&JsValue::from_str(host)); }
+                                                let _ = js_sys::Reflect::set(&entry, &JsValue::from_str("key"), &JsValue::from_str(key));
+                                                let _ = js_sys::Reflect::set(&entry, &JsValue::from_str("hosts"), &list);
+                                                let _ = js_sys::Reflect::set(&keys, &JsValue::from_str(name), &entry);
+                                            }
+                                            args.push(keys.into());
                                         }
                                     }
                                     match args.len() {

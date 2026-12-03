@@ -1,6 +1,6 @@
 # Stof
 
-Stof is JSON with functions. One document holds data and the logic that works on it, and your app runs it in a sandbox, in-process, from Rust, TypeScript (WebAssembly), or Python. This plugin teaches Claude the Stof language, its standard libraries, and the host APIs, so it can write, review, and debug Stof for you.
+Stof is just-in-time software: one document holds data and the logic that works on it, and your app runs it in a sandbox, in-process, from Rust, TypeScript (WebAssembly), or Python. This plugin teaches Claude the Stof language, its standard libraries, and the host APIs, so it can write, review, and debug Stof for you.
 
 ## What it adds
 

@@ -45,12 +45,43 @@ pub struct DestructureIns {
 #[typetag::serde(name = "DestructureIns")]
 impl Instruction for DestructureIns {
     fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        destructure(&self.pattern, if self.is_const { Bind::Const } else { Bind::Let }, env, graph)
+    }
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Destructuring assignment (`[a, b] = [b, a];`, `(key, value) = pair;`): takes the value on the stack apart into
+/// variables (or fields, Ex. `self.x`) that already exist, assigning each as `a = v` does. The whole value is taken
+/// first, so `[a, b] = [b, a]` swaps.
+pub struct DestructureAssignIns {
+    pub pattern: Pattern,
+}
+#[typetag::serde(name = "DestructureAssignIns")]
+impl Instruction for DestructureAssignIns {
+    fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        destructure(&self.pattern, Bind::Assign, env, graph)
+    }
+}
+
+
+#[derive(Clone, Copy, PartialEq)]
+/// What a destructuring does with each part: declares a variable (`let`, `const`) or assigns one.
+enum Bind {
+    Let,
+    Const,
+    Assign,
+}
+
+/// Take the value on the stack apart by a pattern, into instructions that bind each part.
+fn destructure(pattern: &Pattern, mode: Bind, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+    {
         let Some(var) = env.stack.pop() else { return Err(Error::StackError); };
         let value = var.get();
         let mut instructions = Instructions::default();
-        match &self.pattern {
+        match pattern {
             Pattern::Name(name) => {
-                self.bind(&mut instructions, Some(var), &Pattern::Name(name.clone()), &None);
+                bind(mode, &mut instructions, Some(var), &Pattern::Name(name.clone()), &None);
             },
             Pattern::Fields(fields) => {
                 // code confined to part of the document (see model::seal::Confine) can only read objects it may reach
@@ -71,7 +102,7 @@ impl Instruction for DestructureIns {
                         Val::Map(map) => map.get(&Item::new(Val::Str(key.clone()))).map(|value| Variable::refval(value.duplicate(false))),
                         other => return Err(cannot_destructure(other, graph, "fields", "an object or map")),
                     };
-                    self.bind(&mut instructions, part, target, default);
+                    bind(mode, &mut instructions, part, target, default);
                 }
             },
             Pattern::Items(items) => {
@@ -79,17 +110,18 @@ impl Instruction for DestructureIns {
                     return Err(cannot_destructure(&value, graph, "items", "a list or tuple"));
                 };
                 for (index, (target, default)) in items.iter().enumerate() {
-                    let part = values.get(index).map(|value| Variable::refval(value.duplicate(false)));
-                    self.bind(&mut instructions, part, target, default);
+                    let part = values.get(index).map(|value| Variable::from_item(value.clone()));
+                    bind(mode, &mut instructions, part, target, default);
                 }
             },
         }
         Ok(Some(instructions))
     }
 }
-impl DestructureIns {
-    /// Instructions that declare a target with a part (null if missing, then its default).
-    fn bind(&self, instructions: &mut Instructions, part: Option<Variable>, target: &Pattern, default: &Option<Arc<dyn Instruction>>) {
+
+/// Instructions that declare (or assign) a target with a part (null if missing, then its default).
+fn bind(mode: Bind, instructions: &mut Instructions, part: Option<Variable>, target: &Pattern, default: &Option<Arc<dyn Instruction>>) {
+    {
         let part: Arc<dyn Instruction> = Arc::new(Base::Variable(part.unwrap_or_else(|| Variable::val(Val::Null))));
         match default {
             Some(default) => instructions.push(Arc::new(NullcheckIns::new(part, default.clone()))),
@@ -97,9 +129,15 @@ impl DestructureIns {
         }
         match target {
             Pattern::Name(name) if name == "_" => instructions.push(POP_STACK.clone()),
-            Pattern::Name(name) if self.is_const => instructions.push(Arc::new(Base::DeclareConstVar(name.clone(), Type::Void.into()))),
-            Pattern::Name(name) => instructions.push(Arc::new(Base::DeclareVar(name.clone(), Type::Void.into()))),
-            pattern => instructions.push(Arc::new(DestructureIns { pattern: pattern.clone(), is_const: self.is_const })),
+            Pattern::Name(name) => instructions.push(match mode {
+                Bind::Const => Arc::new(Base::DeclareConstVar(name.clone(), Type::Void.into())),
+                Bind::Let => Arc::new(Base::DeclareVar(name.clone(), Type::Void.into())),
+                Bind::Assign => Arc::new(Base::SetVariable(name.clone())),
+            }),
+            pattern => instructions.push(match mode {
+                Bind::Assign => Arc::new(DestructureAssignIns { pattern: pattern.clone() }),
+                _ => Arc::new(DestructureIns { pattern: pattern.clone(), is_const: mode == Bind::Const }),
+            }),
         }
     }
 }

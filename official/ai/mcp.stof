@@ -1,0 +1,654 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+#[type]
+/**
+ * A remote MCP server (Model Context Protocol, over Streamable HTTP): its tools (usable in `chat` and `agent` like
+ * #[tool] functions), resources, and prompts. Declare one (`McpServer github: { url: '...', key: 'github' }`) or make
+ * one (`new McpServer { url }`), and extend the type to change how any part works.
+ *
+ * It speaks MCP 2026-07-28 (stateless: every request says who it's from), and falls back to the older revisions
+ * (2025-11-25 back to 2025-03-26: an `initialize` handshake and a session) when the server is one of those. Which one
+ * a server speaks is found on the first request and kept (`era`).
+ */
+McpServer: {
+    /// The server's MCP endpoint (Ex. 'https://example.com/mcp').
+    str url: '';
+
+    /// The name of a key the host gave with `secret(name, key, hosts)`, sent as a bearer token (or null for none).
+    key: null;
+
+    /// More headers to send with every request (a map), or null.
+    headers: null;
+
+    /// The longest a request can take (Ex. 30s), or null for no limit.
+    timeout: null;
+
+    /// Put before each tool's name in `tools()` (Ex. 'github_'), so two servers' tools can't share a name.
+    str prefix: '';
+
+    /// Who this client is (`name` and `version`), sent with every request.
+    client: {
+        name: 'stof-ai'
+        version: '0.1.0'
+    }
+
+    /// The most pages a list (`tools()`, `resources()`, ...) reads before it gives up on the server.
+    int max_pages: 100;
+
+    /// 'modern' (2026-07-28) or 'legacy' (an initialize handshake), once the first request found out (null before).
+    era: null;
+
+    /// What the server said about itself (`discover()`'s result): `versions`, `capabilities`, `server`, and
+    /// `instructions`. Set on the first request.
+    info: null;
+
+    /// Legacy servers: the revision the handshake agreed on, and the session it gave (if any).
+    version: null;
+    session: null;
+
+    /// The tools the last `tools()` left out, each with the reason (Ex. a bad x-mcp-header).
+    list rejected: [];
+
+    /// The last request id used.
+    int ids: 0;
+
+
+    /*****************************************************************************
+     * The server.
+     *****************************************************************************/
+
+    /**
+     * What the server says about itself: `versions` (the revisions it speaks), `capabilities`, `server` (its name and
+     * version), and `instructions` (guidance for a model, or null). Also kept as `info`.
+     */
+    async fn discover() -> map {
+        const first = self.era == null;
+        await self.ready();
+        if (first || self.era == 'legacy') return self.info; // the first request (or the handshake) just said it
+        self.info = self.discovered(await self.request('server/discover'));
+        self.info
+    }
+
+    /**
+     * The server's tools, as tools for `chat` and `agent` (put them in a request's `tools`): each is a map with its
+     * `name` (with `prefix`), `description`, and `schema`, like `<Ai>.tool(..)`'s, and a tool call runs it on this
+     * server (through the approve and result hooks, like any tool). Also `remote` (its name on the server), `title`,
+     * `annotations`, and `output` (its output schema). A tool whose x-mcp-header annotations aren't valid is left out
+     * (see `rejected`), as the spec says.
+     */
+    async fn tools() -> list {
+        const out = [];
+        self.rejected = [];
+        for (const def in await self.list_all('tools/list', 'tools')) {
+            const tool = self.tool(def);
+            if (tool != null) out.push_back(tool);
+        }
+        out
+    }
+
+    /**
+     * Call a tool on the server by its name there, and return the whole result (a map): `content` (a list of text,
+     * image, audio, resource_link, and resource items), `structuredContent`, and `isError` (true when the tool itself
+     * failed: that's a result, not a thrown error). `tool` (one of `tools()`'s) says which arguments go in headers;
+     * without it, a server that needs them is asked for its tools once.
+     */
+    async fn call(name: str, args: unknown = null, tool: map = null) -> map {
+        const values = args == null ? map() : <Ai>.plain(args);
+        let def = tool;
+        let refreshed = false;
+        loop {
+            const params = {'name': name, 'arguments': values};
+            try {
+                return await self.request('tools/call', params, name, <McpServer>.param_headers(def?.get('headers'), values));
+            } catch (e, message) {
+                // the tool's headers changed (or weren't known): read its definition again, once
+                if (refreshed || typeof e != 'map' || e.get('code') != -32020) throw(e);
+                refreshed = true;
+                def = null;
+                for (const fresh in await self.tools()) {
+                    if (fresh.get('remote') == name) def = fresh;
+                }
+                if (def == null) throw(e);
+            }
+        }
+        null
+    }
+
+    /**
+     * The server's resources: maps with `uri`, `name`, `title`, `description`, `mimeType`, and `size`.
+     */
+    async fn resources() -> list {
+        await self.list_all('resources/list', 'resources')
+    }
+
+    /**
+     * The server's resource templates: maps with `uriTemplate`, `name`, `title`, `description`, and `mimeType`.
+     */
+    async fn templates() -> list {
+        await self.list_all('resources/templates/list', 'resourceTemplates')
+    }
+
+    /**
+     * Read a resource: its contents, a list of maps with `uri`, `mimeType`, and `text` (or `blob`, base64).
+     */
+    async fn read(uri: str) -> list {
+        const result = await self.request('resources/read', {'uri': uri}, uri);
+        result.get('contents') ?? []
+    }
+
+    /**
+     * The server's prompts: maps with `name`, `title`, `description`, and `arguments` (each with `name`,
+     * `description`, and `required`).
+     */
+    async fn prompts() -> list {
+        await self.list_all('prompts/list', 'prompts')
+    }
+
+    /**
+     * Get a prompt, filled in with `args` (a map of strings): its `description` and `messages`, as messages for a
+     * request (role and content parts: text, image, or a native part with the format 'mcp' for what has no part of
+     * its own, which adapters leave out).
+     */
+    async fn prompt(name: str, args: unknown = null) -> map {
+        const params = {'name': name};
+        if (args != null) params.insert('arguments', <Ai>.plain(args));
+        const result = await self.request('prompts/get', params, name);
+        const messages = [];
+        for (const message in result.get('messages') ?? []) {
+            messages.push_back({'role': message.get('role'), 'content': [<McpServer>.part(message.get('content'))]});
+        }
+        {'description': result.get('description'), 'messages': messages}
+    }
+
+    /**
+     * Send any request (Ex. 'completion/complete') and return its result (a map), or throw its error. `name` is the
+     * value for the Mcp-Name header (a tool's or prompt's name, or a resource's uri), and `headers` more headers for
+     * this request.
+     */
+    async fn request(method: str, params: unknown = null, name: str = null, headers: map = null) -> map {
+        await self.ready();
+        let renewed = false;
+        loop {
+            const reply = await self.send(method, params, name, headers);
+            if (self.era == 'legacy' && reply.get('status') == 404 && self.session != null && !renewed) {
+                // the session ended: start a new one, once
+                renewed = true;
+                await self.initialize();
+                continue;
+            }
+            return self.result(reply);
+        }
+        null
+    }
+
+    #[static]
+    /**
+     * A tool result as the text a model sees: its text items, embedded text resources, and links, one per line (the
+     * structured content as JSON when there's nothing else), with a note for each image, audio, or binary resource
+     * the model doesn't get.
+     */
+    fn text(result: map) -> str {
+        const lines = [];
+        for (const item in result.get('content') ?? []) {
+            const type = item.get('type');
+            if (type == 'text') lines.push_back(item.get('text') ?? '');
+            else if (type == 'resource') {
+                const resource = item.get('resource') ?? map();
+                if (resource.get('text') != null) lines.push_back(resource.get('text'));
+                else lines.push_back(`[a resource that isn't shown here: ${resource.get('uri')} (${resource.get('mimeType') ?? 'binary'})]`);
+            } else if (type == 'resource_link') {
+                const about = item.get('description');
+                lines.push_back(`[resource: ${item.get('uri')}${about == null ? '' : ' - ' + about}]`);
+            } else if (type == 'image' || type == 'audio') {
+                lines.push_back(`[${type == 'image' ? 'an image' : 'audio'} that isn't shown here (${item.get('mimeType') ?? type})]`);
+            }
+        }
+        if (lines.len() < 1 && result.get('structuredContent') != null) return <Ai>.json(result.get('structuredContent'));
+        lines.join('\n')
+    }
+
+
+    /*****************************************************************************
+     * Internal.
+     *****************************************************************************/
+
+    #[static]
+    /// The revision this client speaks.
+    fn protocol() -> str { '2026-07-28' }
+
+    #[static]
+    /// The older revisions it falls back to (each with an initialize handshake, over Streamable HTTP).
+    fn legacy_versions() -> list { ['2025-11-25', '2025-06-18', '2025-03-26'] }
+
+    /**
+     * Run a tool call for `chat` and `agent` (`<Ai>.invoke`): the result's text, or the tool's error thrown as text.
+     */
+    async fn run(tool: map, args: unknown) -> str {
+        let result = null;
+        try {
+            result = await self.call(tool.get('remote'), args, tool);
+        } catch (e, message) {
+            throw(typeof e == 'map' ? e.get('message') : <Ai>.reason(message));
+        }
+        const text = <McpServer>.text(result);
+        if (result.get('isError') == true) throw(text == '' ? 'the tool failed' : text);
+        text
+    }
+
+    /**
+     * A tool for `chat` and `agent` from a tool definition, or null when it isn't valid (with the reason in
+     * `rejected`).
+     */
+    fn tool(def: map) -> map {
+        const name = def.get('name');
+        if (typeof name != 'str' || name == '') {
+            self.rejected.push_back({'name': name, 'reason': 'a tool without a name'});
+            return null;
+        }
+        const schema = def.get('inputSchema') ?? {'type': 'object', 'properties': map()};
+        const headers = [];
+        const problem = <McpServer>.walk(schema, [], true, headers);
+        if (problem != null) {
+            self.rejected.push_back({'name': name, 'reason': problem});
+            return null;
+        }
+        {
+            'name': self.prefix + name,
+            'description': def.get('description') ?? def.get('title') ?? '',
+            'schema': schema,
+            'mcp': self,
+            'remote': name,
+            'headers': headers,
+            'title': def.get('title'),
+            'annotations': def.get('annotations'),
+            'output': def.get('outputSchema'),
+        }
+    }
+
+    /**
+     * Every item of a list request, page by page.
+     */
+    async fn list_all(method: str, key: str) -> list {
+        const out = [];
+        let cursor = null;
+        let pages = 0;
+        loop {
+            const result = await self.request(method, cursor == null ? map() : {'cursor': cursor});
+            for (const item in result.get(key) ?? []) out.push_back(item);
+            cursor = result.get('nextCursor');
+            pages += 1;
+            if (cursor == null || cursor == '') break;
+            if (pages >= self.max_pages) throw(<Ai>.failure('server', `the server's ${method} went past ${self.max_pages} pages`));
+        }
+        out
+    }
+
+    /**
+     * Find out which era the server speaks, on the first request: a modern request (server/discover, which every
+     * modern server has) either works, or comes back with a modern error; anything else that's a 400, 404, or 405
+     * means an older server, so the handshake runs. An error that says neither (Ex. a bad key) is thrown, and the
+     * next request asks again.
+     */
+    async fn ready() {
+        if (self.era != null) return;
+        const reply = await self.send('server/discover', null, null, null);
+        const status = reply.get('status');
+        const response = reply.get('response');
+        if (status < 300 && response?.get('result') != null) {
+            self.era = 'modern';
+            self.info = self.discovered(self.result(reply));
+            return;
+        }
+        if (<McpServer>.modern_error(status, response)) {
+            const error = response.get('error');
+            const supported = error.get('data')?.get('supported') ?? [];
+            if (error.get('code') == -32022 && !supported.contains(<McpServer>.protocol())) {
+                for (const version in <McpServer>.legacy_versions()) {
+                    if (supported.contains(version)) {
+                        await self.initialize();
+                        return;
+                    }
+                }
+            }
+            self.result(reply); // throws it
+        }
+        if (status == 400 || status == 404 || status == 405) {
+            await self.initialize();
+            return;
+        }
+        self.result(reply); // throws it
+    }
+
+    /**
+     * The older revisions' handshake: initialize (the server picks a revision, and may give a session), then the
+     * initialized notification.
+     */
+    async fn initialize() {
+        self.era = 'legacy';
+        self.version = null;
+        self.session = null;
+        self.ids += 1;
+        const id = self.ids;
+        const message = {'jsonrpc': '2.0', 'id': id, 'method': 'initialize', 'params': {'protocolVersion': <McpServer>.legacy_versions()[0], 'capabilities': map(), 'clientInfo': <Ai>.plain(self.client)}};
+        const reply = await self.post(message, self.headers_for('initialize'));
+        reply.insert('response', <McpServer>.response_of(reply.get('messages'), id));
+        const result = self.result(reply);
+        const version = result.get('protocolVersion');
+        if (!<McpServer>.legacy_versions().contains(version)) {
+            throw(<Ai>.failure('bad_request', `the server speaks MCP ${version}, and this client speaks ${<McpServer>.protocol()} and ${<McpServer>.legacy_versions().join(', ')}`));
+        }
+        self.version = version;
+        self.session = reply.get('headers')?.get('mcp-session-id');
+        self.info = {'versions': [version], 'capabilities': result.get('capabilities') ?? map(), 'server': result.get('serverInfo'), 'instructions': result.get('instructions')};
+        const done = await self.post({'jsonrpc': '2.0', 'method': 'notifications/initialized'}, self.headers_for('notifications/initialized'));
+        if (done.get('status') >= 300) throw(self.failure(done.get('status'), null, done.get('body'), done.get('headers')));
+    }
+
+    /**
+     * Send a request: a new id, the request's metadata in `_meta` (modern servers), and the headers. Returns the
+     * reply (`post`'s) with the `response` to this request (or null when there was none).
+     */
+    async fn send(method: str, params: unknown, name: str, headers: map) -> map {
+        self.ids += 1;
+        const id = self.ids;
+        const body = <Ai>.plain_fields(params);
+        if (self.era != 'legacy') {
+            const meta = <Ai>.plain_fields(body.get('_meta'));
+            meta.insert('io.modelcontextprotocol/protocolVersion', <McpServer>.protocol());
+            meta.insert('io.modelcontextprotocol/clientInfo', <Ai>.plain(self.client));
+            meta.insert('io.modelcontextprotocol/clientCapabilities', map());
+            body.insert('_meta', meta);
+        }
+        const message = {'jsonrpc': '2.0', 'id': id, 'method': method, 'params': body};
+        const reply = await self.post(message, self.headers_for(method, name, headers));
+        reply.insert('response', <McpServer>.response_of(reply.get('messages'), id));
+        reply
+    }
+
+    /**
+     * The headers for a request: content types, the revision, the method (and name), the session (legacy), this
+     * server's `headers`, and `extra` (Ex. a tool's Mcp-Param-* headers).
+     */
+    fn headers_for(method: str, name: str = null, extra: map = null) -> map {
+        const headers = {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream', 'Mcp-Method': method};
+        const version = self.era == 'legacy' ? self.version : <McpServer>.protocol();
+        if (version != null) headers.insert('MCP-Protocol-Version', version);
+        if (name != null) headers.insert('Mcp-Name', <McpServer>.header_value(name));
+        if (self.era == 'legacy' && self.session != null) headers.insert('Mcp-Session-Id', self.session);
+        for (const (key, value) in self.get('headers') ?? map()) headers.insert(key, value);
+        for (const (key, value) in extra ?? map()) headers.insert(key, value);
+        headers
+    }
+
+    /**
+     * POST a message to the server, and read what comes back: JSON, or a stream of server-sent events that ends with
+     * the response (the notifications before it are kept too). Returns a map: `status`, `headers`, `messages` (the
+     * JSON-RPC messages it sent), and `body` (the text of a JSON answer). Extend this to send messages another way.
+     */
+    async fn post(message: map, headers: map) -> map {
+        const key = self.get('key');
+        const resp = await Http::stream(self.url, 'post', <Ai>.json(message), headers, timeout = self.get('timeout'), bearer = key == null ? null : Http::secret(key));
+        if (resp.get('error') != null) throw(<Ai>.failure('network', resp.get('error'), true));
+        const reply = {'status': resp.get('status'), 'headers': resp.get('headers') ?? map(), 'messages': [], 'body': ''};
+        const id = message.get('id');
+        try {
+            if ((resp.get('content_type') ?? '').starts_with('text/event-stream')) {
+                loop {
+                    const event = await Http::next(resp, 'sse');
+                    if (event == null) break;
+                    const parsed = <Ai>.parse_json(event.get('data') ?? '');
+                    if (parsed == null || parsed.len() < 1) continue;
+                    reply.get('messages').push_back(parsed);
+                    if (id != null && parsed.get('id') == id && parsed.get('method') == null) break; // the response
+                }
+            } else {
+                const body = await <Ai>.read_body(resp);
+                reply.insert('body', body);
+                const parsed = <Ai>.parse_json(body);
+                if (parsed != null && parsed.len() > 0) reply.get('messages').push_back(parsed);
+            }
+        } catch (e, text) {
+            Http::close(resp);
+            throw(<Ai>.failure('network', <Ai>.reason(text), true));
+        }
+        Http::close(resp);
+        reply
+    }
+
+    /**
+     * A reply's result, or its error thrown. A result that asks for more input (elicitation, sampling) is an error:
+     * this client doesn't offer them.
+     */
+    fn result(reply: map) -> map {
+        const status = reply.get('status');
+        const response = reply.get('response');
+        const error = response?.get('error');
+        if (error != null || status >= 300) throw(self.failure(status, error, reply.get('body'), reply.get('headers')));
+        if (response == null) throw(<Ai>.failure('network', 'the server ended its answer before the response', true));
+        const result = response.get('result') ?? map();
+        const type = result.get('resultType') ?? 'complete';
+        if (type == 'input_required') throw(<Ai>.failure('bad_request', "the server asked for more input (elicitation or sampling), which this client doesn't offer"));
+        if (type != 'complete') throw(<Ai>.failure('bad_request', `the server answered with a resultType this client doesn't know: '${type}'`));
+        result
+    }
+
+    /**
+     * An error as a map (like `<Ai>.failure`'s), from the HTTP status and the JSON-RPC error (`code` and `data` are
+     * kept), or the body when there's no JSON-RPC error. A refusal (401 or 403) carries what the host needs to log in
+     * (OAuth): `challenge`, the WWW-Authenticate header's Bearer parameters (Ex. `resource_metadata`, `scope`,
+     * `error`), and `resource`, this server's URL (the resource a token is asked for).
+     */
+    fn failure(status: int, error: unknown, body: str, headers: map = null) -> map {
+        let out = null;
+        if (error == null) {
+            let text = (body ?? '').trim();
+            if (text.char_len() > 500) text = text.char_substring(0, 500) + '...';
+            out = <Ai>.status_failure(status, text);
+            out.insert('status', status);
+        } else {
+            const code = error.get('code');
+            const text = error.get('message') ?? `error ${code}`;
+            if (status == 401 || status == 403) out = <Ai>.failure('auth', text, false, status);
+            else if (code == -32603 || status >= 500) out = <Ai>.failure('server', text, status >= 500, status);
+            else out = <Ai>.failure('bad_request', text, false, status);
+            out.insert('code', code);
+            if (error.get('data') != null) out.insert('data', error.get('data'));
+        }
+        if (status == 401 || status == 403) {
+            out.insert('challenge', <McpServer>.challenge(headers?.get('www-authenticate') ?? ''));
+            out.insert('resource', self.url);
+        }
+        out
+    }
+
+    #[static]
+    /**
+     * The Bearer challenge in a WWW-Authenticate header, as a map of its parameters (names lowercase, quoted values
+     * unquoted), or null when there's none. Ex. `Bearer resource_metadata="https://x/.well-known/oauth-protected-resource",
+     * scope="files:read"` gives `{'resource_metadata': 'https://x/...', 'scope': 'files:read'}`.
+     */
+    fn challenge(header: str) -> map {
+        const chars = header.chars();
+        const count = chars.len();
+        let found = null;  // the Bearer challenge's parameters, once it's reached
+        let inside = false; // whether the parameters being read are the Bearer challenge's
+        let i = 0;
+        while (i < count) {
+            const c = chars[i];
+            if (c == ' ' || c == ',' || c == '\t') { i += 1; continue; }
+            let token = '';
+            while (i < count && chars[i] != ' ' && chars[i] != '=' && chars[i] != ',' && chars[i] != '\t') {
+                token.push(chars[i]);
+                i += 1;
+            }
+            let j = i;
+            while (j < count && chars[j] == ' ') j += 1;
+            if (j < count && chars[j] == '=' && token != '') {
+                // a parameter: name = token or "quoted string"
+                i = j + 1;
+                while (i < count && chars[i] == ' ') i += 1;
+                let value = '';
+                if (i < count && chars[i] == '"') {
+                    i += 1;
+                    while (i < count && chars[i] != '"') {
+                        if (chars[i] == '\\' && i + 1 < count) i += 1;
+                        value.push(chars[i]);
+                        i += 1;
+                    }
+                    i += 1;
+                } else {
+                    while (i < count && chars[i] != ',' && chars[i] != ' ') {
+                        value.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                if (inside) found.insert(token.lower(), value);
+            } else if (token != '') {
+                // a new challenge (its scheme)
+                if (found != null && inside) return found;
+                inside = token.lower() == 'bearer';
+                if (inside) found = map();
+            } else {
+                i += 1; // a stray '='
+            }
+        }
+        found
+    }
+
+    /**
+     * server/discover's result, in this client's words.
+     */
+    fn discovered(result: map) -> map {
+        {
+            'versions': result.get('supportedVersions') ?? [],
+            'capabilities': result.get('capabilities') ?? map(),
+            'server': result.get('_meta')?.get('io.modelcontextprotocol/serverInfo'),
+            'instructions': result.get('instructions'),
+        }
+    }
+
+    #[static]
+    /**
+     * The response to a request (its id, and a result or an error) among the messages a reply carried.
+     */
+    fn response_of(messages: list, id: int) -> map {
+        for (const message in messages ?? []) {
+            if (message.get('method') == null && (message.get('id') == id || (message.get('id') == null && message.get('error') != null))) return message;
+        }
+        null
+    }
+
+    #[static]
+    /**
+     * Whether a reply is a modern server's error (so it's a modern server): a header, capability, or version error,
+     * or an unknown method on a 404.
+     */
+    fn modern_error(status: int, response: map) -> bool {
+        const code = response?.get('error')?.get('code');
+        code == -32020 || code == -32021 || code == -32022 || (status == 404 && code == -32601)
+    }
+
+    #[static]
+    /**
+     * A header value: as it is when it's plain ASCII, or else (and when it looks like the encoding) the base64 of its
+     * UTF-8 between '=?base64?' and '?='.
+     */
+    fn header_value(text: str) -> str {
+        const sentinel = text.starts_with('=?base64?') && text.ends_with('?=');
+        if (!sentinel && text.matches('^[ -~]*$') && text.trim() == text) return text;
+        `=?base64?${Blob::from_utf8(text).base64()}?=`
+    }
+
+    #[static]
+    /**
+     * The Mcp-Param-* headers for a tool call: each x-mcp-header parameter's value (strings as they are, integers in
+     * decimal, booleans as 'true' or 'false'), left out when it isn't in the arguments.
+     */
+    fn param_headers(params: list, args: map) -> map {
+        const out = map();
+        for (const param in params ?? []) {
+            let value = args;
+            for (const key in param.get('path')) value = typeof value == 'map' ? value.get(key) : null;
+            if (value == null) continue;
+            let text = null;
+            const type = typeof value;
+            if (type == 'bool') text = value ? 'true' : 'false';
+            else if (type == 'int' || (type == 'float' && value == Num::floor(value))) {
+                if (value > 9007199254740991 || value < -9007199254740991) throw(<Ai>.failure('bad_request', `the argument for the header ${param.get('name')} is too large: ${value}`));
+                text = (value as int) as str;
+            } else text = value as str;
+            out.insert(`Mcp-Param-${param.get('name')}`, <McpServer>.header_value(text));
+        }
+        out
+    }
+
+    #[static]
+    /**
+     * Find a tool schema's x-mcp-header annotations (each a map with its header `name`, the `path` of property names
+     * to it, and its `type`), into `out`. Returns why they aren't valid, or null: one must name a header (a token,
+     * unique), be on a string, integer, or boolean, and be reachable from the root through `properties` alone.
+     */
+    fn walk(schema: unknown, path: list, reachable: bool, out: list) -> str {
+        if (typeof schema != 'map') return null;
+        const header = schema.get('x-mcp-header');
+        if (header != null) {
+            if (!reachable || path.len() < 1) return "an x-mcp-header that isn't on a property reached through properties alone";
+            if (typeof header != 'str' || !header.matches("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")) return `the x-mcp-header '${header}' isn't a header name`;
+            const type = schema.get('type');
+            if (type != 'string' && type != 'integer' && type != 'boolean') return `the x-mcp-header '${header}' is on a ${type ?? 'untyped'} property (only string, integer, and boolean)`;
+            for (const other in out) {
+                if (other.get('name').lower() == header.lower()) return `the x-mcp-header '${header}' is used twice`;
+            }
+            out.push_back({'name': header, 'path': path, 'type': type});
+        }
+        for (const (key, value) in schema) {
+            if (key == 'enum' || key == 'const' || key == 'default' || key == 'examples') continue; // data, not schemas
+            let problem = null;
+            if (key == 'properties' && typeof value == 'map') {
+                for (const (name, sub) in value) {
+                    const next = <Ai>.items(path);
+                    next.push_back(name);
+                    problem = <McpServer>.walk(sub, next, reachable, out);
+                    if (problem != null) return problem;
+                }
+            } else if (typeof value == 'map') {
+                problem = <McpServer>.walk(value, path, false, out);
+            } else if (typeof value == 'list') {
+                for (const item in value) {
+                    problem = <McpServer>.walk(item, path, false, out);
+                    if (problem != null) return problem;
+                }
+            }
+            if (problem != null) return problem;
+        }
+        null
+    }
+
+    #[static]
+    /**
+     * A prompt message's content as a message part: text, an image, an embedded text resource as text, or else a
+     * native part (format 'mcp').
+     */
+    fn part(content: map) -> map {
+        const type = content?.get('type');
+        if (type == 'text') return {'type': 'text', 'text': content.get('text') ?? ''};
+        if (type == 'image') return {'type': 'image', 'media': content.get('mimeType'), 'data': content.get('data')};
+        if (type == 'resource' && content.get('resource')?.get('text') != null) return {'type': 'text', 'text': content.get('resource').get('text')};
+        {'type': 'native', 'format': 'mcp', 'data': content}
+    }
+}

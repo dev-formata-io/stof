@@ -683,10 +683,11 @@ impl Instruction for ListIns {
                 if var.would_hold(&item) { return Err(Error::Custom(HOLDS_ITSELF.into())); }
                 let Val::Num(index) = index_var.read().deref().clone() else { return Err(Error::ListReplace); };
                 match var.write().deref_mut() {
-                    Val::List(list) => {
+                    // a tuple's items are set the same way (Tup.set): its length never changes
+                    Val::List(list) | Val::Tup(list) => {
                         let at = index.int();
                         if at < 0 || at as usize >= list.len() {
-                            return Err(Error::Custom(format!("index {at} isn't in this list (length {})", list.len()).into()));
+                            return Err(Error::Custom(format!("index {at} isn't in this collection (length {})", list.len()).into()));
                         }
                         list.set(at as usize, item);
                         Ok(None)
@@ -762,6 +763,7 @@ impl Instruction for ListIns {
                                     
                                     let mut cloned_env = env.clone();
                                     cloned_env.yield_enabled = false;
+                                    cloned_env.yield_by = None; // compared in one go: a nested run can't hand back
                                     let env_cell = std::cell::RefCell::new(cloned_env);
                                     let graph_cell = std::cell::RefCell::new(graph);
                                     // the first error from the compare function fails the sort (instead of reading as "equal")

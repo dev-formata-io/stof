@@ -133,14 +133,16 @@ pub fn fn_params() -> LibFunc {
         library: FUNC_LIB.clone(),
         name: "params".into(),
         is_async: false,
-        docs: r#"# Fn::params(func: fn) -> list
-Get a list of expected parameters for this function (tuple containing the name and type).
+        docs: r#"# Fn::params(func: fn, detailed: bool = false) -> list
+Get a list of expected parameters for this function (tuple containing the name and type). With `detailed`, each is a map instead: `name`, `type`, and `default` (whether the parameter has a default value, so a call can leave it out), Ex. to describe a function as a tool.
 ```rust
-const func: fn = self.hi; // fn hi(a: int) {}
-assert_eq(func.params(), [("a", "int")]);
+const func: fn = self.hi; // fn hi(a: int, b: str = 'x') {}
+assert_eq(func.params(), [("a", "int"), ("b", "str")]);
+assert_eq(func.params(true), [{'name': 'a', 'type': 'int', 'default': false}, {'name': 'b', 'type': 'str', 'default': true}]);
 ```"#.into(),
         params: crate::params![
-            Param { name: "fn".into(), param_type: Type::Fn, default: None }
+            Param { name: "fn".into(), param_type: Type::Fn, default: None },
+            Param { name: "detailed".into(), param_type: Type::Bool, default: Some(Arc::new(Base::Literal(Val::Bool(false)))) }
         ],
         return_type: None,
         unbounded_args: false,
@@ -415,6 +417,71 @@ assert_eq(func.call_expanded(["Bob"]), "Hi, Bob");
         func: Arc::new(|_as_ref, arg_count, _env, _graph| {
             let mut instructions = Instructions::default();
             instructions.push(Arc::new(FuncIns::ExpandCall(arg_count)));
+            Ok(instructions)
+        })
+    }
+}
+
+
+/// Call on an object.
+pub fn fn_call_on() -> LibFunc {
+    LibFunc {
+        library: FUNC_LIB.clone(),
+        name: "call_on".into(),
+        is_async: false,
+        docs: r#"# Fn::call_on(func: fn, on: obj, ..) -> unknown
+Call this function with `self` as `on`, using any arguments given after the object. `on` must have the function: its own, or one from its type (its prototype, or theirs), the same as `on.name(..)` would call. That's how code that collects functions from objects (Ex. hooks or tools) calls a type's functions for each instance.
+```rust
+#[type]
+Greeter: {
+    str name: 'none'
+    fn greet() -> str { `Hi, ${self.name}` }
+}
+fn check() {
+    const ada = new Greeter { name: 'Ada' };
+    const greet = ada.prototype().greet;
+    assert_eq(greet.call_on(ada), 'Hi, Ada');
+}
+```"#.into(),
+        params: crate::params![
+            Param { name: "fn".into(), param_type: Type::Fn, default: None },
+            Param { name: "on".into(), param_type: Type::Void, default: None }
+            // Unbounded parameters after the object
+        ],
+        return_type: None,
+        unbounded_args: true,
+        args_to_symbol_table: false,
+        func: Arc::new(|_as_ref, arg_count, _env, _graph| {
+            let mut instructions = Instructions::default();
+            instructions.push(Arc::new(FuncIns::CallOn(arg_count, false)));
+            Ok(instructions)
+        })
+    }
+}
+
+/// Expanded call on an object.
+pub fn fn_exp_call_on() -> LibFunc {
+    LibFunc {
+        library: FUNC_LIB.clone(),
+        name: "call_expanded_on".into(),
+        is_async: false,
+        docs: r#"# Fn::call_expanded_on(func: fn, on: obj, ..) -> unknown
+`Fn::call_on`, with collection arguments (Ex. a list) expanded into arguments, like `Fn::call_expanded`.
+```rust
+const ada = new Greeter { name: 'Ada' };
+assert_eq(ada.prototype().greet.call_expanded_on(ada, []), 'Hi, Ada');
+```"#.into(),
+        params: crate::params![
+            Param { name: "fn".into(), param_type: Type::Fn, default: None },
+            Param { name: "on".into(), param_type: Type::Void, default: None }
+            // Unbounded parameters after the object
+        ],
+        return_type: None,
+        unbounded_args: true,
+        args_to_symbol_table: false,
+        func: Arc::new(|_as_ref, arg_count, _env, _graph| {
+            let mut instructions = Instructions::default();
+            instructions.push(Arc::new(FuncIns::CallOn(arg_count, true)));
             Ok(instructions)
         })
     }

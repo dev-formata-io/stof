@@ -35,3 +35,12 @@ assert_eq(tup.len(), 3);
 ```
 
 
+# Tup::set(tup: (..), index: int, value: unknown) -> void
+Set the item at an index (`tup[i] = value` calls this), as `List.set` does for a list: the value is assigned (a list
+given here is a copy), and an index that isn't in the tuple is an error. A tuple's length never changes.
+```rust
+const tup = ('beta', 1);
+tup[1] = 2; // Tup::set(tup, 1, 2)
+assert_eq(tup, ('beta', 2));
+```
+

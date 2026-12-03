@@ -1,0 +1,364 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+// Tests of the anthropic adapter, without a network: request bodies, whole responses, streamed events (the shapes
+// Anthropic's streaming docs show), thinking with its signature, native blocks, and errors. tests/ai.rs sends the same
+// kinds of responses over HTTP.
+
+#[type]
+#[extends('AnthropicAdapter')]
+/// The anthropic adapter, answering from recorded stream data (one list of data lines per call) instead of HTTP, and
+/// keeping each request body it would have sent, so a whole call or run is checked without a network.
+ReplayAnthropic: {
+    list turns: []
+    list bodies: []
+
+    async fn send(ctx: obj, stream: bool) -> unknown {
+        self.bodies.push_back(<Ai>.parse_json(self.request(ctx, stream).get('body')));
+        const events = [];
+        for (const line in self.turns.pop_front() ?? []) {
+            for (const event in self.event(ctx, {'event': 'message', 'data': line, 'id': null})) events.push_back(event);
+        }
+        if (events.len() < 1 || (events.back().get('type') != 'stop' && events.back().get('type') != 'error')) {
+            for (const event in self.event(ctx, null)) events.push_back(event);
+        }
+        events
+    }
+}
+
+Ai AnthropicTests: {
+    /// Text, then a tool call, with a ping between (the streaming docs' tool use example).
+    tool_stream: [
+        '{"type":"message_start","message":{"id":"msg_014p7gG3wDgGV9EUtLvnow3U","type":"message","role":"assistant","model":"claude-opus-5","stop_sequence":null,"usage":{"input_tokens":472,"output_tokens":2},"content":[],"stop_reason":null}}',
+        '{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+        '{"type": "ping"}',
+        '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Okay"}}',
+        '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":", let\'s check the weather for San Francisco, CA:"}}',
+        '{"type":"content_block_stop","index":0}',
+        '{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01T1x1fJ34qAmk2tNTrN7Up6","name":"get_weather","input":{}}}',
+        '{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":""}}',
+        '{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"location\\":"}}',
+        '{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":" \\"San Francisc"}}',
+        '{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"o, CA\\"}"}}',
+        '{"type":"content_block_stop","index":1}',
+        '{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":89}}',
+        '{"type":"message_stop"}',
+    ]
+
+    /// Thinking (with its signature), then the answer (the streaming docs' thinking example), with cache usage.
+    thinking_stream: [
+        '{"type": "message_start", "message": {"id": "msg_01ThinkGcd", "type": "message", "role": "assistant", "content": [], "model": "claude-opus-5-5", "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 42, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 1800, "output_tokens": 1}}}',
+        '{"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}',
+        '{"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "1071 = 2 × 462 + 147"}}',
+        '{"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "\\n462 = 3 × 147 + 21\\n147 = 7 × 21 + 0"}}',
+        '{"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxBdjrkzLoky3dl1pkiMOYds"}}',
+        '{"type": "content_block_stop", "index": 0}',
+        '{"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}',
+        '{"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "The greatest common divisor of 1071 and 462 is **21**."}}',
+        '{"type": "content_block_stop", "index": 1}',
+        '{"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 61}}',
+        '{"type": "message_stop"}',
+    ]
+
+    /// A server tool's blocks (web search), which aren't tool calls to run here.
+    server_tool_stream: [
+        '{"type":"message_start","message":{"id":"msg_01Search","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":2679,"output_tokens":3}}}',
+        '{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_014hJH82Qum7Td6UV8gDXThB","name":"web_search","input":{}}}',
+        '{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"query\\":\\"weather NYC today\\"}"}}',
+        '{"type":"content_block_stop","index":0}',
+        '{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_014hJH82Qum7Td6UV8gDXThB","content":[{"type":"web_search_result","title":"Weather in New York City","url":"https://weather.example/nyc","encrypted_content":"Ev0DCioIAxgC"}]}}',
+        '{"type":"content_block_stop","index":1}',
+        '{"type":"content_block_start","index":2,"content_block":{"type":"text","text":"Sunny, 72F."}}',
+        '{"type":"content_block_stop","index":2}',
+        '{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":10682,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":510,"server_tool_use":{"web_search_requests":1}}}',
+        '{"type":"message_stop"}',
+    ]
+
+    /// A whole response with thinking, text, a tool call, and an hour's cache write.
+    tool_response: '{"id":"msg_01Aq9w938a90dw8q","type":"message","role":"assistant","model":"claude-sonnet-5-5","content":[{"type":"thinking","thinking":"The user wants order 1042.","signature":"WaUjzkypQ2mUEVM36O2T"},{"type":"text","text":"Looking it up."},{"type":"tool_use","id":"toolu_01A09q90qw90lq917835lq9","name":"lookup_order","input":{"id":1042}}],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":312,"cache_creation_input_tokens":2048,"cache_read_input_tokens":0,"output_tokens":95,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":2048}}}'
+
+    /// A call's context for the adapter: a request (as Ai copies it), a provider, and stream state.
+    fn context(provider: str, request: obj, config: map = null) -> obj {
+        const ctx = new { state: map(), model: 'claude-sonnet-5-5' } on self;
+        ctx.request = <Ai>.copy_request(request, <Ai>.hooks(), ctx);
+        const settings = config ?? map();
+        if (settings.get('adapter') == null) settings.insert('adapter', 'anthropic');
+        ctx.provider = self.provider(provider, settings);
+        ctx
+    }
+
+    /// Every event from a stream's data lines, then the end of the body.
+    fn feed(ctx: obj, lines: list) -> list {
+        const events = [];
+        for (const line in lines) {
+            for (const event in <Ai>.adapters.anthropic.event(ctx, {'event': 'message', 'data': line, 'id': null})) events.push_back(event);
+        }
+        for (const event in <Ai>.adapters.anthropic.event(ctx, null)) events.push_back(event);
+        events
+    }
+
+    #[test]
+    fn numbers_from_a_javascript_host() {
+        // a JavaScript number is a float in Stof: 300 arrives as 300.0, and the API wants an integer
+        using request = new { model: 'an-js/m', messages: [{'role': 'user', 'content': 'hi'}], max_tokens: 300.0, options: {'thinking': {'type': 'enabled', 'budget_tokens': 2048.0}} };
+        using ctx = self.context('an-js', request);
+        const body = <Ai>.adapters.anthropic.request(ctx, false).get('body');
+        assert(body.contains('"max_tokens":300,'), body);
+        assert(body.contains('"budget_tokens":2048,'), body);
+    }
+
+    #[test]
+    fn request_body() {
+        using request = new {
+            model: 'an-body/claude-sonnet-5-5',
+            system: 'Be brief.',
+            messages: [
+                new { role: 'system', content: 'Answer in English.' },
+                new { role: 'user', content: 'Weather in Boston?' },
+                new { role: 'assistant', content: [
+                    { 'type': 'thinking', 'text': 'Need the weather tool.', 'signature': 'sig-1' },
+                    { 'type': 'thinking', 'text': 'no signature: not sent' },
+                    { 'type': 'text', 'text': 'Checking.' },
+                    { 'type': 'tool_call', 'id': 'toolu_1', 'name': 'get_weather', 'args': { 'city': 'Boston' } },
+                    { 'type': 'native', 'format': 'anthropic', 'data': { 'type': 'redacted_thinking', 'data': 'EmwKAhgB' } },
+                    { 'type': 'native', 'format': 'other', 'data': { 'type': 'whatever' } },
+                ] },
+                new { role: 'tool', content: [
+                    { 'type': 'tool_result', 'id': 'toolu_1', 'content': '70F and sunny' },
+                    { 'type': 'tool_result', 'id': 'toolu_2', 'content': 'no such city', 'error': true },
+                ] },
+                new { role: 'user', content: [
+                    { 'type': 'text', 'text': 'And this?' },
+                    { 'type': 'image', 'media': 'image/png', 'data': 'iVBORw0KGgo=' },
+                    { 'type': 'image', 'url': 'https://example.com/a.png' },
+                ] },
+            ],
+            tools: [{ 'name': 'get_weather', 'description': 'Weather', 'schema': { 'type': 'object', 'properties': { 'city': { 'type': 'string' } }, 'required': ['city'] } }],
+            tool_choice: 'get_weather',
+            parallel: false,
+            max_tokens: 300,
+            temperature: 0.2,
+            stop: 'END',
+            options: { 'cache_control': { 'type': 'ephemeral' } },
+        };
+        using ctx = self.context('an-body', request, {'url': 'https://proxy.example.com/', 'headers': {'anthropic-beta': 'x'}, 'options': {'metadata': {'user_id': 'u-1'}}});
+        const req = <Ai>.adapters.anthropic.request(ctx, false);
+        assert_eq(req.get('url'), 'https://proxy.example.com/v1/messages');
+        assert_eq(req.get('headers'), {'content-type': 'application/json', 'anthropic-version': '2026-10-21', 'anthropic-beta': 'x'}, 'no key, no x-api-key');
+        const body = <Ai>.parse_json(req.get('body'));
+        assert_eq(body.get('model'), 'claude-sonnet-5-5');
+        assert_eq(body.get('system'), 'Be brief.\n\nAnswer in English.', 'system messages join the system prompt');
+        assert_eq(body.get('messages'), [
+            {'role': 'user', 'content': [{'type': 'text', 'text': 'Weather in Boston?'}]},
+            {'role': 'assistant', 'content': [
+                {'type': 'thinking', 'thinking': 'Need the weather tool.', 'signature': 'sig-1'},
+                {'type': 'text', 'text': 'Checking.'},
+                {'type': 'tool_use', 'id': 'toolu_1', 'name': 'get_weather', 'input': {'city': 'Boston'}},
+                {'type': 'redacted_thinking', 'data': 'EmwKAhgB'},
+            ]},
+            {'role': 'user', 'content': [
+                {'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': '70F and sunny'},
+                {'type': 'tool_result', 'tool_use_id': 'toolu_2', 'content': 'no such city', 'is_error': true},
+                {'type': 'text', 'text': 'And this?'},
+                {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'iVBORw0KGgo='}},
+                {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.com/a.png'}},
+            ]},
+        ], 'tool results and the next user message are one user turn');
+        assert_eq(body.get('tools'), [{'name': 'get_weather', 'description': 'Weather', 'input_schema': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}}]);
+        assert_eq(body.get('tool_choice'), {'type': 'tool', 'name': 'get_weather', 'disable_parallel_tool_use': true});
+        assert_eq(body.get('max_tokens'), 300);
+        assert_eq(body.get('stop_sequences'), ['END']);
+        assert_null(body.get('temperature'), '2026-10-21 has no temperature (sending it is an error)');
+        assert_eq(body.get('cache_control'), {'type': 'ephemeral'});
+        assert_eq(body.get('metadata'), {'user_id': 'u-1'});
+        assert_null(body.get('stream'));
+    }
+
+    #[test]
+    fn request_defaults_and_older_versions() {
+        using request = new { model: 'an-defaults/m', messages: [new { role: 'user', content: 'hi' }], temperature: 0.5, tools: [{ 'name': 't' }], tool_choice: 'required' };
+        using ctx = self.context('an-defaults', request);
+        let req = <Ai>.adapters.anthropic.request(ctx, true);
+        let body = <Ai>.parse_json(req.get('body'));
+        assert_eq(req.get('url'), 'https://api.anthropic.com/v1/messages');
+        assert_eq(body.get('max_tokens'), 4096, 'the API requires max_tokens');
+        assert_eq(body.get('stream'), true);
+        assert_eq(body.get('tool_choice'), {'type': 'any'});
+        assert_eq(body.get('tools')[0].get('input_schema'), {'type': 'object', 'properties': map()});
+        assert_eq(body.get('messages'), [{'role': 'user', 'content': [{'type': 'text', 'text': 'hi'}]}]);
+
+        using older = self.context('an-older', request, {'version': '2023-06-01', 'max_tokens': 1000});
+        req = <Ai>.adapters.anthropic.request(older, false);
+        body = <Ai>.parse_json(req.get('body'));
+        assert_eq(req.get('headers').get('anthropic-version'), '2023-06-01');
+        assert_eq(body.get('temperature'), 0.5, 'older versions take temperature');
+        assert_eq(body.get('max_tokens'), 1000, "the provider's max_tokens");
+    }
+
+    #[test]
+    fn whole_response() {
+        using request = new { model: 'an-whole/m', messages: [] };
+        using ctx = self.context('an-whole', request);
+        assert_eq(<Ai>.adapters.anthropic.response(ctx, self.tool_response), [
+            {'type': 'start', 'id': 'msg_01Aq9w938a90dw8q', 'model': 'claude-sonnet-5-5'},
+            {'type': 'thinking', 'text': 'The user wants order 1042.'},
+            {'type': 'thinking_signature', 'signature': 'WaUjzkypQ2mUEVM36O2T'},
+            {'type': 'text', 'text': 'Looking it up.'},
+            {'type': 'tool_call', 'id': 'toolu_01A09q90qw90lq917835lq9', 'name': 'lookup_order', 'args': {'id': 1042}},
+            {'type': 'usage', 'usage': {'input': 312, 'output': 95, 'cache_read': 0, 'cache_write': 2048, 'reasoning': 0, 'cache_write_1h': 2048}},
+            {'type': 'stop', 'stop': 'tool_use'},
+        ]);
+        const refused = <Ai>.adapters.anthropic.response(ctx, '{"id":"msg_x","type":"message","role":"assistant","model":"m","content":[],"stop_reason":"refusal","usage":{"input_tokens":5,"output_tokens":0}}');
+        assert_eq(refused.back(), {'type': 'stop', 'stop': 'filter'});
+        assert_eq(<Ai>.adapters.anthropic.response(ctx, 'not json')[0].get('error').get('kind'), 'server');
+    }
+
+    #[test]
+    fn streamed_tool_use() {
+        using request = new { model: 'an-tools/m', messages: [] };
+        using ctx = self.context('an-tools', request);
+        assert_eq(self.feed(ctx, self.tool_stream), [
+            {'type': 'start', 'id': 'msg_014p7gG3wDgGV9EUtLvnow3U', 'model': 'claude-opus-5'},
+            {'type': 'text', 'text': 'Okay'},
+            {'type': 'text', 'text': ", let's check the weather for San Francisco, CA:"},
+            {'type': 'tool_call_start', 'id': 'toolu_01T1x1fJ34qAmk2tNTrN7Up6', 'name': 'get_weather'},
+            {'type': 'tool_call_args', 'id': 'toolu_01T1x1fJ34qAmk2tNTrN7Up6', 'delta': '{"location":'},
+            {'type': 'tool_call_args', 'id': 'toolu_01T1x1fJ34qAmk2tNTrN7Up6', 'delta': ' "San Francisc'},
+            {'type': 'tool_call_args', 'id': 'toolu_01T1x1fJ34qAmk2tNTrN7Up6', 'delta': 'o, CA"}'},
+            {'type': 'tool_call', 'id': 'toolu_01T1x1fJ34qAmk2tNTrN7Up6', 'name': 'get_weather', 'args': {'location': 'San Francisco, CA'}},
+            {'type': 'usage', 'usage': {'input': 472, 'output': 89, 'cache_read': 0, 'cache_write': 0, 'reasoning': 0}},
+            {'type': 'stop', 'stop': 'tool_use'},
+        ], 'a ping is nothing, and usage is the latest (cumulative) counts');
+    }
+
+    #[test]
+    fn streamed_thinking() {
+        using request = new { model: 'an-think/m', messages: [] };
+        using ctx = self.context('an-think', request);
+        const events = self.feed(ctx, self.thinking_stream);
+        assert_eq(events.map((e: map): str => e.get('type')), ['start', 'thinking', 'thinking', 'thinking_signature', 'text', 'usage', 'stop']);
+        assert_eq(events[3], {'type': 'thinking_signature', 'signature': 'EqQBCgIYAhIM1gbcDa9GJwZA2b3hGgxBdjrkzLoky3dl1pkiMOYds'});
+        assert_eq(events[5].get('usage'), {'input': 42, 'output': 61, 'cache_read': 1800, 'cache_write': 0, 'reasoning': 0});
+    }
+
+    #[test]
+    fn server_tools_are_native_parts() {
+        using request = new { model: 'an-server/m', messages: [] };
+        using ctx = self.context('an-server', request);
+        const events = self.feed(ctx, self.server_tool_stream);
+        assert_eq(events.map((e: map): str => e.get('type')), ['start', 'part', 'part', 'text', 'usage', 'stop'], 'not tool calls to run here');
+        assert_eq(events[1].get('part'), {'type': 'native', 'format': 'anthropic', 'data': {'type': 'server_tool_use', 'id': 'srvtoolu_014hJH82Qum7Td6UV8gDXThB', 'name': 'web_search', 'input': {'query': 'weather NYC today'}}});
+        assert_eq(events[2].get('part').get('data').get('type'), 'web_search_tool_result');
+        assert_eq(events[3], {'type': 'text', 'text': 'Sunny, 72F.'}, "a block's opening text");
+        assert_eq(events[4].get('usage').get('input'), 10682);
+    }
+
+    #[test]
+    fn stream_endings() {
+        using request = new { model: 'an-end/m', messages: [] };
+        using cut = self.context('an-end', request);
+        const cut_off = self.feed(cut, [self.tool_stream[0], self.tool_stream[1], self.tool_stream[3]]);
+        assert_eq(cut_off.back().get('error').get('kind'), 'network', 'no message_stop: cut off');
+        assert(cut_off.back().get('error').get('retry'));
+
+        using failed = self.context('an-end', request);
+        const overloaded = self.feed(failed, [self.tool_stream[0], '{"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}', self.tool_stream[3]]);
+        assert_eq(overloaded.len(), 2, 'nothing after the error');
+        assert_eq(overloaded[1].get('error'), {'kind': 'overloaded', 'message': 'Overloaded', 'retry': true, 'status': null});
+    }
+
+    #[test]
+    fn errors_by_type() {
+        const adapter = <Ai>.adapters.anthropic;
+        const body = (type: str, message: str): str => `{"type":"error","error":{"type":"${type}","message":"${message}"},"request_id":"req_011CSHoEeqs5C35K2UUqR7Fy"}`;
+        assert_eq(adapter.error(401, body('authentication_error', 'invalid x-api-key')), {'kind': 'auth', 'message': 'invalid x-api-key', 'retry': false, 'status': null});
+        assert_eq(adapter.error(403, body('permission_error', 'no access')).get('kind'), 'auth');
+        assert_eq(adapter.error(402, body('billing_error', 'add a payment method')).get('kind'), 'quota');
+        assert_eq(adapter.error(429, body('rate_limit_error', 'Number of request tokens has exceeded your per-minute rate limit')).get('kind'), 'rate_limit');
+        const spend = adapter.error(429, '{"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits","details":{"error_code":"enforced_spend_limit_reached"}},"request_id":"req_018EeWyXxfu5pfWkrYcMdjWG"}');
+        assert_eq([spend.get('kind'), spend.get('retry')], ['quota', false], 'a spend cap: trying again does not help');
+        assert_eq(adapter.error(400, body('invalid_request_error', 'prompt is too long: 210000 tokens > 200000 maximum')).get('kind'), 'too_long');
+        assert_eq(adapter.error(400, body('invalid_request_error', 'max_tokens: Field required')).get('kind'), 'bad_request');
+        assert_eq(adapter.error(404, body('not_found_error', 'model: claude-x')).get('kind'), 'bad_request');
+        assert_eq(adapter.error(413, body('request_too_large', 'Request exceeds the maximum allowed number of bytes')).get('kind'), 'too_long');
+        assert_eq(adapter.error(500, body('api_error', 'Internal server error')).get('kind'), 'server');
+        assert_eq(adapter.error(504, body('timeout_error', 'Request timed out')).get('kind'), 'server');
+        assert_eq(adapter.error(529, body('overloaded_error', 'Overloaded')).get('kind'), 'overloaded');
+        assert_eq(adapter.error(502, '<html>Bad Gateway</html>').get('kind'), 'server', 'a body that is not the API error');
+    }
+
+    calc: {
+        #[tool({'description': 'The greatest common divisor'})]
+        fn gcd(a: int, b: int) -> int { b == 0 ? a : self.gcd(b, a % b) }
+    }
+
+    #[test]
+    fn an_agent_with_thinking_and_tools() {
+        const replay = new ReplayAnthropic {} on self;
+        replay.turns = [
+            [
+                '{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5","content":[],"stop_reason":null,"usage":{"input_tokens":300,"output_tokens":1}}}',
+                '{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}',
+                '{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Use the gcd tool."}}',
+                '{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-turn-1"}}',
+                '{"type":"content_block_stop","index":0}',
+                '{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_gcd","name":"gcd","input":{}}}',
+                '{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"a\\": 1071, \\"b\\": 462}"}}',
+                '{"type":"content_block_stop","index":1}',
+                '{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":40}}',
+                '{"type":"message_stop"}',
+            ],
+            self.thinking_stream,
+        ];
+        self.provider('an-agent', {'adapter': replay});
+        using request = new { model: 'an-agent/claude-opus-5-5', messages: [new { role: 'user', content: 'GCD of 1071 and 462?' }], options: {'thinking': {'type': 'adaptive'}} };
+        const run = await self.agent(request, self.calc);
+        assert_eq(run.stop, 'end');
+        assert_eq(run.text, 'The greatest common divisor of 1071 and 462 is **21**.');
+        assert_eq(run.messages[1].content[0].type, 'thinking');
+        assert_eq(run.messages[1].content[0].signature, 'sig-turn-1', 'the signature is kept on the part');
+        assert_eq(run.messages[2].content[0].content, '21');
+        assert_eq(run.usage, {'input': 342, 'output': 101, 'cache_read': 1800, 'cache_write': 0, 'reasoning': 0});
+
+        // the second request sent the thinking back, signed, then the result in a user turn
+        const second = replay.bodies[1];
+        assert_eq(second.get('thinking'), {'type': 'adaptive'});
+        assert_eq(second.get('messages')[1], {'role': 'assistant', 'content': [
+            {'type': 'thinking', 'thinking': 'Use the gcd tool.', 'signature': 'sig-turn-1'},
+            {'type': 'tool_use', 'id': 'toolu_gcd', 'name': 'gcd', 'input': {'a': 1071, 'b': 462}},
+        ]});
+        assert_eq(second.get('messages')[2], {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'toolu_gcd', 'content': '21'}]});
+        drop(replay);
+    }
+
+    #[test]
+    fn native_parts_go_back_in_a_conversation() {
+        const replay = new ReplayAnthropic {} on self;
+        replay.turns = [self.server_tool_stream, self.thinking_stream];
+        self.provider('an-native', {'adapter': replay});
+        using request = new { model: 'an-native/m', messages: [new { role: 'user', content: 'Weather in NYC?' }] };
+        const response = await self.chat(request);
+        assert_eq(response.text, 'Sunny, 72F.');
+        assert_eq(response.tool_calls.len(), 0, 'server tools ran on the server');
+        assert_eq(response.message.content.map((p: obj): str => p.type), ['native', 'native', 'text']);
+        request.messages.push_back(response.message);
+        request.messages.push_back(new { role: 'user', content: 'Thanks' } on request);
+        await self.chat(request);
+        const assistant = replay.bodies[1].get('messages')[1].get('content');
+        assert_eq(assistant.map((b: map): str => b.get('type')), ['server_tool_use', 'web_search_tool_result', 'text'], 'unchanged');
+        drop(replay);
+    }
+}

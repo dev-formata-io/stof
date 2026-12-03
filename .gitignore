@@ -1,6 +1,7 @@
 /target
 /*/**/*.bstof
 /*/**/*.bstf
+!/official/ai/ai.bstf
 bench/target
 bench/Cargo.lock
 !/src/model/formats/stof/tests/formats/compat-0.12.bstf

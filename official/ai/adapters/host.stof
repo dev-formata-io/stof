@@ -1,0 +1,84 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+#[type]
+#[extends('AiAdapter')]
+/**
+ * A provider the host runs: the host's own code makes the call (Ex. a vendor's SDK, a signed API like Bedrock, or a
+ * company proxy) and gives back events in the common format, as they arrive. Its name in `<Ai>.adapters` is 'host'.
+ * Hooks, tools, retries, fallback, and agents work as with any other provider.
+ *
+ * The host adds it with `doc.aiProvider(name, provider)` (JavaScript) or `doc.ai_provider(name, provider)` (Python),
+ * which give the document the `AiHost` library: `AiHost.open(name, call)` starts a call and gives its handle,
+ * `AiHost.next(handle)` gives its next event (or null once it's done), and `AiHost.close(handle)` stops it. Any host
+ * can give those three functions itself (Ex. Rust).
+ *
+ * Provider config it reads: `host`, the name the host gave the provider (the provider's own name by default). The
+ * host gets the call as a map: `provider` (that name), `model`, `stream` (whether events are wanted as they arrive),
+ * and `request`, the request as the hooks left it, plain (its tools are maps with `name`, `description`, and
+ * `schema`). It gives back events (see the README): start, text, thinking, tool_call, usage, stop, ..., or an error
+ * event (`{'type': 'error', 'error': {'kind': .., 'message': .., 'retry': ..}}`). An error it throws is the kind
+ * 'server'.
+ */
+HostAdapter: {
+    /**
+     * Start the call on the host: the handle goes in `ctx.state`, and the events come from `next`.
+     */
+    async fn send(ctx: obj, stream: bool) -> unknown {
+        const name = ctx.provider.get('host') ?? ctx.provider.name;
+        ctx.state.insert('handle', await AiHost::open(name, self.call(ctx, name, stream)));
+        true
+    }
+
+    /**
+     * The next event from the host, or null once it's done.
+     */
+    async fn next(ctx: obj) -> unknown {
+        await AiHost::next(ctx.state.get('handle'))
+    }
+
+    /**
+     * Stop the call on the host.
+     */
+    fn close(ctx: obj) {
+        const handle = ctx.state.get('handle');
+        if (handle != null) AiHost::close(handle);
+    }
+
+    /**
+     * The call as the host gets it: plain values only.
+     */
+    fn call(ctx: obj, name: str, stream: bool) -> map {
+        const req = ctx.request;
+        const tools = [];
+        for (const tool in req.tools) tools.push_back({'name': tool.get('name'), 'description': tool.get('description') ?? '', 'schema': tool.get('schema') ?? {'type': 'object', 'properties': map()}});
+        const request = {
+            'model': ctx.model,
+            'system': req.system == null ? null : <Ai>.text_of(req.system),
+            'messages': <Ai>.plain(req.messages),
+            'tools': tools,
+            'tool_choice': req.tool_choice,
+            'max_tokens': req.max_tokens,
+            'temperature': req.temperature,
+            'top_p': req.top_p,
+            'stop': req.stop,
+            'parallel': req.parallel,
+            'options': req.options,
+        };
+        {'provider': name, 'model': ctx.model, 'stream': stream, 'request': request}
+    }
+}
