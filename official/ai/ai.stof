@@ -419,13 +419,23 @@ Ai: {
      * object's fields, Ex. one of a type that has your house defaults).
      */
     fn intent(func: fn, text: str, args: list = []) -> unknown {
+        // written already, and nothing it was written for has changed (its text and attributes are the same): run it.
+        // The rest (working out its spec, finding what was written) is most of a call's time otherwise.
+        const at = <Ai>.intent_at(func);
+        const attrs = func.attributes();
+        const memo = self.memo?.get(at);
+        const unchanged = memo != null && memo.get('text') == text && memo.get('attrs') == attrs;
+        if (unchanged && attrs.get('intent_with')?.get('each') != true && !self.building.contains(at) && memo.get('work').exists()) {
+            return await memo.get('work').call(args);
+        }
+
         const spec = <Ai>.intent_spec(func);
         let result = null;
         if (spec.get('each')) {
             result = await self.ask_intent(func, text, spec, args);
         } else {
             const work = await self.written(func, text, spec);
-            if (!self.building.contains(<Ai>.intent_at(func))) result = await work.call(args);
+            if (!self.building.contains(at)) result = await work.call(args);
         }
         result
     }
@@ -1547,7 +1557,7 @@ Ai: {
             if (!self.write) throw(<Ai>.failure('intent', `the intent ${at} isn't written for what it says now, and this Ai doesn't write intents (write: false)`));
             work = await self.write_intent(func, text, spec, key, at);
         }
-        self.memo.insert(at, {'seen': seen, 'work': work});
+        self.memo.insert(at, {'seen': seen, 'work': work, 'text': text, 'attrs': func.attributes()});
         work
     }
 

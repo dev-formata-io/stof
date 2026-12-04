@@ -19,7 +19,7 @@ pub mod func;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::ops::{Deref, DerefMut};
-use pyo3::{PyTraverseError, PyVisit, exceptions::{PyRuntimeError, PyValueError}, prelude::*};
+use pyo3::{PyTraverseError, PyVisit, exceptions::{PyRuntimeError, PyValueError}, prelude::*, types::PyDict};
 use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{model::{Graph, Profile}, py::{func::{PyFuncs, set_py_lib_func}, value::{py_any_to_val, val_to_py}}, runtime::{CallToken, Runtime, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
 
@@ -59,6 +59,14 @@ impl Drop for CallEntry<'_> {
 /// What the lock guards.
 struct DocInner {
     graph: Graph,
+}
+
+
+impl Doc {
+    /// A document for this graph.
+    fn with_graph(graph: Graph) -> Self {
+        Self { inner: Mutex::new(DocInner { graph }), owner: AtomicU64::new(0), calls: Default::default(), ai_host: Mutex::new(None), py_funcs: Default::default() }
+    }
 }
 
 
@@ -151,7 +159,34 @@ impl Doc {
         // a new document is an empty object: host paths (get, set, call) start at its main root
         let mut graph = Graph::default();
         graph.ensure_main_root();
-        Self { inner: Mutex::new(DocInner { graph }), owner: AtomicU64::new(0), calls: Default::default(), ai_host: Mutex::new(None), py_funcs: Default::default() }
+        Self::with_graph(graph)
+    }
+
+    /// A copy of this document that's its own: the same objects and data (a change to one never shows in the other),
+    /// sealed the same, with the same limits, network access, keys, library functions, and AI providers (in an AI
+    /// host of its own). Library functions are shared, not copied: one that refers to this document still does.
+    /// `copy.copy(doc)` and `copy.deepcopy(doc)` give the same copy.
+    pub fn clone(&self, py: Python<'_>) -> PyResult<Doc> {
+        let graph = self.lock(py)?.graph.duplicate().map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let copy = Self::with_graph(graph);
+        // the copy's library table calls the same functions (it refers to them weakly), so the copy holds them too
+        *copy.py_funcs()? = self.py_funcs()?.clone();
+        // and its own AI host (calls in progress are this document's), with the same providers
+        let host = self.ai_host.lock().map_err(|_| PyRuntimeError::new_err("the AI host state is poisoned"))?.as_ref().map(|host| host.clone_ref(py));
+        if let Some(host) = host {
+            for (name, provider) in host.bind(py).getattr("providers")?.cast_into::<PyDict>()?.iter() {
+                copy.ai_provider(py, &name.extract::<String>()?, provider.unbind())?;
+            }
+        }
+        Ok(copy)
+    }
+
+    fn __copy__(&self, py: Python<'_>) -> PyResult<Doc> {
+        self.clone(py)
+    }
+
+    fn __deepcopy__(&self, py: Python<'_>, _memo: Bound<'_, PyAny>) -> PyResult<Doc> {
+        self.clone(py)
     }
 
     /// Python's garbage collector: the Python objects this document holds (its library functions and AI host), so a

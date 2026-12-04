@@ -38,6 +38,17 @@ class Doc:
     def set(self, path: str, value: Any, start: Optional[str] = None) -> bool:
         """Set a value by path, with an optional starting object (an object ID). False when it can't be set."""
 
+    def clone(self) -> 'Doc':
+        """
+        A copy of this document that's its own: the same objects and data (a change to one never shows in the other),
+        sealed the same, with the same limits, network access, keys, library functions, and AI providers. Library
+        functions are shared, not copied: one that refers to this document still does. `copy.copy(doc)` and
+        `copy.deepcopy(doc)` give the same copy.
+        """
+
+    def __copy__(self) -> 'Doc': ...
+    def __deepcopy__(self, memo: Any) -> 'Doc': ...
+
     def remove(self, path: str, shallow: bool = False) -> bool:
         """
         Remove a field, function, or object by path (Ex. 'config.staging'), like drop() in Stof. A field that holds

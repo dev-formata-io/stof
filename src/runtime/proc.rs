@@ -371,7 +371,7 @@ impl Process {
         let message = match error {
             Error::Thrown(val) => match val {
                 Val::Str(message) => message.to_string(),
-                val => format!("error thrown: {}", val.print(graph)),
+                val => crate::runtime::error::thrown_message(val).unwrap_or_else(|| format!("error thrown: {}", val.print(graph))),
             },
             error => error.message(),
         };

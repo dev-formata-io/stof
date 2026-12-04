@@ -632,7 +632,7 @@ impl Error {
             Self::Thrown(val) => match val {
                 Val::Str(message) => message.to_string(),
                 Val::Null | Val::Void => "error thrown (null)".into(),
-                other => format!("error thrown: {}", readable(other)),
+                other => thrown_message(other).unwrap_or_else(|| format!("error thrown: {}", readable(other))),
             },
             Self::AssertFailed(msg) |
             Self::AssertNotFailed(msg) |
@@ -791,6 +791,23 @@ mod tests {
     }
 
     #[test]
+    /// A thrown map with a message reads as its message, after its kind: what a host sees (Ex. a script's uncaught error
+    /// from the AI package said `error thrown: {kind: "intent", message: "..", retry: false, status: null}`).
+    fn thrown_maps_with_a_message_read_as_it() {
+        use crate::{model::Graph, runtime::Runtime};
+        let mut graph = Graph::default();
+        graph.parse_stof_src(r#"
+            fn fail() { throw({'kind': 'intent', 'message': 'the intent pirate wasn\'t written', 'retry': false, 'status': null}); }
+            fn plain() { throw({'message': 'no kind'}); }
+            fn caught() -> str { try { self.fail(); } catch (e: map) { return e.get('kind'); } 'none' }
+        "#, None, Default::default()).unwrap();
+        graph.quiet = true;
+        assert_eq!(Runtime::call(&mut graph, "fail", vec![]).unwrap_err().inner().to_string(), "intent: the intent pirate wasn't written");
+        assert_eq!(Runtime::call(&mut graph, "plain", vec![]).unwrap_err().inner().to_string(), "no kind");
+        assert_eq!(Runtime::call(&mut graph, "caught", vec![]).unwrap(), Val::from("intent"), "a catch block still gets the map");
+    }
+
+    #[test]
     /// Argument errors say what's wrong, and catch blocks still see 'FuncArgs'.
     fn argument_errors() {
         use crate::{model::Graph, runtime::Runtime};
@@ -816,6 +833,18 @@ mod tests {
 
 /// A thrown value as readable text without the graph (a host shows it in an error's message): maps and lists of
 /// values as `{kind: "auth", status: 401}` and `["a", 1]`, strings in them quoted, anything else as its text.
+/// A thrown map with a `message` (Ex. the AI package's errors: `{kind, message, retry, status}`) reads as its message,
+/// after its `kind` when it has one: `intent: the intent pirate wasn't written: ...`. A catch block still gets the map.
+pub(crate) fn thrown_message(val: &Val) -> Option<String> {
+    let Val::Map(map) = val else { return None };
+    let text = |name: &str| map.iter().find_map(|(key, value)| match (&*key.read(), &*value.read()) {
+        (Val::Str(key), Val::Str(text)) if key.as_str() == name => Some(text.to_string()),
+        _ => None,
+    });
+    let message = text("message")?;
+    Some(match text("kind") { Some(kind) => format!("{kind}: {message}"), None => message })
+}
+
 fn readable(val: &Val) -> String {
     let item = |val: &Val| match val {
         Val::Str(text) => format!("{text:?}"),

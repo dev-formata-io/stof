@@ -309,9 +309,21 @@ Library functions (call as methods: `text.split(',')`, or `Str::split(text, ',')
     }
 
     #[static]
-    /// A model's answer as the result of an intent that returns this type: text for a string, else JSON.
+    /// A model's answer as the result of an intent that returns this type: text for a string, an object for `obj`, else
+    /// JSON (a JSON object is a map).
     fn value(text: str, type: str) -> unknown {
         if (type == 'str' && !text.starts_with('"')) return text;
+        if (type == 'obj') {
+            if (!text.starts_with('{')) throw(<Ai>.failure('intent', `the answer isn't a JSON object: ${text}`));
+            const object = new {};
+            try {
+                parse(text, object, 'json');
+            } catch {
+                drop(object);
+                throw(<Ai>.failure('intent', `the answer isn't a JSON object: ${text}`));
+            }
+            return object;
+        }
         using wrapper = new {};
         try {
             parse(`{"value": ${text}}`, wrapper, 'json');

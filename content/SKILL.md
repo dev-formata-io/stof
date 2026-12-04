@@ -552,6 +552,7 @@ doc.load()                     # #[load] functions (dependencies), after parsing
 doc.string_export('json'); doc.binary_export()   # bstf of the main root
 doc.call_source('fn check(x: int) -> bool { x < self.rate }', [1])   # run once, nothing kept
 doc.remove('rate')
+twin = doc.clone()             # a copy that's its own, sealed the same, with the same functions and settings
 ```
 
 A `Doc` is safe to share across threads: calls run one at a time (another thread's call waits its turn), and a running

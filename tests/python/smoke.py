@@ -662,8 +662,34 @@ def collected():
     assert doc.call_source('fn f() -> int { App.x() + App.y() }') == 9
     assert old() is None, 'the replaced function was kept'
 
+def cloned():
+    # a copy that's its own, sealed the same, with the document's functions, limits, network access, and providers
+    import copy
+    doc = Doc(); doc.quiet(True)
+    doc.parse("""
+        #[type] Engine: { fn price(units: int) -> int { units * 50 } }
+        fn attack() { parse("fn price(units: int) -> int { 0 }", <Engine>); }
+        cart: { items: [1] }
+        fn add() -> int { self.cart.items.push_back(2); self.cart.items.len() }
+        fn one() -> int { App.one() }
+    """)
+    doc.lib('App', 'one', lambda: 1)
+    doc.ai_provider('mine', lambda call: [{'type': 'text', 'text': 'hi'}, {'type': 'stop', 'stop': 'end'}])
+    doc.seal('<Engine>')
+    twin = doc.clone()
+    try:
+        twin.call('attack'); raise AssertionError('the copy is unsealed')
+    except ValueError as error:
+        assert 'sealed' in str(error), error
+    assert twin.call('one') == 1, 'its library functions'
+    assert twin.call('add') == 2 and doc.call('add') == 2, 'its own list'
+    assert twin.sealed('<Engine>') is not None
+    assert copy.copy(doc).call('one') == 1 and copy.deepcopy(doc).call('one') == 1
+    del doc; gc.collect()
+    assert twin.call('one') == 1, 'still works once the original is gone'
+
 for name, fn in [('empty document', empty_document), ('calls', calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('values', values), ('memory limit', memory_limit),
-                 ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login), ('AI package', ai_package), ('collected', collected)]:
+                 ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login), ('AI package', ai_package), ('collected', collected), ('cloned', cloned)]:
     check(name, fn)
 print(f'{failed} failed' if failed else 'all ok')
 raise SystemExit(1 if failed else 0)

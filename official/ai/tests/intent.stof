@@ -279,6 +279,26 @@ Ai IntentTests: {
     #[calls(self.price)]
     intent fn prices(text: str) -> map { 'the price of each fruit named in the text' }
 
+    #[ai(self)]
+    #[each]
+    #[model('intent-each-obj/m')]
+    intent fn contact(text: str) -> obj { 'the name and email in the text' }
+
+    #[test]
+    /// An intent that returns `obj` gets its answer as an object (a JSON object is a map otherwise, and `cannot cast map
+    /// to obj` was the error).
+    fn each_call_gives_an_object() {
+        self.mock('intent-each-obj', [{'text': '{"name": "Ada", "email": "ada@example.com"}'}, {'text': '[1, 2]'}]);
+        const found = self.contact('Ada, ada@example.com');
+        assert_eq(typeof found, 'obj');
+        assert_eq(found.name, 'Ada');
+        assert_eq(found.email, 'ada@example.com');
+        drop(found);
+        let error = null;
+        try { self.contact('nothing'); } catch (e: map) { error = e; }
+        assert(error.get('message').contains("isn't a JSON object"), error.get('message'));
+    }
+
     #[test]
     fn each_call_asks_the_model() {
         self.mock('intent-each', [{'text': 'positive'}, {'text': '"negative"'}]);

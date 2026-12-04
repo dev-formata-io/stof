@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- **Copy a document in Python: `doc.clone()`** (and `copy.copy(doc)`, `copy.deepcopy(doc)`), like `clone()` in
+  JavaScript: a copy that's its own (a change to one never shows in the other), sealed the same, with the same limits,
+  network access, keys, library functions, and AI providers.
+
+### Fixes
+
+- **A written intent runs about 5 times faster.** Each call worked out the intent's whole spec and described every
+  attribute (examples included) just to find what was written, which was most of the call: about 0.5 ms in
+  JavaScript, against about 14 µs for a plain function. Now a call checks that the intent's text and attributes are the
+  same as when it was written, and runs the code. Changing either still has it written again.
+- **`#[each]` intents can return `obj`.** The model's JSON answer was a map, so `-> obj` failed with `cannot cast map
+  to obj`. Now a JSON object answer becomes an object (and anything else is an `intent` error saying so).
+- **A thrown error map reads as its message.** An uncaught error from the AI package reached the host as
+  `error thrown: {kind: "intent", message: "..", retry: false, status: null}`; now it's
+  `intent: the intent pirate wasn't written: ...`. A thrown map with a `message` reads as that message, after its
+  `kind` when it has one. A `catch` block still gets the map.
+
 ## 0.14.1
 
 A patch for memory and copies. Documents you stop using are freed in JavaScript and Python, even when their
