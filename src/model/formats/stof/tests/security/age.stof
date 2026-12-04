@@ -49,7 +49,7 @@ Passphrase: {
         const encrypted: blob = {
             // Create the payload, including Stof functions/APIs
             const payload = new { message: 'hey there, this is secret' };
-            parse(r#"fn speak() { pln('Speaking: ', self.message); }"#, payload, 'stof');
+            parse(r#"fn speak() -> str { `Speaking: ${self.message}` }"#, payload, 'stof');
 
             // Encrypt with a passphrase
             const res = Age.pass_blobify(self.passphrase, 'bstf', payload);
@@ -65,7 +65,7 @@ Passphrase: {
     fn receive(encrypted: blob) -> str {
         const dest = new {};
         Age.pass_parse(self.passphrase, encrypted, dest, 'bstf');
-        ?dest.speak();
+        assert_eq(?dest.speak(), `Speaking: ${dest.message}`); // its functions came too
         dest.message ?? 'none'
     }
 }
@@ -89,7 +89,7 @@ PublicPrivateRecipient: {
         fn receive(encrypted: blob) -> str {
             const dest = new {};
             Age.parse(self.passport, encrypted, dest, 'bstf');
-            ?dest.speak();
+            assert_eq(?dest.speak(), `Speaking: ${dest.message}`); // its functions came too
             dest.message ?? 'none'
         }
     }
@@ -101,7 +101,7 @@ PublicPrivateRecipient: {
         const encrypted: blob = {
             // Create the payload, including Stof functions/APIs
             const payload = new { message: 'hey there, this is secret' };
-            parse(r#"fn speak() { pln('Speaking: ', self.message); }"#, payload, 'stof');
+            parse(r#"fn speak() -> str { `Speaking: ${self.message}` }"#, payload, 'stof');
 
             // Can use one or more receivers Data<Age> or str public keys (list for multiple)
             const res = Age.blobify(self.Receiver.key(), 'bstf', payload);

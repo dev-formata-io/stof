@@ -529,9 +529,13 @@ await doc.load();                                // #[load] functions (dependenc
 doc.stringify('json'); doc.blobify('bstf'); doc.record();   // export (record = plain JS object)
 await doc.callSource('fn check(x: int) -> bool { x < self.rate }', [1]);   // run once, nothing kept
 doc.remove('rate');                              // remove by path, like drop()
+doc.dispose();                                   // free it now (or `using doc = await StofDoc.new(..)`)
 
 const quick = await stofAsync`fn hi() -> str { 'hi' }`;
 ```
+
+A document is freed when it's garbage collected, but the garbage collector doesn't see WebAssembly memory, so dispose
+short-lived documents (Ex. one per request or in a loop); using one after `dispose()` throws.
 
 **Python** (`pip install stof`):
 

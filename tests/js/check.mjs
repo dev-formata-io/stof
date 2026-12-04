@@ -20,6 +20,8 @@ import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -287,6 +289,25 @@ await check('seal: functions can be called but not changed; digest and signature
     // the same digest from BSTF (an engine shipped as bytes)
     const loaded = await StofDoc.new(doc.stof.binaryExport('bstf', null), 'bstf');
     assert(loaded.digest('<Engine>') === digest, 'digest after BSTF');
+});
+
+await check('clone: its own copy, sealed the same, with the same functions, network access, and keys', async () => {
+    // 0.14.0 copied only the objects: the copy was unsealed, and had none of the document's functions or settings
+    const doc = await StofDoc.new(ENGINE + '\ncart: { items: [1] }\nfn add() -> int { self.cart.items.push_back(2); self.cart.items.len() }\nfn one() -> int { App.one() }');
+    doc.quiet();
+    doc.lib('App', 'one', () => 1);
+    doc.allowHttp(['api.example.com']);
+    doc.secret('api', 'abc', ['api.example.com']);
+    doc.setMaxExecutionTime(5000);
+    doc.seal('<Engine>');
+    const copy = await doc.clone();
+    await rejects(copy.call('attack'), /sealed/);
+    assert(copy.sealed('<Engine>') !== null, 'sealed() says so');
+    assert(await copy.call('one') === 1, 'its library functions');
+    assert(await copy.call('add') === 2 && await doc.call('add') === 2, 'its own list');
+    assert(copy['httpHosts']?.has('api.example.com') && copy['keys'].has('api'), 'network access and keys');
+    doc.dispose();
+    assert(await copy.call('one') === 1, 'still works once the original is disposed');
 });
 
 await check('seal: confined parts reach only what they read (by path); removable parts can be dropped; sealed()', async () => {
@@ -745,6 +766,43 @@ await check('mcp: doc.mcpLogin logs in with OAuth (registration, PKCE, state and
     } finally {
         fake.close();
     }
+});
+
+await check('dispose: later use says so, disposing again is fine, and Symbol.dispose (using) disposes', async () => {
+    const doc = await StofDoc.new('a: 1\nfn f() -> int { self.a }');
+    doc.lib('App', 'x', () => 1);
+    doc.dispose();
+    assert(doc.disposed, 'doc.disposed');
+    let sync = ''; try { doc.get('a'); } catch (e) { sync = String(e?.message ?? e); }
+    assert(/was disposed/.test(sync), `sync: ${sync}`);
+    await rejects(doc.call('f'), /was disposed/);
+    doc.dispose();
+    const scoped = await StofDoc.new('a: 1');
+    scoped[Symbol.dispose]();
+    assert(scoped.disposed, 'Symbol.dispose');
+});
+
+await check('garbage collected: a document whose library functions refer back to it is freed once dropped', async () => {
+    // 0.14.0 kept every such document (and its engine memory) for as long as the process ran: the engine held the
+    // functions, and the functions held the document
+    v8.setFlagsFromString('--expose-gc');
+    const gc = vm.runInNewContext('gc');
+    const make = async () => {
+        const doc = await StofDoc.new('fn f() -> int { App.one() }');
+        doc.lib('App', 'one', () => (doc ? 1 : 0));
+        doc.allowHttp(['example.com']);
+        assert(await doc.call('f') === 1, 'its function works');
+        return new WeakRef(doc);
+    };
+    const docs = [];
+    for (let i = 0; i < 20; i++) docs.push(await make());
+    for (let i = 0; i < 3; i++) { gc(); await new Promise((resolve) => setTimeout(resolve, 0)); }
+    const alive = docs.filter((doc) => doc.deref() !== undefined).length;
+    assert(alive === 0, `${alive} of 20 documents were never collected`);
+    const kept = await StofDoc.new('fn f() -> int { App.one() }');
+    kept.lib('App', 'one', () => 1);
+    gc();
+    assert(await kept.call('f') === 1, 'a document in use keeps its functions');
 });
 
 await check('crash: the call fails, the process lives, the document says it crashed, others work', async () => {

@@ -227,6 +227,28 @@ impl Default for Graph {
     }
 }
 impl Graph {
+    /// A copy of this document that's its own: its objects and data are copied (a change to one document never shows
+    /// in the other), with the same IDs, and it keeps the host's settings: limits, seals and confinements, the hosts,
+    /// keys, and HTML it may use, its libraries and packages. Nothing in flight is copied (open streams, imports
+    /// loading). A plain `clone()` shares field values between the two, so use this to copy a document.
+    pub fn duplicate(&self) -> Result<Self, Error> {
+        let bytes = bincode::serialize(self).map_err(|error| Error::BSTFExport(error.to_string()))?;
+        let content: Graph = crate::model::cautious::bincode_deserialize(&bytes).map_err(|error| Error::BSTFImport(error.to_string()))?;
+        let mut copy = self.clone();
+        copy.id = content.id;
+        copy.roots = content.roots;
+        copy.nodes = content.nodes;
+        copy.data = content.data;
+        copy.typemap = content.typemap;
+        copy.node_deadpool = Default::default();
+        copy.data_deadpool = Default::default();
+        copy.loading = Default::default();
+        copy.confined = Vec::new();
+        #[cfg(feature = "http")]
+        { copy.http_streams = Default::default(); }
+        Ok(copy)
+    }
+
     /// Give this document a package without a file: `import '@name'` (Ex. name "formata/ai" for '@formata/ai') parses
     /// these bytes (bstf: a document compiled with `blobify('bstf', ..)`) when the package directory (stof/) has no
     /// file for it. A document has a package once: an import after the first is skipped. Registering a name again

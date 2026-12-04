@@ -108,7 +108,7 @@ fn try_catch_from_example_plugin() {
     const good = self.load_plugin(good_plugin, "hello, plugin");
     assert_eq(good.transform(), 'HELLO, PLUGIN');
 
-    const bad_plugin = "fn transform() -> str { HttpDNE.fetch('https://evil.example') }";
+    const bad_plugin = "fn transform() -> str { HttpDNE::fetch('https://evil.example') }"; // a library it doesn't have
     const bad = self.load_plugin(bad_plugin, "hello, plugin");
 
     let gothere = false;
@@ -173,11 +173,13 @@ ExampleContext: {
         const payload = Age.pass_blobify("open-sesame", context = secret);
     
         const link = new ShareLink { expires: Time.now() + 1hr, payload: payload };
-        pln(link.open("open-sesame").file);
+        assert_eq(link.open("open-sesame").file, "quarterly-report.pdf");
     
         const stale = new ShareLink { expires: Time.now() - 1hr, payload: payload };
+        let blocked = '';
         try { stale.open("open-sesame"); }
-        catch (msg: str) { pln('blocked:', msg); }
+        catch (msg: str) { blocked = msg; }
+        assert_eq(blocked, 'link expired');
     }
 }
 

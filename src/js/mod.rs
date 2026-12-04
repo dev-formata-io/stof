@@ -135,6 +135,14 @@ pub struct Stof {
     /// The calls running with an id, so exit(id) can stop one (outside the graph, which a running step borrows).
     calls: RefCell<FxHashMap<String, CallToken>>,
 }
+impl Drop for Stof {
+    /// Freed (dispose(), or garbage collected): its JS library functions go too, instead of staying in the table of
+    /// every document's functions for as long as the page or process runs.
+    fn drop(&mut self) {
+        StofFunc::forget(&self.docid);
+    }
+}
+
 #[wasm_bindgen]
 /// A call in progress (see `Stof::step`): the host runs it one step at a time, so a trap in the engine ends the
 /// call with an error the host can catch.
@@ -207,6 +215,13 @@ impl Stof {
             graph: RefCell::new(graph),
             calls: Default::default(),
         }
+    }
+
+    /// A copy of this document that's its own (see Graph::duplicate): the same objects and data, sealed the same, with
+    /// the same limits and settings. Its JS library functions still point at this document's: the host adds its own.
+    pub fn copy(&self) -> Result<Stof, String> {
+        let graph = self.graph_ref()?.duplicate().map_err(|error| error.to_string())?;
+        Ok(Stof::from(graph))
     }
 
     /// Get the ID of this document as a string.

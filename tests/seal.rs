@@ -275,3 +275,26 @@ fn refusals_stay_with_their_call() {
     assert!(graph.field_value("kept", None).is_some(), "and the sealed object stays");
 }
 
+
+#[test]
+/// A duplicate is its own document, sealed like the original: seals live on the host side (never in bstf), so a copy
+/// made by exporting and parsing again would arrive unsealed.
+fn a_duplicate_keeps_seals_and_settings() {
+    let mut graph = engine();
+    graph.max_memory = Some(1024 * 1024);
+    graph.parse_stof_src("cart: { items: [1] }", None, Profile::default()).unwrap();
+    graph.seal_path("<Engine>", false, None).unwrap();
+    let mut copy = graph.duplicate().unwrap();
+
+    let attack = r#"parse("fn price(units: int) -> int { 0 }", <Engine>);"#;
+    copy.parse_stof_src(&format!("evil: {{ fn attack() {{ {attack} }} }}"), None, Profile::default()).unwrap();
+    assert!(Runtime::call(&mut copy, "root.evil.attack", vec![]).is_err(), "the copy is sealed");
+    assert_eq!(price(&mut copy), Val::from(100i64));
+    assert_eq!(copy.max_memory, Some(1024 * 1024), "limits");
+
+    // its own values: a change in one never shows in the other (a plain clone() shares the list)
+    let push = "fn f() -> int { self.cart.items.push_back(2); self.cart.items.len() }";
+    assert_eq!(Runtime::call_source(&mut copy, push, None, vec![]).unwrap(), Val::from(2i64));
+    assert_eq!(Runtime::call_source(&mut graph, "fn f() -> int { self.cart.items.len() }", None, vec![]).unwrap(), Val::from(1i64), "the original's list didn't grow");
+    assert!(Runtime::call(&mut graph, "root.evil.attack", vec![]).is_err(), "what was parsed into the copy isn't in the original");
+}

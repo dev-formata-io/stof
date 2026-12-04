@@ -19,9 +19,9 @@ pub mod func;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::ops::{Deref, DerefMut};
-use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*};
+use pyo3::{PyTraverseError, PyVisit, exceptions::{PyRuntimeError, PyValueError}, prelude::*};
 use rustc_hash::{FxHashMap, FxHashSet};
-use crate::{model::{Graph, Profile}, py::{func::set_py_lib_func, value::{py_any_to_val, val_to_py}}, runtime::{CallToken, Runtime, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
+use crate::{model::{Graph, Profile}, py::{func::{PyFuncs, set_py_lib_func}, value::{py_any_to_val, val_to_py}}, runtime::{CallToken, Runtime, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
 
 
 #[pyclass(frozen)]
@@ -37,6 +37,9 @@ pub struct Doc {
     calls: Mutex<FxHashMap<String, CallToken>>,
     /// The AiHost library's state (ai_provider): its providers and the calls they're running. Made on first use.
     ai_host: Mutex<Option<Py<PyAny>>>,
+    /// The Python library functions (lib, and AiHost's), which the document's library table only refers to weakly.
+    /// Outside the document's lock, so the garbage collector can look at them while a call runs (see __traverse__).
+    py_funcs: Mutex<PyFuncs>,
 }
 
 /// A call's id while it runs: removed when the call ends, however it ends.
@@ -107,6 +110,11 @@ impl Doc {
         Ok((Some(token), CallEntry { calls: &self.calls, id: Some(id) }))
     }
 
+    /// The document's Python library functions.
+    fn py_funcs(&self) -> PyResult<MutexGuard<'_, PyFuncs>> {
+        self.py_funcs.lock().map_err(|_| PyRuntimeError::new_err("the document's library functions are unavailable"))
+    }
+
     /// Lock the document for a method. Another thread's call is waited for without the GIL (so the running call can
     /// take it back for a library function); a call back into the document from the thread already running one fails.
     fn lock<'a>(&'a self, py: Python<'_>) -> PyResult<DocGuard<'a>> {
@@ -143,7 +151,30 @@ impl Doc {
         // a new document is an empty object: host paths (get, set, call) start at its main root
         let mut graph = Graph::default();
         graph.ensure_main_root();
-        Self { inner: Mutex::new(DocInner { graph }), owner: AtomicU64::new(0), calls: Default::default(), ai_host: Mutex::new(None) }
+        Self { inner: Mutex::new(DocInner { graph }), owner: AtomicU64::new(0), calls: Default::default(), ai_host: Mutex::new(None), py_funcs: Default::default() }
+    }
+
+    /// Python's garbage collector: the Python objects this document holds (its library functions and AI host), so a
+    /// function that refers back to the document (Ex. `doc.lib('App', 'x', lambda: doc.get('a'))`) is a cycle Python
+    /// can collect. Never waits: something it can't look at right now (a call holding it) is skipped this time.
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(funcs) = self.py_funcs.try_lock() {
+            for func in funcs.values() {
+                visit.call(&**func)?;
+            }
+        }
+        if let Ok(host) = self.ai_host.try_lock() {
+            if let Some(host) = host.as_ref() {
+                visit.call(host)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Break a cycle the garbage collector found: let go of the Python objects this document holds.
+    fn __clear__(&self) {
+        if let Ok(mut funcs) = self.py_funcs.try_lock() { funcs.clear(); }
+        if let Ok(mut host) = self.ai_host.try_lock() { *host = None; }
     }
 
     #[pyo3(signature = (path, start = None))]
@@ -467,7 +498,8 @@ impl Doc {
     /// that called it (that raises), but it can call other documents.
     pub fn lib(&self, py: Python<'_>, lib: &str, name: &str, func: Py<PyAny>, is_async: bool) -> PyResult<()> {
         let mut doc = self.lock(py)?;
-        set_py_lib_func(&mut doc.graph, lib, name, func, is_async);
+        let mut funcs = self.py_funcs()?;
+        set_py_lib_func(&mut doc.graph, &mut funcs, lib, name, func, is_async);
         Ok(())
     }
 
@@ -496,8 +528,9 @@ impl Doc {
                 let module = PyModule::from_code(py, &code, c"stof_ai_host.py", c"stof_ai_host")?;
                 let host = module.getattr("AiHost")?.call0()?;
                 let mut doc = self.lock(py)?;
+                let mut funcs = self.py_funcs()?;
                 for func in ["open", "next", "close"] {
-                    set_py_lib_func(&mut doc.graph, "AiHost", func, host.getattr(func)?.unbind(), false);
+                    set_py_lib_func(&mut doc.graph, &mut funcs, "AiHost", func, host.getattr(func)?.unbind(), false);
                 }
                 *slot = Some(host.unbind());
             }

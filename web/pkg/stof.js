@@ -5,6 +5,12 @@
  * This is the entire interface for wasm/js (Runtime + Graph).
  */
 export class Stof {
+    static __wrap(ptr) {
+        const obj = Object.create(Stof.prototype);
+        obj.__wbg_ptr = ptr;
+        StofFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
         this.__wbg_ptr = 0;
@@ -85,6 +91,18 @@ export class Stof {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ret[0] !== 0;
+    }
+    /**
+     * A copy of this document that's its own (see Graph::duplicate): the same objects and data, sealed the same, with
+     * the same limits and settings. Its JS library functions still point at this document's: the host adds its own.
+     * @returns {Stof}
+     */
+    copy() {
+        const ret = wasm.stof_copy(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return Stof.__wrap(ret[0]);
     }
     /**
      * The seal digest of an object (path, or a type as "<Name>"), with its fields' values when `fields`.

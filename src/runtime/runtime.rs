@@ -14,7 +14,7 @@
 // limitations under the License.
 //
 
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 use web_time::{SystemTime, UNIX_EPOCH};
 use colored::Colorize;
 use imbl::Vector;
@@ -1114,8 +1114,10 @@ impl Runtime {
     fn test_with(graph: &mut Graph, context: Option<String>, throw: bool, leaks: bool) -> Result<String, String> {
         // Create a fresh runtime
         let mut rt = Self::default();
-        // the function each process starts with (errors before the call starts have no call stack)
-        let mut entry_funcs: FxHashMap<SId, DataRef> = FxHashMap::default();
+        // the function each test's process starts with (errors before the call starts have no call stack). Shared
+        // with the callbacks below: only these processes are tests. A process a test starts (Ex. an async block
+        // that throws, for the test to catch) isn't, so its ending says nothing about the test.
+        let entry_funcs: Rc<RefCell<FxHashMap<SId, DataRef>>> = Default::default();
         // leak mode: processes are pushed and run one at a time below
         let mut queued: Vec<(Process, DataRef)> = Vec::new();
 
@@ -1143,7 +1145,7 @@ impl Runtime {
                                 queued.push((proc, func_ref.clone()));
                             } else {
                                 let pid = rt.push_running_proc(proc, graph);
-                                entry_funcs.insert(pid, func_ref.clone());
+                                entry_funcs.borrow_mut().insert(pid, func_ref.clone());
                             }
                             break;
                         }
@@ -1166,15 +1168,16 @@ impl Runtime {
                     queued.push((proc, func_ref.clone()));
                 } else {
                     let pid = rt.push_running_proc(proc, graph);
-                    entry_funcs.insert(pid, func_ref.clone());
+                    entry_funcs.borrow_mut().insert(pid, func_ref.clone());
                 }
             }
         }
 
         // Create and set callbacks for printing successes and failures
-        rt.done_callback = Some(Box::new(|graph, success| {
-            // if this is top-level and executed something, print out a success message
-            if success.env.call_stack.len() < 1 && success.instructions.entry.is_some() {
+        let callback_entries = entry_funcs.clone();
+        rt.done_callback = Some(Box::new(move |graph, success| {
+            // if this is a test and executed something, print out a success message
+            if callback_entries.borrow().contains_key(&success.env.pid) && success.env.call_stack.len() < 1 && success.instructions.entry.is_some() {
                 let func = success.instructions.entry.clone().unwrap(); // is_some above
                 if let Some(func) = func.as_dyn_any().downcast_ref::<Base>() {
                     match func {
@@ -1210,8 +1213,9 @@ impl Runtime {
         }));
         let callback_entries = entry_funcs.clone();
         rt.err_callback = Some(Box::new(move |graph, errored| {
-            // if this is top-level and executed something, print out an error message
-            let func_ref = errored.env.call_stack.first().cloned().or_else(|| callback_entries.get(&errored.env.pid).cloned());
+            // if this is a test, print out an error message
+            let Some(entry) = callback_entries.borrow().get(&errored.env.pid).cloned() else { return true };
+            let func_ref = errored.env.call_stack.first().cloned().or(Some(entry));
             if let Some(func_ref) = &func_ref {
                 if let Some(name) = func_ref.data_name(graph) {
                     if let Some(func) = graph.get_stof_data::<Func>(&func_ref) {
@@ -1246,7 +1250,7 @@ impl Runtime {
             for (proc, func_ref) in queued {
                 let before: FxHashSet<NodeRef> = graph.nodes.keys().cloned().collect();
                 let pid = rt.push_running_proc(proc, graph);
-                entry_funcs.insert(pid, func_ref.clone());
+                entry_funcs.borrow_mut().insert(pid, func_ref.clone());
                 rt.run_to_complete(graph);
                 let objects = Self::leaked_objects(graph, &before);
                 if !objects.is_empty() { leaked.push((func_ref, objects)); }
@@ -1270,9 +1274,9 @@ impl Runtime {
                     if let Some(_err) = &failure.error {
                         err_str = failure.error_report(graph);
                     }
-                } else if failure.error.is_some() && entry_funcs.contains_key(&failure.env.pid) {
+                } else if failure.error.is_some() && entry_funcs.borrow().contains_key(&failure.env.pid) {
                     // failed before the call started (Ex. a missing required argument)
-                    func_ref = entry_funcs[&failure.env.pid].clone();
+                    func_ref = entry_funcs.borrow()[&failure.env.pid].clone();
                     err_str = failure.error_report(graph);
                 } else if failure.env.call_stack.len() < 1 && failure.instructions.entry.is_some() {
                     let func = failure.instructions.entry.clone().unwrap(); // is_some above
@@ -1309,7 +1313,7 @@ impl Runtime {
         }
         // Leaks (leak mode): a leaking test fails, unless it already failed
         let errored_funcs: FxHashSet<DataRef> = rt.errored.iter()
-            .filter_map(|(pid, failure)| failure.env.call_stack.first().cloned().or_else(|| entry_funcs.get(pid).cloned()))
+            .filter_map(|(pid, failure)| failure.env.call_stack.first().cloned().or_else(|| entry_funcs.borrow().get(pid).cloned()))
             .collect();
         let mut leak_failures = 0;
         if !leaked.is_empty() {
@@ -1340,6 +1344,7 @@ impl Runtime {
         }
 
         // a test whose process never finished (Ex. it waits on something that can't happen) didn't pass
+        let entry_funcs = entry_funcs.borrow();
         let mut unfinished: Vec<&DataRef> = entry_funcs.iter()
             .filter(|(pid, _)| !rt.done.contains_key(*pid) && !rt.errored.contains_key(*pid))
             .map(|(_, func_ref)| func_ref)
@@ -1925,6 +1930,27 @@ mod stop_tests {
         assert!(report.contains("1 passed; 1 failed"), "{report}");
         assert!(report.contains("unfinished") && report.contains("stuck"), "{report}");
         assert!(Runtime::test(&mut graph, None, true).is_err(), "an error when it should throw");
+    }
+
+    #[test]
+    /// A process a test starts isn't the test: one that throws for the test to catch didn't fail it (the runner printed
+    /// "failed" for the test each time one did), and an #[errors] test that awaits one that throws did error (the runner
+    /// took the thrown error as the test erroring as expected, kept it from the await, and then failed the test).
+    fn processes_a_test_starts_arent_the_test() {
+        let mut graph = Graph::default();
+        graph.parse_stof_src(r#"
+            #[test] fn catches() {
+                let caught = '';
+                try { await async { throw('boom'); }; } catch (e: str) { caught = e; }
+                assert_eq(caught, 'boom');
+            }
+            #[test]
+            #[errors]
+            fn errors_through_await() { await async { throw('boom'); }; }
+        "#, None, Profile::test()).unwrap();
+        graph.quiet = true;
+        let report = Runtime::test(&mut graph, None, false).unwrap();
+        assert!(report.contains("2 passed; 0 failed"), "{report}");
     }
 
     #[test]

@@ -33,6 +33,11 @@ export class Stof {
      */
     binaryImport(bytes: any, format: string, node: any, profile: string): boolean;
     /**
+     * A copy of this document that's its own (see Graph::duplicate): the same objects and data, sealed the same, with
+     * the same limits and settings. Its JS library functions still point at this document's: the host adds its own.
+     */
+    copy(): Stof;
+    /**
      * The seal digest of an object (path, or a type as "<Name>"), with its fields' values when `fields`.
      */
     digest(path: string, fields?: boolean | null): string;
@@ -284,6 +289,7 @@ export interface InitOutput {
     readonly stof_allowHttp: (a: number) => [number, number];
     readonly stof_binaryExport: (a: number, b: number, c: number, d: any) => [number, number, number];
     readonly stof_binaryImport: (a: number, b: any, c: number, d: number, e: any, f: number, g: number) => [number, number, number];
+    readonly stof_copy: (a: number) => [number, number, number];
     readonly stof_digest: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly stof_docid: (a: number) => [number, number];
     readonly stof_exit: (a: number, b: number, c: number) => number;

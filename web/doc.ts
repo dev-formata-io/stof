@@ -29,6 +29,11 @@ export type { AiCall, AiEvent, AiProvider } from './ai.js';
 export type { McpLoginOptions, McpTokens } from './mcp.js';
 
 
+// `using doc = await StofDoc.new()` disposes the document at the end of its scope. Runtimes without Symbol.dispose
+// get the same symbol TypeScript's own `using` helpers fall back to, so it works there too.
+(Symbol as { dispose?: symbol }).dispose ??= Symbol.for('Symbol.dispose');
+
+
 /**
  * Auto-initialize Stof WASM for any environment.
  * Detects Node.js vs Browser and loads the WASM file appropriately.
@@ -171,16 +176,41 @@ class WasmMutex {
 /**
  * The engine trapped (Ex. ran out of memory, or an internal error): WebAssembly stopped in the middle of a call,
  * so that document's state can't be trusted. Other documents keep working; this one only throws this error.
+ * When WebAssembly's memory is nearly full (it can't grow past 4 GB), the likely reason is documents that were
+ * never disposed, so the error says so.
  */
 function crashedError(reason: string): Error {
-    return new Error(`the Stof document crashed (${reason}) and can't be used again: create a new document`);
+    return new Error(`the Stof document crashed (${reason}) and can't be used again: create a new document${memoryFull()}`);
+}
+
+/** Why a trap probably happened, when WebAssembly's memory is nearly full (it can't grow past 4 GB), or ''. */
+function memoryFull(): string {
+    const memory = StofDoc['memory']?.buffer.byteLength ?? 0;
+    if (memory < 3.5 * 1024 ** 3) return '';
+    return `. WebAssembly's memory is nearly full (${(memory / 1024 ** 3).toFixed(1)} GB of 4): dispose of documents you're done with (doc.dispose(), or \`using doc = ..\`)`;
+}
+
+/** A new engine for a document. A trap here is reported like one in a call (Ex. memory full of undisposed documents). */
+function newEngine(): Stof {
+    try {
+        return new Stof();
+    } catch (error) {
+        if (error instanceof WebAssembly.RuntimeError) throw new Error(`couldn't create a Stof document (${error.message})${memoryFull()}`);
+        throw error;
+    }
+}
+
+/** The error for using a document after dispose(). */
+function disposedError(): Error {
+    return new Error('this Stof document was disposed: create a new document');
 }
 
 /**
  * The document's engine, with every call into WebAssembly checked: a trap marks the document crashed and throws
  * an error saying so (instead of "busy" forever, since the trap left it mid-call), and so does every later call.
+ * After dispose(), every call throws an error saying the document was disposed.
  */
-function guardStof(stof: Stof, doc: { crashed: string | null }): Stof {
+function guardStof(stof: Stof, doc: { crashed: string | null, disposed: boolean }): Stof {
     const guarded = new Map<PropertyKey, unknown>();
     return new Proxy(stof, {
         get(target, prop, receiver) {
@@ -189,6 +219,10 @@ function guardStof(stof: Stof, doc: { crashed: string | null }): Stof {
             let fn = guarded.get(prop) as Function | undefined;
             if (!fn) {
                 fn = function (...args: unknown[]) {
+                    if (doc.disposed) {
+                        if (prop === 'free') return; // disposing twice is fine
+                        throw disposedError();
+                    }
                     if (doc.crashed !== null) {
                         if (prop === 'free') return; // disposing a crashed document is fine
                         throw crashedError(doc.crashed);
@@ -258,6 +292,18 @@ export interface SealInfo {
 }
 
 
+/** A library function added with lib(), and what clone() needs to add it to a copy. */
+interface LibEntry {
+    library: string;
+    name: string;
+    func: Function;
+    isAsync: boolean;
+    params?: string[];
+    /** Added by this SDK for the document (allowHttp, aiProvider): a copy gets its own instead of sharing it. */
+    host: boolean;
+}
+
+
 /** A call running as a process you can stop (`doc.procCall`): its id (for `doc.exit(id)`) and its result. */
 export interface StofProc {
     readonly id: string;
@@ -279,12 +325,24 @@ export interface StofProcOptions {
  * Stof document.
  */
 export class StofDoc {
-    static readonly VERSION = '0.14.0';
+    static readonly VERSION = '0.14.1';
     private static initialized?: Promise<unknown>;
+    /** The engine's WebAssembly memory, once initialized (crashedError looks at how full it is). */
+    private static memory?: WebAssembly.Memory;
     private static wasmMutex = new WasmMutex();
     stof: Stof;
     /** Why the engine trapped in this document (it can't be used again), or null. */
     crashed: string | null = null;
+    /** Whether dispose() was called (the document can't be used again). */
+    disposed = false;
+    /**
+     * The library functions added with lib(), by "Library.name". The engine only holds a function that looks them
+     * up through a weak reference to this document, so a function that refers back to the document (as most do)
+     * doesn't keep it alive: a document you stop using is garbage collected, and its engine memory freed with it.
+     */
+    private libFuncs = new Map<string, LibEntry>();
+    /** Whether allowHttp() was called (clone() gives the copy its own Http functions). */
+    private httpAllowed = false;
     private privateNetwork = false;
     /** Hosts Http.fetch may reach (null: any public host). */
     private httpHosts: Set<string> | null = null;
@@ -311,11 +369,8 @@ export class StofDoc {
         if (StofDoc.initialized) {
             return StofDoc.initialized;
         }
-        if (data) {
-            StofDoc.initialized = init({ module_or_path: data });
-        } else {
-            StofDoc.initialized = init();
-        }
+        const loading = data ? init({ module_or_path: data }) : init();
+        StofDoc.initialized = loading.then((wasm) => { StofDoc.memory = wasm.memory; return wasm; });
         return StofDoc.initialized;
     }
 
@@ -346,7 +401,7 @@ export class StofDoc {
      * Constructor.
      * Make sure to call initalize before using.
      */
-    constructor(stof: Stof = new Stof()) {
+    constructor(stof: Stof = newEngine()) {
         this.stof = guardStof(stof, this);
     }
 
@@ -446,9 +501,24 @@ export class StofDoc {
      */
     // deno-lint-ignore ban-types
     lib(library: string, name: string, func: Function, is_async?: boolean, params?: string[]) {
+        this.addLib(library, name, func, is_async ?? func.constructor.name === "AsyncFunction", params, false);
+    }
+
+
+    /** Add a library function (lib), or one of this SDK's for the document (host: see LibEntry). */
+    // deno-lint-ignore ban-types
+    private addLib(library: string, name: string, func: Function, async_fn: boolean, params: string[] | undefined, host: boolean) {
         const docid = this.stof.docid();
-        const async_fn = is_async ?? func.constructor.name === "AsyncFunction";
-        const stofFunc = new StofFunc(docid, library, name, func, async_fn);
+        const key = `${library}.${name}`;
+        this.libFuncs.set(key, { library, name, func, isAsync: async_fn, params, host });
+        // what the engine holds: no reference to this document (or to func), only a weak one (see libFuncs)
+        const doc = new WeakRef(this);
+        const dispatch = function (this: unknown, ...args: unknown[]) {
+            const target = doc.deref()?.libFuncs.get(key);
+            if (!target) throw disposedError();
+            return target.func.apply(this, args);
+        };
+        const stofFunc = new StofFunc(docid, library, name, dispatch, async_fn);
         if (params) stofFunc.setParams(params); // lets Stof call it with named arguments
         this.stof.js_library_function(stofFunc);
     }
@@ -467,6 +537,7 @@ export class StofDoc {
      */
     allowHttp(hosts?: string[]): void {
         this.stof.allowHttp(); // Http helpers (Http.text, Http.parse, Http.success, ...)
+        this.httpAllowed = true;
         if (hosts) {
             const listed = this.httpHosts ?? new Set<string>();
             for (const host of hosts) listed.add(host.trim().toLowerCase());
@@ -480,12 +551,12 @@ export class StofDoc {
             keys: (name: string) => this.keys.get(name),
         };
         const hostFetch = (...args: unknown[]) => (stofFetch as Function)(network, ...args);
-        this.lib('Http', 'fetch', hostFetch, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max']);
+        this.addLib('Http', 'fetch', hostFetch, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max'], true);
         // the call opening a stream is the one whose step is running now (this runs before any await)
         const hostStream = (...args: unknown[]) => (stofStream as Function)(network, this.streams, this.activeCall, ...args);
-        this.lib('Http', 'stream', hostStream, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max', 'idle']);
-        this.lib('Http', 'next', (response: unknown, mode: string | null = null) => stofNext(this.streams, response, mode), true, ['response', 'mode']);
-        this.lib('Http', 'close', (response: unknown) => { const id = streamId(response); return id !== null && this.streams.close(id); }, false, ['response']);
+        this.addLib('Http', 'stream', hostStream, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max', 'idle'], true);
+        this.addLib('Http', 'next', (response: unknown, mode: string | null = null) => stofNext(this.streams, response, mode), true, ['response', 'mode'], true);
+        this.addLib('Http', 'close', (response: unknown) => { const id = streamId(response); return id !== null && this.streams.close(id); }, false, ['response'], true);
     }
 
 
@@ -515,9 +586,9 @@ export class StofDoc {
     aiProvider(name: string, provider: AiProvider): void {
         if (!this.aiHost) {
             const host = new AiHost(() => this.activeCall);
-            this.lib('AiHost', 'open', (name: string, call: unknown) => host.open(name, call), true, ['name', 'call']);
-            this.lib('AiHost', 'next', (handle: number) => host.next(handle), true, ['handle']);
-            this.lib('AiHost', 'close', (handle: number) => host.close(handle), false, ['handle']);
+            this.addLib('AiHost', 'open', (name: string, call: unknown) => host.open(name, call), true, ['name', 'call'], true);
+            this.addLib('AiHost', 'next', (handle: number) => host.next(handle), true, ['handle'], true);
+            this.addLib('AiHost', 'close', (handle: number) => host.close(handle), false, ['handle'], true);
             this.aiHost = host;
         }
         this.aiHost.set(name, provider);
@@ -914,23 +985,47 @@ export class StofDoc {
 
 
     /**
-     * Free WASM resources.
-     * Call this when you're done with the document to prevent memory leaks.
+     * Free the document's engine memory now, and close its open streams and AI provider calls. A document you stop
+     * using is freed when it's garbage collected, but the garbage collector doesn't see WebAssembly memory and may
+     * wait: dispose a short-lived document (or declare it with `using`) when you're done with it, especially in a
+     * loop. Using the document after this throws; disposing it again does nothing.
      */
     dispose(): void {
-        if (this.stof && typeof this.stof.free === 'function') {
-            this.stof.free();
-        }
+        if (this.disposed) return;
+        this.stof.free();
+        this.disposed = true;
+        this.streams.closeAll();
+        this.aiHost?.closeAll();
+        this.libFuncs.clear();
+        this.keys.clear();
+    }
+
+
+    /** `using doc = await StofDoc.new()` disposes the document at the end of its scope (see dispose()). */
+    [Symbol.dispose](): void {
+        this.dispose();
     }
 
 
     /**
-     * Create a deep copy of this document.
+     * A copy of this document that's its own: the same objects and data (a change to one never shows in the other),
+     * sealed the same, with the same limits and settings, network access and keys, AI package and providers, and
+     * library functions. Your library functions are shared, not copied: one that refers to this document still does.
      */
     async clone(): Promise<StofDoc> {
-        const serialized = this.stof.binaryExport('bstf', null);
-        const doc = await StofDoc.new();
-        doc.stof.binaryImport(serialized, 'bstf', null, 'prod');
+        await initStof();
+        const doc = new StofDoc(this.stof.copy());
+        doc.aiRegistered = this.aiRegistered;
+        doc.privateNetwork = this.privateNetwork;
+        for (const [name, key] of this.keys) doc.keys.set(name, { key: key.key, hosts: new Set(key.hosts) });
+        if (this.httpAllowed) {
+            doc.allowHttp();
+            doc.httpHosts = this.httpHosts ? new Set(this.httpHosts) : null;
+        }
+        for (const [name, provider] of this.aiHost?.entries() ?? []) doc.aiProvider(name, provider);
+        for (const entry of this.libFuncs.values()) {
+            if (!entry.host) doc.addLib(entry.library, entry.name, entry.func, entry.isAsync, entry.params, false);
+        }
         return doc;
     }
 }

@@ -98,6 +98,11 @@ export class AiHost {
         this.providers.set(name, provider);
     }
 
+    /** The providers, by name (a document's copy adds the same ones). */
+    entries(): [string, AiProvider][] {
+        return [...this.providers];
+    }
+
     /** AiHost.open(name, call): start a call with a provider, giving its handle. */
     async open(name: string, call: unknown): Promise<number> {
         const owner = this.activeCall(); // read before any await: the call opening it
@@ -139,6 +144,11 @@ export class AiHost {
     }
 
     /** Close the calls a Stof call opened, once it's over. */
+    /** Close everything open (the document was disposed). */
+    closeAll(): void {
+        for (const id of [...(this.calls.keys())]) this.close(id);
+    }
+
     closeOwned(owner: number): void {
         for (const [id, call] of this.calls) {
             if (call.owner === owner) this.close(id);

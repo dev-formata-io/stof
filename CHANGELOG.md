@@ -1,8 +1,35 @@
 # Changelog
 
-## Unreleased
+## 0.14.1
+
+A patch for memory and copies. Documents you stop using are freed in JavaScript and Python, even when their
+library functions refer back to them; `clone()` copies the whole document, sealed; `dispose()` is safe to call twice
+and `using` works; and `stof test` reports each test once.
 
 ### Fixes
+
+- **Documents you stop using are freed, in JavaScript and Python.** A library function that refers back to its
+  document (Ex. one that calls back into `doc`, and the ones `allowHttp()` and `ai()` add) kept the document,
+  and all its memory, for as long as the process ran: in JavaScript, about 12,000 such documents filled WebAssembly's
+  4 GB and crashed the engine; in Python, the cycle was never collected. Now the engine holds a document's functions
+  only weakly (JavaScript) and Python's garbage collector can see them (`Doc` takes part in it), so a dropped document
+  is collected like any other value. In JavaScript, a freed document's functions also leave the engine's table of
+  functions (they stayed there even after `dispose()`).
+- **`dispose()` is safe and clear.** Disposing twice does nothing, and using a disposed document throws `this Stof
+  document was disposed: create a new document` (`doc.disposed` says so) instead of an engine error. It also closes
+  the document's open streams and AI provider calls. `StofDoc` has `[Symbol.dispose]`, so `using doc = await
+  StofDoc.new(..)` disposes it at the end of its scope.
+- **`clone()` copies the whole document, sealed.** In JavaScript, a clone used to get only the objects: it arrived
+  unsealed (seals live with the host, not in the document), with the default limits and settings, and with none of the
+  document's library functions, network access, keys, or AI providers, so calling `App::x` on it failed. Now it gets
+  all of them, and its objects and data are its own. In Rust, `Graph::duplicate()` makes the same copy (a plain
+  `clone()` shares field values between the two graphs).
+- **`stof test` reports each test once.** A process a test starts (Ex. an async block that throws, for the test to
+  catch) isn't the test, but the runner printed `test ... failed` for the test each time one ended in an error, even
+  though the test then passed (and the summary said so). And an `#[errors]` test that awaited one that threw failed: the
+  runner took that error as the test's own. Now only the test's own process decides, and is reported.
+- **A full engine says why.** When WebAssembly's memory is nearly full, the error for a crashed call or a document
+  that couldn't be created says so and points to `dispose()`, instead of only `unreachable`.
 
 - **An intent whose model call fails says why.** When the model's call fails (Ex. a bad or missing key), the intent's
   error now ends with the provider's reason: `the intent greet wasn't written: the model stopped (error): bad key,

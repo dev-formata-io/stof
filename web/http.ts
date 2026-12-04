@@ -317,6 +317,11 @@ export class HostStreams {
     }
 
     /** Close the streams a call opened, once it's over. */
+    /** Close everything open (the document was disposed). */
+    closeAll(): void {
+        for (const id of [...(this.open.keys())]) this.close(id);
+    }
+
     closeOwned(owner: number): void {
         for (const [id, stream] of this.open) {
             if (stream.owner === owner) this.close(id);

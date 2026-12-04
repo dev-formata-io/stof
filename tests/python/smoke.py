@@ -15,7 +15,7 @@
 #
 
 # Smoke test for the Python build: install the wheel (maturin), then `python tests/python/smoke.py`.
-import os, socket, subprocess, sys, tempfile, time
+import gc, os, socket, subprocess, sys, tempfile, time, weakref
 from pystof import Doc
 
 failed = 0
@@ -635,8 +635,35 @@ def keys():
     doc = Doc(); doc.parse("fn check(m: str, k: str, s: str) -> bool { Key::verify(k, 'orders/v1', m, s) }")
     assert doc.call('check', [order, public, signature]) is True
 
+def collected():
+    # a library function or provider that refers back to its document is a cycle Python collects (0.14.0 kept the
+    # document, and everything it held, forever): the document hands its Python objects to the garbage collector
+    class Marker: pass
+    def make(kind):
+        doc = Doc(); doc.parse('a: 1')
+        marker = Marker()
+        if kind == 'lib':
+            doc.lib('App', 'x', lambda marker=marker, doc=doc: 1)
+            assert doc.call_source('fn f() -> int { App.x() }') == 1
+        else:
+            doc.ai_provider('mine', lambda call, marker=marker, doc=doc: [])
+        return weakref.ref(marker)
+    for kind in ['lib', 'provider']:
+        markers = [make(kind) for _ in range(50)]
+        gc.collect()
+        alive = sum(marker() is not None for marker in markers)
+        assert alive == 0, f'{kind}: {alive} of 50 documents were never collected'
+    # a document in use keeps its functions through a collection, and replacing one lets go of the old one
+    doc = Doc(); doc.lib('App', 'x', lambda: 7 if doc else 0)
+    marker = Marker(); old = weakref.ref(marker)
+    doc.lib('App', 'y', lambda marker=marker: 1); del marker
+    doc.lib('App', 'y', lambda: 2)
+    gc.collect()
+    assert doc.call_source('fn f() -> int { App.x() + App.y() }') == 9
+    assert old() is None, 'the replaced function was kept'
+
 for name, fn in [('empty document', empty_document), ('calls', calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('values', values), ('memory limit', memory_limit),
-                 ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login), ('AI package', ai_package)]:
+                 ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login), ('AI package', ai_package), ('collected', collected)]:
     check(name, fn)
 print(f'{failed} failed' if failed else 'all ok')
 raise SystemExit(1 if failed else 0)

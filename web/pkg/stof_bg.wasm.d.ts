@@ -17,6 +17,7 @@ export const stof_allowHtmlTags: (a: number, b: number, c: number) => [number, n
 export const stof_allowHttp: (a: number) => [number, number];
 export const stof_binaryExport: (a: number, b: number, c: number, d: any) => [number, number, number];
 export const stof_binaryImport: (a: number, b: any, c: number, d: number, e: any, f: number, g: number) => [number, number, number];
+export const stof_copy: (a: number) => [number, number, number];
 export const stof_digest: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const stof_docid: (a: number) => [number, number];
 export const stof_exit: (a: number, b: number, c: number) => number;

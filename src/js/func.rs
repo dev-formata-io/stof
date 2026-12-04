@@ -38,6 +38,11 @@ impl StofFunc {
         self.func
     }
 
+    /// Let go of a document's JS functions (the document was freed).
+    pub(crate) fn forget(docid: &str) {
+        JS_FUNCTIONS.with_borrow_mut(|map| { map.remove(docid); });
+    }
+
     fn set_js_func(docid: &str, lib: &str, name: &str, func: Function) {
         JS_FUNCTIONS.with_borrow_mut(|map| {
             if let Some(doc) = map.get_mut(docid) {
