@@ -154,6 +154,28 @@ Ai IntentTests: {
         assert_eq(self.work(self.never), null);
     }
 
+    #[ai(self)]
+    #[model('intent-bad-key/m')]
+    intent fn keyless() -> int { 'one' }
+
+    #[ai(self)]
+    #[each]
+    #[model('intent-bad-key-each/m')]
+    intent fn keyless_each() -> int { 'one' }
+
+    #[test]
+    fn a_failed_model_call_says_why() {
+        const bad_key = {'error': {'kind': 'auth', 'message': 'bad key', 'retry': false}};
+        self.mock('intent-bad-key', [bad_key]);
+        self.mock('intent-bad-key-each', [bad_key]);
+        let written = null;
+        try { self.keyless(); } catch (e: map) { written = e; }
+        assert_eq(written.get('message'), "the intent keyless wasn't written: the model stopped (error): bad key, before define passed");
+        let each = null;
+        try { self.keyless_each(); } catch (e: map) { each = e; }
+        assert_eq(each.get('message'), "the intent keyless_each wasn't done: the model stopped (error): bad key");
+    }
+
     catalog: {
         int apples: 3
         int pears: 5

@@ -1511,6 +1511,13 @@ Ai: {
         parts.join('; ')
     }
 
+    #[static]
+    /// Why an intent's run stopped, with its error when it had one (Ex. a provider's bad key).
+    fn stopped(run: obj) -> str {
+        const reason = run.error?.get('message');
+        reason == null ? `the model stopped (${run.stop})` : `the model stopped (${run.stop}): ${reason}`
+    }
+
     /// The model for an intent: its own, or the Ai's `intent_model`.
     fn intent_model_of(spec: map) -> str {
         const model = spec.get('model') ?? self.intent_model;
@@ -1590,7 +1597,7 @@ Ai: {
             throw(e);
         }
         if (!work.accepted) {
-            const why = work.failure ?? `the model stopped (${run.stop}) before define passed`;
+            const why = work.failure ?? `${<Ai>.stopped(run)}, before define passed`;
             drop(work);
             throw(<Ai>.failure('intent', `the intent ${func.name()} wasn't written: ${why}`));
         }
@@ -1641,7 +1648,7 @@ Ai: {
             meta: {'intent': <Ai>.intent_at(func)},
         };
         const run = await self.agent(request, handlers);
-        if (run.stop != 'end') throw(<Ai>.failure('intent', `the intent ${func.name()} wasn't done: the model stopped (${run.stop})`));
+        if (run.stop != 'end') throw(<Ai>.failure('intent', `the intent ${func.name()} wasn't done: ${<Ai>.stopped(run)}`));
         let answer = run.text.trim();
         if (answer.starts_with('```')) {
             const lines = answer.split('\n');

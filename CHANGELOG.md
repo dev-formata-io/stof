@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **An intent whose model call fails says why.** When the model's call fails (Ex. a bad or missing key), the intent's
+  error now ends with the provider's reason: `the intent greet wasn't written: the model stopped (error): bad key,
+  before define passed` (and `wasn't done: ...` for `#[each]`), not only `the model stopped (error)`.
+
 ## 0.14.0
 
 AI in Stof: `@formata/ai`, built in, calls OpenAI, Anthropic, and compatible models, runs `#[tool]` functions and
