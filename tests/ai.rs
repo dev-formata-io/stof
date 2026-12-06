@@ -140,7 +140,7 @@ mod built_in {
 /// sent in small pieces so the stream is split anywhere, as a real one is.
 mod over_http {
     use std::{collections::HashMap, io::{BufRead, BufReader, Read, Write}, net::TcpListener, sync::{Arc, Mutex}, time::Duration};
-    use stof::{model::Graph, runtime::{Runtime, Val}};
+    use stof::{model::{Graph, Profile}, runtime::{Runtime, Val}};
     use super::package;
 
     /// A request the server got.
@@ -160,7 +160,7 @@ mod over_http {
     }
     impl Reply {
         fn fixture(status: u16, name: &str) -> Self {
-            let content_type = if name.ends_with(".sse") { "text/event-stream" } else { "application/json" };
+            let content_type = if name.ends_with(".sse") { "text/event-stream" } else if name.ends_with(".eventstream") { "application/vnd.amazon.eventstream" } else { "application/json" };
             let body = std::fs::read(format!("official/ai/tests/fixtures/{name}")).expect("a fixture");
             Self { status, content_type, body, headers: "" }
         }
@@ -224,13 +224,23 @@ mod over_http {
         graph.http_secret("openai", "sk-test-4c2e", ["127.0.0.1"]);
         graph.http_secret("anthropic", "sk-ant-test-91f0", ["127.0.0.1"]);
         graph.http_secret("mcp", "mcp-token-7d1", ["127.0.0.1"]);
+        graph.http_secret("aws", "AKID:secret-key", ["127.0.0.1"]);
+        graph.http_secret("bedrock", "brk-123", ["127.0.0.1"]);
+        graph.http_secret("google", "goog-key-5", ["127.0.0.1"]);
+        graph.http_secret("gcp", "ya29.token", ["127.0.0.1"]);
+        graph.http_secret("azure", "az-key-7", ["127.0.0.1"]);
         graph.parse_stof_src(&format!(r#"
             Ai ai: {{}}
             McpServer orders: {{ url: 'http://{address}/mcp', key: 'mcp' }}
             #[init] fn providers() {{
                 self.ai.provider('openai', {{'url': 'http://{address}/v1', 'key': 'openai'}});
-                self.ai.provider('anthropic', {{'adapter': 'anthropic', 'url': 'http://{address}', 'key': 'anthropic'}});
+                self.ai.provider('anthropic', {{'adapter': 'anthropic', 'url': 'http://{address}', 'key': 'anthropic', 'count': 'api'}}); // counts with the endpoint (the default counts locally)
                 self.ai.provider('oai', {{'adapter': 'openai', 'url': 'http://{address}/v1', 'key': 'openai'}});
+                self.ai.provider('bedrock', {{'adapter': 'bedrock', 'url': 'http://{address}', 'key': 'aws', 'region': 'us-west-2'}});
+                self.ai.provider('bedrock_key', {{'adapter': 'bedrock', 'url': 'http://{address}', 'key': 'bedrock', 'auth': 'bearer'}});
+                self.ai.provider('google', {{'adapter': 'gemini', 'url': 'http://{address}/v1beta', 'key': 'google'}});
+                self.ai.provider('vertex', {{'adapter': 'vertex', 'url': 'http://{address}/v1/projects/acme/locations/global/publishers/anthropic', 'key': 'gcp'}});
+                self.ai.provider('azure', {{'adapter': 'azure', 'url': 'http://{address}/openai/v1', 'key': 'azure'}});
             }}
 
             watcher: {{
@@ -290,6 +300,38 @@ mod over_http {
             fn count(model: str) -> int {{
                 using request = new {{ model, system: 'Be brief.', messages: [new {{ role: 'user', content: 'hi' }}] }};
                 await self.ai.count(request, self.kit)
+            }}
+
+            fn said(model: str, streamed: bool) -> str {{
+                using request = new {{ model, retries: 0, messages: [new {{ role: 'user', content: 'Where is my refund?' }}], meta: {{'pieces': []}} }};
+                const response = await self.ai.chat(request, streamed ? self.watcher : null);
+                `${{response.text}}|${{response.stop}}|${{response.usage.get('input')}}|${{response.tool_calls.len()}}`
+            }}
+
+            fn converse(model: str, streamed: bool) -> str {{
+                using request = new {{ model, retries: 0, messages: [new {{ role: 'user', content: 'Order 1042?' }}], meta: {{'pieces': []}} }};
+                try {{
+                    const response = await self.ai.chat(request, streamed ? self.watcher : null);
+                    `${{response.text}}|${{response.stop}}|${{response.tool_calls[0].name}}|${{response.tool_calls[0].args.get('id')}}|${{response.usage.get('input')}}`
+                }} catch (error) {{
+                    error.get('kind')
+                }}
+            }}
+
+            capped: {{
+                #[ai-before] fn cap(ctx: obj) {{ ctx.request.max_tokens = 10; }}
+            }}
+
+            fn forwarded(body: str, capped: bool) -> str {{
+                const answer = await self.ai.forward('anthropic', body, capped ? self.capped : null);
+                if (answer.get('stream') == null) return answer.get('body');
+                let text = '';
+                let chunk = await self.ai.forward_next(answer.get('stream'));
+                while (chunk != null) {{
+                    text += chunk;
+                    chunk = await self.ai.forward_next(answer.get('stream'));
+                }}
+                text
             }}
 
             fn mcp_agent(model: str) -> str {{
@@ -410,6 +452,150 @@ mod over_http {
         assert!(request.body.contains(r#""stream":true"#), "{}", request.body);
         assert!(request.body.contains(r#""max_tokens":4096"#), "{}", request.body);
         assert!(!request.body.contains("sk-ant"), "the key is only in the header");
+    }
+
+    #[test]
+    /// Bedrock's Converse API: requests signed with AWS Signature Version 4 (the host's key, which the document never
+    /// reads), whole answers, streamed answers as AWS event stream messages, and a stream's exception.
+    fn bedrock_signed_and_streamed() {
+        let (address, requests) = serve(vec![Reply::fixture(200, "bedrock/tools.json"), Reply::fixture(200, "bedrock/tools.eventstream"), Reply::fixture(200, "bedrock/throttled.eventstream")]);
+        let mut graph = document(&address);
+        let model = Val::from("bedrock/anthropic.claude-v1:0");
+        assert_eq!(Runtime::call(&mut graph, "converse", vec![model.clone(), Val::from(false)]).unwrap(), Val::from("Looking it up.|tool_use|lookup_order|1042|388"));
+        assert_eq!(Runtime::call(&mut graph, "converse", vec![model.clone(), Val::from(true)]).unwrap(), Val::from("Your refund for order 1042 is on its way.|tool_use|lookup_order|1042|120"));
+        assert_eq!(Runtime::call(&mut graph, "converse", vec![model, Val::from(true)]).unwrap(), Val::from("rate_limit"));
+
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests[0].path, "/model/anthropic.claude-v1%3A0/converse");
+        assert_eq!(requests[1].path, "/model/anthropic.claude-v1%3A0/converse-stream");
+        assert!(requests[0].body.contains(r#""messages":[{"content":[{"text":"Order 1042?"}],"role":"user"}]"#), "{}", requests[0].body);
+        for request in &requests {
+            // the signature a server would check: the same request, signed again here
+            let date = request.headers.get("x-amz-date").expect("signed");
+            let sign = stof::model::http::sign::AwsSign { key: "AKID:secret-key", region: "us-west-2", service: "bedrock" };
+            let expected = stof::model::http::sign::aws_sigv4("POST", &format!("http://{address}{}", request.path), request.body.as_bytes(), &sign, date).unwrap();
+            assert_eq!(request.headers.get("authorization"), Some(&expected.last().unwrap().1));
+            assert!(!request.body.contains("secret-key") && !request.headers.values().any(|value| value.contains("secret-key")), "the key itself never goes");
+        }
+    }
+
+    #[test]
+    /// A Bedrock API key goes as a bearer token, not signed.
+    fn bedrock_api_keys() {
+        let (address, requests) = serve(vec![Reply::fixture(200, "bedrock/tools.json")]);
+        let mut graph = document(&address);
+        assert_eq!(Runtime::call(&mut graph, "converse", vec![Val::from("bedrock_key/amazon.nova-pro-v1:0"), Val::from(false)]).unwrap(), Val::from("Looking it up.|tool_use|lookup_order|1042|388"));
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests[0].headers.get("authorization").map(String::as_str), Some("Bearer brk-123"));
+        assert!(requests[0].headers.get("x-amz-date").is_none());
+    }
+
+    #[test]
+    /// Gemini on AI Studio (its key header), whole and streamed, and the thought signature on a function call.
+    fn gemini_whole_and_streamed() {
+        let (address, requests) = serve(vec![Reply::fixture(200, "gemini/tools.json"), Reply::fixture(200, "gemini/text.sse")]);
+        let mut graph = document(&address);
+        assert_eq!(Runtime::call(&mut graph, "said", vec![Val::from("google/gemini-2.5-flash"), Val::from(false)]).unwrap(), Val::from("Looking it up.|tool_use|320|1"));
+        assert_eq!(Runtime::call(&mut graph, "said", vec![Val::from("google/gemini-2.5-flash"), Val::from(true)]).unwrap(), Val::from("Your refund for order 1042 is on its way.|end|156|0"));
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests[0].path, "/v1beta/models/gemini-2.5-flash:generateContent");
+        assert_eq!(requests[1].path, "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
+        assert_eq!(requests[0].headers.get("x-goog-api-key").map(String::as_str), Some("goog-key-5"));
+        assert!(requests[0].headers.get("authorization").is_none());
+    }
+
+    #[test]
+    /// Claude on Vertex AI: the Messages API at the project's rawPredict, with a bearer token and Vertex's version.
+    fn vertex_claude() {
+        let (address, requests) = serve(vec![Reply::fixture(200, "anthropic/text.sse")]);
+        let mut graph = document(&address);
+        assert_eq!(Runtime::call(&mut graph, "said", vec![Val::from("vertex/claude-sonnet-5-5"), Val::from(true)]).unwrap(), Val::from("Your refund for order 1042 is on its way.|end|156|0"));
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests[0].path, "/v1/projects/acme/locations/global/publishers/anthropic/models/claude-sonnet-5-5:streamRawPredict");
+        assert_eq!(requests[0].headers.get("authorization").map(String::as_str), Some("Bearer ya29.token"));
+        assert!(requests[0].headers.get("x-api-key").is_none() && requests[0].headers.get("anthropic-version").is_none());
+        assert!(requests[0].body.contains(r#""anthropic_version":"vertex-2023-10-16""#) && !requests[0].body.contains(r#""model""#), "{}", requests[0].body);
+    }
+
+    #[test]
+    /// Azure OpenAI: Chat Completions at the resource's v1 API, with the key as api-key.
+    fn azure_openai() {
+        let (address, requests) = serve(vec![Reply::fixture(200, "openai_chat/text.sse")]);
+        let mut graph = document(&address);
+        let said = Runtime::call(&mut graph, "said", vec![Val::from("azure/gpt-4o-prod"), Val::from(true)]).unwrap();
+        assert!(matches!(&said, Val::Str(text) if text.starts_with("Your refund")), "{said:?}");
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests[0].path, "/openai/v1/chat/completions");
+        assert_eq!(requests[0].headers.get("api-key").map(String::as_str), Some("az-key-7"));
+        assert!(requests[0].headers.get("authorization").is_none());
+        assert!(requests[0].body.contains(r#""model":"gpt-4o-prod""#), "{}", requests[0].body);
+    }
+
+    const FORWARDED: &str = r#"{"model":"claude-sonnet-5-5","max_tokens":1024,"messages":[{"role":"user","content":"Order 1042?"}],"x_new_field":{"a":1}}"#;
+
+    #[test]
+    /// A forwarded request the hooks didn't change goes out as it came (with the model), and the provider's answer
+    /// comes back as it is: what the app's SDK would have sent and received, fields no adapter knows included.
+    fn forward_passes_through() {
+        let (address, requests) = serve(vec![Reply::fixture(200, "anthropic/tools.json"), Reply::fixture(200, "anthropic/text.sse")]);
+        let mut graph = document(&address);
+        let answer = Runtime::call(&mut graph, "forwarded", vec![Val::from(FORWARDED), Val::from(false)]).unwrap();
+        assert_eq!(answer, Val::from(std::fs::read_to_string("official/ai/tests/fixtures/anthropic/tools.json").unwrap().as_str()), "the provider's own bytes");
+        let streamed = FORWARDED.replace(r#""max_tokens":1024,"#, r#""max_tokens":1024,"stream":true,"#);
+        let answer = Runtime::call(&mut graph, "forwarded", vec![Val::from(streamed.as_str()), Val::from(false)]).unwrap();
+        let Val::Str(text) = answer else { panic!("text") };
+        assert!(text.contains("event: ping\n"), "every event the provider sent, as it sent it: {text}");
+        let requests = requests.lock().unwrap().clone();
+        assert!(requests[0].body.contains(r#""content":"Order 1042?""#) && requests[0].body.contains(r#""x_new_field":{"a":1}"#), "{}", requests[0].body);
+        assert!(requests[1].body.contains(r#""stream":true"#), "{}", requests[1].body);
+    }
+
+    #[test]
+    /// A host forwards a streamed request one call at a time (`ai.forward`, then `ai.forward_next` until null), as a
+    /// router writes the answer to its response: a call that returns leaves its streams open for the next. A call
+    /// that fails closes the streams it opened.
+    fn forward_streams_across_host_calls() {
+        let (address, _) = serve(vec![Reply::fixture(200, "anthropic/text.sse"), Reply::fixture(200, "anthropic/text.sse")]);
+        let mut graph = document(&address);
+        let streamed = FORWARDED.replace(r#""max_tokens":1024,"#, r#""max_tokens":1024,"stream":true,"#);
+        let answer = Runtime::call(&mut graph, "ai.forward", vec![Val::from("anthropic"), Val::from(streamed.as_str()), Val::Null, Val::from("anthropic")]).unwrap();
+        let Val::Map(answer) = answer else { panic!("a map") };
+        let stream = answer.iter().find(|(key, _)| key.read().to_string() == "stream").map(|(_, val)| val.read().clone()).expect("a stream");
+        let mut text = String::new();
+        loop {
+            match Runtime::call(&mut graph, "ai.forward_next", vec![stream.clone()]).unwrap() {
+                Val::Null => break,
+                Val::Str(chunk) => text.push_str(&chunk),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(text.starts_with("event: message_start\n") && text.contains("event: message_stop\n"), "{text}");
+
+        graph.parse_stof_src(&format!(r#"
+            kept: null
+            async fn opens() {{ self.kept = await Http::stream('http://{address}/v1/messages'); }}
+            async fn opens_then_fails() {{ self.kept = await Http::stream('http://{address}/v1/messages'); throw('failed'); }}
+            async fn read_kept() -> unknown {{ await Http::next(self.kept) }}
+        "#), None, Profile::default()).unwrap();
+        Runtime::call(&mut graph, "opens", vec![]).unwrap();
+        assert!(matches!(Runtime::call(&mut graph, "read_kept", vec![]).unwrap(), Val::Blob(_)), "still open in the next call");
+        assert!(Runtime::call(&mut graph, "opens_then_fails", vec![]).is_err());
+        assert_eq!(Runtime::call(&mut graph, "read_kept", vec![]).unwrap(), Val::Null, "closed with the call that failed");
+    }
+
+    #[test]
+    /// A forwarded request a hook changed is sent as the adapter writes it, and answered in the format it came in.
+    fn forward_translates_what_hooks_change() {
+        let (address, requests) = serve(vec![Reply::fixture(200, "anthropic/tools.json")]);
+        let mut graph = document(&address);
+        let answer = Runtime::call(&mut graph, "forwarded", vec![Val::from(FORWARDED), Val::from(true)]).unwrap();
+        let fixture = std::fs::read_to_string("official/ai/tests/fixtures/anthropic/tools.json").unwrap();
+        assert_ne!(answer, Val::from(fixture.as_str()), "written by the adapter, not passed through");
+        let Val::Str(text) = answer else { panic!("text") };
+        assert!(text.contains(r#""type":"message""#) && text.contains(r#""stop_reason":"tool_use""#), "{text}");
+        let requests = requests.lock().unwrap().clone();
+        assert!(requests[0].body.contains(r#""max_tokens":10"#), "the hook's change: {}", requests[0].body);
+        assert!(requests[0].body.contains(r#""x_new_field":{"a":1}"#), "unmapped fields still go: {}", requests[0].body);
     }
 
     #[test]

@@ -325,7 +325,7 @@ export interface StofProcOptions {
  * Stof document.
  */
 export class StofDoc {
-    static readonly VERSION = '0.14.1';
+    static readonly VERSION = '0.14.2';
     private static initialized?: Promise<unknown>;
     /** The engine's WebAssembly memory, once initialized (crashedError looks at how full it is). */
     private static memory?: WebAssembly.Memory;
@@ -411,9 +411,12 @@ export class StofDoc {
      * a time), and every 20 ms a step yields to the event loop so host promises and timers run. A library function
      * can call back into this document with the async methods (await doc.call(..)): those run between steps.
      * Each step is a synchronous call into the engine, so a trap fails this call (guardStof) instead of escaping.
+     * A call that returns leaves the streams it opened open for later calls (Ex. ai.forward, then ai.forward_next
+     * with doc.iterate); those of a call that failed or was stopped (`stopped`) close with it.
      */
-    private async drive<T>(task: StofTask, finish: (task: StofTask) => T): Promise<T> {
+    private async drive<T>(task: StofTask, finish: (task: StofTask) => T, stopped: () => boolean = () => false): Promise<T> {
         const owner = ++StofDoc.callCount;
+        let returned = false;
         try {
             for (;;) {
                 try {
@@ -433,10 +436,17 @@ export class StofDoc {
                 if (status === 0) break;
                 if (status === 2) await yieldToEventLoop();
             }
-            return finish(task);
+            const result = finish(task);
+            returned = !stopped();
+            return result;
         } finally {
-            this.streams.closeOwned(owner); // a call's streams close when it's over
-            this.aiHost?.closeOwned(owner); // and so do its AI providers' calls
+            if (returned) {
+                this.streams.release(owner); // the document's now, for later calls to read
+                this.aiHost?.release(owner); // and its AI providers' calls
+            } else {
+                this.streams.closeOwned(owner); // a call that failed or was stopped: its streams close with it
+                this.aiHost?.closeOwned(owner); // and so do its AI providers' calls
+            }
             try { task.free(); } catch { /* already gone with a crashed engine */ }
         }
     }
@@ -551,10 +561,10 @@ export class StofDoc {
             keys: (name: string) => this.keys.get(name),
         };
         const hostFetch = (...args: unknown[]) => (stofFetch as Function)(network, ...args);
-        this.addLib('Http', 'fetch', hostFetch, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max'], true);
+        this.addLib('Http', 'fetch', hostFetch, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max', 'sign'], true);
         // the call opening a stream is the one whose step is running now (this runs before any await)
         const hostStream = (...args: unknown[]) => (stofStream as Function)(network, this.streams, this.activeCall, ...args);
-        this.addLib('Http', 'stream', hostStream, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max', 'idle'], true);
+        this.addLib('Http', 'stream', hostStream, true, ['url', 'method', 'body', 'headers', 'timeout', 'query', 'bearer', 'max', 'idle', 'sign'], true);
         this.addLib('Http', 'next', (response: unknown, mode: string | null = null) => stofNext(this.streams, response, mode), true, ['response', 'mode'], true);
         this.addLib('Http', 'close', (response: unknown) => { const id = streamId(response); return id !== null && this.streams.close(id); }, false, ['response'], true);
     }
@@ -840,6 +850,30 @@ export class StofDoc {
 
 
     /**
+     * Call a Stof function again and again, giving each value it returns as it comes, until it returns null: a call's
+     * output as it arrives (Ex. `ai.forward_next`, server-sent event text to write as it is). Stopping early (a
+     * `break`, a `return`, or an error) calls `options.close` with the same arguments, when given, so what the call
+     * holds is freed (Ex. 'ai.forward_close').
+     * Ex. for await (const chunk of doc.iterate('ai.forward_next', [call], { close: 'ai.forward_close' })) res.write(chunk);
+     */
+    async *iterate(path: string, args: unknown[] = [], options: { close?: string } = {}): AsyncGenerator<unknown, void, undefined> {
+        let done = false;
+        try {
+            while (true) {
+                const value = await this.call(path, ...args);
+                if (value === null || value === undefined) {
+                    done = true;
+                    return;
+                }
+                yield value;
+            }
+        } finally {
+            if (!done && options.close) await this.call(options.close, ...args);
+        }
+    }
+
+
+    /**
      * Call a Stof function by path/name as a process you can stop: gives its `id` right away and its `result` (a
      * promise). `doc.exit(id)` stops it; its result is then undefined. For long-running calls (Ex. an agent's loop),
      * so it takes its own time limit (`options.timeout`) in place of the document's max execution time.
@@ -858,7 +892,8 @@ export class StofDoc {
      */
     exit(id: string): boolean {
         if (!this.pendingCalls.has(id)) return false;
-        if (!this.stof.exit(id)) this.pendingCalls.set(id, true); // not started yet: stopped as it starts
+        this.pendingCalls.set(id, true); // stopped (not started yet: stopped as it starts)
+        this.stof.exit(id);
         return true;
     }
 
@@ -872,7 +907,7 @@ export class StofDoc {
                 await Promise.resolve();
                 const task = start(id);
                 if (this.pendingCalls.get(id)) this.stof.exit(id);
-                return await this.drive(task, (task) => this.stof.result(task));
+                return await this.drive(task, (task) => this.stof.result(task), () => this.pendingCalls.get(id) === true);
             } finally {
                 this.pendingCalls.delete(id);
             }

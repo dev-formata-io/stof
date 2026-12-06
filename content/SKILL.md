@@ -359,7 +359,7 @@ import './config.yaml';                    // the file extension picks the forma
 
 Formats: `stof`, `json`, `yaml`, `toml`, `urlencoded`, `text`, `md`, `html` and `xml` (xml import is in the CLI,
 Python, and JavaScript; the `xml` feature in Rust), `bstf` (binary Stof: the whole document including functions),
-and with features `pdf`, `docx`, and image formats. `@pkg/name` imports a package from `stof/pkg/name` under the
+`bstz` (bstf compressed, about a tenth the size; `parse` reads either under either name), and with features `pdf`, `docx`, and image formats. `@pkg/name` imports a package from `stof/pkg/name` under the
 working directory.
 
 ```stof
@@ -588,8 +588,10 @@ Calling it again adds hosts; `graph.disallow_http_hosts([...])` (Rust), `doc.dis
 isn't read; the response map has `error` instead of a status.
 `await Http::stream(url, ..., idle = 30s)` returns at the status and headers (no `bytes`); read the body with
 `await Http::next(resp)` (a blob) or `await Http::next(resp, 'sse')` (a map: `event`, `data`, `id`), null at the end;
-`Http::close(resp)` stops it. A stream closes once the call that opened it is over. Read maps with `resp['ok']`, not
-`resp.ok`. `await` binds to the value after it, like `typeof`: `await Http::next(resp) == null` compares the result.
+`Http::close(resp)` stops it. A stream stays open until it's read to the end or closed, even after the call that
+opened it returns (a later call can read it); a call that fails or is stopped closes its own. Read maps with
+`resp['ok']`, not `resp.ok`. `sign = {'aws': Http::secret('aws'), 'region': .., 'service': ..}` signs a request (AWS
+Signature Version 4) with a host key the code never sees. `await` binds to the value after it, like `typeof`: `await Http::next(resp) == null` compares the result.
 Keys a document uses but can't read: the host gives `secret(name, key, hosts)` (`graph.http_secret`, `doc.secret`),
 and code puts `Http::secret(name)` in a header or `bearer`; the key goes only to its hosts (anything else fails).
 Stopping a call from the host: `const p = doc.procCall(path, [args])` then `doc.exit(p.id)`, `await p.result` (JS), `doc.call(.., id='run-1')` then
@@ -786,7 +788,14 @@ fn main() {
 ```
 
 - Adapters: `openai_chat` (default; Chat Completions and compatible servers), `openai` (Responses API), `anthropic`,
-  `host` (the host makes the call: `doc.aiProvider` / `doc.ai_provider`), `mock` (a `script` of replies).
+  `gemini` (AI Studio or Vertex AI), `bedrock` (Converse, signed), `vertex` (Claude on Vertex AI), `azure` (Azure
+  OpenAI), `host` (the host makes the call: `doc.aiProvider` / `doc.ai_provider`), `mock` (a `script` of replies).
+- `count(request)` counts input tokens locally (exact with a loaded `vocabulary(name, blob)`, estimated otherwise;
+  images by their model's rule). `forward(format, body, handlers, provider, meta)` takes a request in a provider's
+  own format (Ex. from its SDK), runs it with the hooks, and answers in that format: `body`, or `stream` read with
+  `forward_next(stream)` until null. From a host, one call at a time:
+  `doc.iterate('ai.forward_next', [stream], { close: 'ai.forward_close' })` (JS; `close=` in Python).
+  `forward_count` answers a token counting request.
 - `chat(request, handlers)` gives a response (`text`, `message`, `tool_calls`, `stop`, `usage`); `stream` + `next`
   read events; `agent` loops over tool calls until `stop` is `'end'` or a limit (`limits: {turns, tool_calls, time}`).
 - Hooks on handler objects: `#[ai-before]`, `#[ai-after]`, `#[ai-error]` (before is always paired with after or
@@ -833,4 +842,5 @@ Read `references/libs/<file>` for full signatures and examples.
 | fs | `fs.md` | File system (`system` feature; hosts can remove it) |
 | Key | `Key.md` | Keys and signatures: `generate`, `public`, `sign`, `verify` (see Trust) |
 | Age | `Age.md` | Encryption to a recipient or passphrase (`age_encrypt` feature; in the JS build) |
+| Bpe | `Bpe.md` | Token counts: `from_blob` (a tiktoken vocabulary), `count`, `encode`, `decode`, and `estimate` with no vocabulary (`bpe` feature; in the JS, Python, and CLI builds) |
 | Image, Pdf | `Image.md` `Pdf.md` | Images, PDFs (features) |

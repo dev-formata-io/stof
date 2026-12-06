@@ -16,8 +16,10 @@
 
 //! Streamed response bodies (`Http::stream`, `Http::next`, `Http::close`).
 //!
-//! A stream belongs to its graph (one document can't read another's) and to the host call that opened it: any
-//! process in that call can read it, and once the call is over it's closed (see `HttpStreams::prune`). Natively the
+//! A stream belongs to its graph (one document can't read another's), and any process can read it. It stays open
+//! until it's read to its end, closed, or the document goes away, or until the host call that opened it fails or is
+//! stopped (see `HttpStreams::prune` and `HttpStreams::release`): a call that returns leaves its streams for later
+//! calls to read (Ex. `ai.forward` opens a stream that `ai.forward_next` reads, one host call at a time). Natively the
 //! body is read by a background task into a bounded channel, so a slow reader slows the download instead of filling
 //! memory; without a tokio runtime, `next` reads from the connection itself.
 
@@ -73,18 +75,28 @@ impl HttpStreams {
         self.streams.len()
     }
 
-    /// Close the streams whose host call is over.
+    /// Close the streams whose host call failed or was stopped (it's over, and didn't release them).
     pub fn prune(&mut self) {
         if self.streams.is_empty() { return; }
-        self.streams.retain(|_, stream| stream.alive.upgrade().is_some());
+        self.streams.retain(|_, stream| stream.alive.as_ref().is_none_or(|alive| alive.upgrade().is_some()));
+    }
+
+    /// A host call returned: the streams it opened are the document's now, open for later calls to read.
+    pub fn release(&mut self, call: &Arc<()>) {
+        for stream in self.streams.values_mut() {
+            if stream.alive.as_ref().is_some_and(|alive| std::ptr::eq(alive.as_ptr(), Arc::as_ptr(call))) {
+                stream.alive = None;
+            }
+        }
     }
 }
 
 
 /// One streamed response body.
 pub struct HttpStream {
-    /// The host call that opened it (its runtime's token): closed once that's gone.
-    pub alive: Weak<()>,
+    /// The host call that opened it (its runtime's token): closed if that's gone without releasing it. None once
+    /// it's the document's.
+    pub alive: Option<Weak<()>>,
     pub source: Source,
     /// Bytes read but not given out yet.
     pub buffer: BytesMut,
@@ -95,7 +107,7 @@ pub struct HttpStream {
 }
 impl HttpStream {
     pub fn new(alive: Weak<()>, source: Source) -> Self {
-        Self { alive, source, buffer: BytesMut::new(), sse: SseState::default(), ended: false }
+        Self { alive: Some(alive), source, buffer: BytesMut::new(), sse: SseState::default(), ended: false }
     }
 }
 

@@ -149,6 +149,18 @@ impl Default for Runtime {
     }
 }
 impl Runtime {
+    /// A call that returned (its process is done, and it wasn't stopped) leaves the streams it opened open, for
+    /// later calls to read (Ex. `ai.forward`, then `ai.forward_next`). Those of a call that failed or was stopped
+    /// close with it.
+    fn release_streams(&self, graph: &mut Graph, pid: &SId) {
+        #[cfg(feature = "http")]
+        if self.done.contains_key(pid) && !self.stop.as_ref().is_some_and(|stop| stop.stopped()) {
+            graph.http_streams.release(&self.alive);
+        }
+        #[cfg(not(feature = "http"))]
+        let _ = (graph, pid);
+    }
+
     #[inline]
     /// Push a process to this runtime.
     pub fn push_running_proc(&mut self, mut proc: Process, graph: &mut Graph) -> SId {
@@ -1505,6 +1517,7 @@ impl Runtime {
         
         runtime.push_running_proc(proc, graph);
         runtime.run_to_complete(graph);
+        runtime.release_streams(graph, &pid);
 
         if let Some(proc) = runtime.done.remove(&pid) {
             if let Some(res) = proc.result {
@@ -1544,6 +1557,7 @@ impl Runtime {
                 last_yield = web_time::Instant::now();
             }
         }
+        runtime.release_streams(graph, &pid);
 
         if let Some(proc) = runtime.done.remove(&pid) {
             if let Some(res) = proc.result {
@@ -1978,6 +1992,28 @@ mod stop_tests {
         graph.quiet = true;
         let report = Runtime::test(&mut graph, None, false).unwrap();
         assert!(report.contains("in the awaited call:") && report.contains("root.inner"), "{report}");
+    }
+
+    #[test]
+    /// Busy loops in processes running side by side (tests, or async blocks) still hit the time limit: with several
+    /// running, a process's turn is shorter than the interval between clock reads.
+    fn busy_loops_side_by_side_stop() {
+        let mut graph = Graph::default();
+        let src = r#"
+            fn spin() { let i = 0; while (true) { i += 1; } }
+            #[test] fn first() { self.spin(); }
+            #[test] fn second() { self.spin(); }
+            #[test] fn third() { self.spin(); }
+            fn both() { const a = async self.spin(); const b = async self.spin(); await a; await b; }
+        "#;
+        graph.parse_stof_src(src, None, Profile::test()).unwrap();
+        graph.quiet = true;
+        graph.max_execution_time = Some(Duration::from_millis(100));
+
+        let started = web_time::Instant::now();
+        assert!(graph.test(None, true).is_err());
+        assert!(Runtime::call(&mut graph, "both", vec![]).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]

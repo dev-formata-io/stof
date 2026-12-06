@@ -120,9 +120,10 @@ Ai ValuesTests: {
     #[test]
     fn estimates_and_counts() {
         using request = new { model: 'values-count/m', system: 'abcd', messages: [new { role: 'user', content: 'efghijkl' }] };
-        assert_eq(<Ai>.estimate(request), 3, '12 characters is 3 tokens');
+        const estimate = lib('Bpe') ? 2 : 3; // Bpe.estimate: two short words; without it, 12 characters is 3 tokens
+        assert_eq(<Ai>.estimate(request), estimate);
         self.provider('values-count', {'adapter': 'mock'});
-        assert_eq(await self.count(request), 3, 'an adapter without count estimates');
+        assert_eq(await self.count(request), estimate, 'an adapter without count estimates');
         const counting = new CountingAdapter {} on self;
         self.provider('values-counted', {'adapter': counting});
         request.model = 'values-counted/m';

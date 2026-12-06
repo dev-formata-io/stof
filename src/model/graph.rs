@@ -544,6 +544,10 @@ impl Graph {
         // Age lib
         #[cfg(feature = "age_encrypt")]
         insert_age_encrypt_library(self);
+
+        // Bpe lib
+        #[cfg(feature = "bpe")]
+        crate::model::bpe::insert_bpe_library(self);
     }
 
     #[cfg(feature = "system")]

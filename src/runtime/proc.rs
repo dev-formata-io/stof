@@ -68,6 +68,9 @@ pub struct ProcEnv {
     pub pid: SId,
     pub start_time: Option<web_time::Instant>,
     pub max_execution_time: Option<web_time::Duration>,
+    /// Instructions run since the clock was last read (for the time limit, the host's stop, and the time slice). Kept
+    /// across turns: with several processes, a turn is shorter than the interval between reads.
+    pub since_clock_check: u32,
     /// Heap growth allowed for this process (from the graph's `max_memory`), and how much its finished steps
     /// have grown the heap so far (see `runtime::memory`).
     pub max_memory: Option<usize>,
@@ -129,6 +132,7 @@ impl ProcEnv {
             pid,
             start_time: self.start_time.clone(),
             max_execution_time: self.max_execution_time.clone(),
+            since_clock_check: 0,
             max_memory: self.max_memory,
             memory_used: self.memory_used,
             self_stack: self.self_stack.clone(),
@@ -162,6 +166,7 @@ impl Default for ProcEnv {
             pid: Default::default(),
             start_time: None,
             max_execution_time: Some(DEFAULT_MAX_EXECUTION_TIME),
+            since_clock_check: 0,
             max_memory: Some(crate::runtime::memory::DEFAULT_MAX_MEMORY),
             memory_used: 0,
             self_stack: Default::default(),

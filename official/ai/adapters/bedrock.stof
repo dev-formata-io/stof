@@ -1,0 +1,313 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+#[type]
+#[extends('AiAdapter')]
+/**
+ * Amazon Bedrock's Converse API: one format for every model on Bedrock (Claude, Llama, Nova, Mistral, ...). Its name
+ * in `<Ai>.adapters` is 'bedrock'.
+ *
+ * Provider config it reads: `region` ('us-east-1' by default), `url` (default
+ * https://bedrock-runtime.{region}.amazonaws.com), `key` (a key's name: requests are signed with AWS Signature
+ * Version 4, so the host's key is 'access key id:secret access key', and ':session token' for temporary
+ * credentials), `auth` ('bearer' for a Bedrock API key, sent as a bearer token instead), `headers`, and `options`
+ * (fields added to every body, Ex. `{'additionalModelRequestFields': {...}}`). Models are Bedrock's ids, Ex.
+ * 'bedrock/anthropic.claude-sonnet-5-5-v1:0' or an inference profile.
+ */
+BedrockAdapter: {
+    /*****************************************************************************
+     * Requests.
+     *****************************************************************************/
+
+    /**
+     * The HTTP request for a call: Converse (or ConverseStream, read as AWS event stream messages), signed.
+     */
+    fn request(ctx: obj, stream: bool) -> map {
+        const req = ctx.request;
+        const provider = ctx.provider;
+        const (system, messages) = self.messages(req);
+        const body = {'messages': messages};
+        if (system.len() > 0) body.insert('system', system);
+        const config = map();
+        if (req.max_tokens != null) config.insert('maxTokens', req.max_tokens);
+        if (req.temperature != null) config.insert('temperature', req.temperature);
+        if (req.top_p != null) config.insert('topP', req.top_p);
+        if (req.stop != null) config.insert('stopSequences', typeof req.stop == 'str' ? [req.stop] : req.stop);
+        if (config.len() > 0) body.insert('inferenceConfig', config);
+        if (req.tools.len() > 0) {
+            const tools = [];
+            for (const tool in req.tools) {
+                tools.push_back({'toolSpec': {'name': tool.get('name'), 'description': tool.get('description') ?? '', 'inputSchema': {'json': tool.get('schema') ?? {'type': 'object', 'properties': map()}}}});
+            }
+            const tool_config = {'tools': tools};
+            const choice = req.tool_choice;
+            if (choice == 'required' || choice == 'any') tool_config.insert('toolChoice', {'any': map()});
+            else if (choice != null && choice != 'auto' && choice != 'none') tool_config.insert('toolChoice', {'tool': {'name': choice}});
+            if (choice != 'none') body.insert('toolConfig', tool_config); // Converse has no 'none': no tools then
+        }
+        for (const (key, value) in <Ai>.plain_fields(provider.get('options'))) body.insert(key, value);
+        for (const (key, value) in req.options) body.insert(key, value);
+
+        const region = provider.get('region') ?? 'us-east-1';
+        let url = provider.get('url') ?? `https://bedrock-runtime.${region}.amazonaws.com`;
+        if (url.ends_with('/')) url = url.substring(0, url.len() - 1);
+        const model = ctx.model.replace('%', '%25').replace(':', '%3A').replace('/', '%2F'); // ids and ARNs, as one path part
+        const headers = {'content-type': 'application/json'};
+        if (stream) headers.insert('accept', 'application/vnd.amazon.eventstream');
+        for (const (name, value) in <Ai>.plain_fields(provider.get('headers'))) headers.insert(name, value);
+        const key = provider.get('key');
+        const bearer = provider.get('auth') == 'bearer' && key != null;
+        {
+            'url': `${url}/model/${model}/${stream ? 'converse-stream' : 'converse'}`,
+            'method': 'post',
+            'headers': headers,
+            'body': <Ai>.json(body),
+            'bearer': bearer ? Http::secret(key) : null,
+            'sign': key != null && !bearer ? {'aws': Http::secret(key), 'region': region, 'service': 'bedrock'} : null,
+            'stream': 'aws',
+        }
+    }
+
+    /**
+     * The system prompt as system blocks, and the messages as Converse messages: tool results in the user's turn,
+     * and consecutive turns of one role as one turn.
+     */
+    fn messages(req: obj) -> (list, list) {
+        const system = [];
+        if (req.system != null && <Ai>.text_of(req.system) != '') system.push_back({'text': <Ai>.text_of(req.system)});
+        const out = [];
+        for (const message in req.messages) {
+            const role = message.get('role');
+            if (role == 'system') {
+                system.push_back({'text': <Ai>.text_of(message.get('content'))});
+                continue;
+            }
+            const blocks = self.blocks(message.get('content'));
+            if (blocks.len() < 1) continue;
+            const turn = role == 'assistant' ? 'assistant' : 'user';
+            if (out.len() > 0 && out.back().get('role') == turn) {
+                for (const block in blocks) out.back().get('content').push_back(block);
+            } else {
+                out.push_back({'role': turn, 'content': blocks});
+            }
+        }
+        (system, out)
+    }
+
+    /**
+     * A message's content as Converse content blocks. Images go as their bytes (Converse takes no image URLs).
+     */
+    fn blocks(content: unknown) -> list {
+        if (content == null) return [];
+        if (typeof content != 'list') {
+            const text = <Ai>.text_of(content);
+            return text == '' ? [] : [{'text': text}];
+        }
+        const out = [];
+        for (const part in content) {
+            const type = typeof part == 'str' ? 'text' : part.get('type');
+            if (type == 'text') {
+                const text = typeof part == 'str' ? part : part.get('text');
+                if (text != null && text != '') out.push_back({'text': text});
+            } else if (type == 'image' && part.get('data') != null) {
+                const media = part.get('media') ?? 'image/png';
+                out.push_back({'image': {'format': media.replace('image/', '').replace('jpg', 'jpeg'), 'source': {'bytes': part.get('data')}}});
+            } else if (type == 'tool_call') {
+                out.push_back({'toolUse': {'toolUseId': part.get('id'), 'name': part.get('name'), 'input': <Ai>.plain(part.get('args') ?? map())}});
+            } else if (type == 'tool_result') {
+                const result = {'toolUseId': part.get('id'), 'content': [{'text': <Ai>.text_of(part.get('content'))}]};
+                if (part.get('error') == true) result.insert('status', 'error');
+                out.push_back({'toolResult': result});
+            } else if (type == 'thinking' && part.get('signature') != null) {
+                out.push_back({'reasoningContent': {'reasoningText': {'text': part.get('text') ?? '', 'signature': part.get('signature')}}});
+            } else if (type == 'native' && part.get('format') == 'bedrock') {
+                out.push_back(<Ai>.plain(part.get('data')));
+            }
+        }
+        out
+    }
+
+
+    /*****************************************************************************
+     * Responses.
+     *****************************************************************************/
+
+    /**
+     * A whole response's events.
+     */
+    fn response(ctx: obj, text: str) -> list {
+        const json = <Ai>.parse_json(text);
+        if (json == null) return [{'type': 'error', 'error': <Ai>.failure('server', `the response wasn't JSON: ${text}`, true)}];
+        const events = [{'type': 'start', 'id': null, 'model': ctx.model}];
+        for (const block in json.get('output')?.get('message')?.get('content') ?? []) {
+            if (block.get('text') != null) {
+                if (block.get('text') != '') events.push_back({'type': 'text', 'text': block.get('text')});
+            } else if (block.get('toolUse') != null) {
+                const use = block.get('toolUse');
+                events.push_back({'type': 'tool_call', 'id': use.get('toolUseId'), 'name': use.get('name'), 'args': typeof use.get('input') == 'map' ? use.get('input') : map()});
+            } else if (block.get('reasoningContent')?.get('reasoningText') != null) {
+                const reasoning = block.get('reasoningContent').get('reasoningText');
+                events.push_back({'type': 'thinking', 'text': reasoning.get('text') ?? ''});
+                if (reasoning.get('signature') != null) events.push_back({'type': 'thinking_signature', 'signature': reasoning.get('signature')});
+            } else {
+                events.push_back(self.native(block));
+            }
+        }
+        if (json.get('usage') != null) events.push_back({'type': 'usage', 'usage': self.usage(json.get('usage'))});
+        events.push_back({'type': 'stop', 'stop': self.stop_reason(json.get('stopReason'))});
+        events
+    }
+
+    /**
+     * A streamed message's events (`message` is an AWS event stream message: `event`, `type`, `data`; null once the
+     * body ended). `ctx.state` keeps the tool calls being built (by block index), the stop reason, and the usage.
+     */
+    fn event(ctx: obj, message: unknown) -> list {
+        const state = ctx.state;
+        if (state.get('blocks') == null) state.insert('blocks', map());
+        if (state.get('stopped') == true) return [];
+        if (message == null) {
+            state.insert('stopped', true);
+            if (state.get('stop') != null) return self.finish(state); // the body ended after messageStop
+            return [{'type': 'error', 'error': <Ai>.failure('network', 'the stream ended before the model finished', true)}];
+        }
+        const data = <Ai>.parse_json(message.get('data')) ?? map();
+        const name = message.get('event');
+        if (message.get('type') != 'event') {
+            state.insert('stopped', true);
+            return [{'type': 'error', 'error': self.error_of(200, name, data.get('message') ?? message.get('data'))}];
+        }
+        const blocks = state.get('blocks');
+        if (name == 'messageStart') return [{'type': 'start', 'id': null, 'model': ctx.model}];
+        if (name == 'contentBlockStart') {
+            const use = data.get('start')?.get('toolUse');
+            if (use == null) return [];
+            blocks.insert(data.get('contentBlockIndex'), {'id': use.get('toolUseId'), 'name': use.get('name'), 'json': []});
+            return [{'type': 'tool_call_start', 'id': use.get('toolUseId'), 'name': use.get('name')}];
+        }
+        if (name == 'contentBlockDelta') {
+            const delta = data.get('delta') ?? map();
+            if (typeof delta.get('text') == 'str') return delta.get('text') == '' ? [] : [{'type': 'text', 'text': delta.get('text')}];
+            const reasoning = delta.get('reasoningContent');
+            if (reasoning != null) {
+                if (typeof reasoning.get('text') == 'str' && reasoning.get('text') != '') return [{'type': 'thinking', 'text': reasoning.get('text')}];
+                if (reasoning.get('signature') != null) return [{'type': 'thinking_signature', 'signature': reasoning.get('signature')}];
+                return [];
+            }
+            const piece = delta.get('toolUse')?.get('input');
+            const block = blocks.get(data.get('contentBlockIndex'));
+            if (typeof piece == 'str' && piece != '' && block != null) {
+                block.get('json').push_back(piece);
+                return [{'type': 'tool_call_args', 'id': block.get('id'), 'delta': piece}];
+            }
+            return [];
+        }
+        if (name == 'contentBlockStop') {
+            const block = blocks.get(data.get('contentBlockIndex'));
+            if (block == null) return [];
+            blocks.remove(data.get('contentBlockIndex'));
+            const json = block.get('json').join('');
+            const args = json == '' ? map() : <Ai>.parse_json(json);
+            const event = {'type': 'tool_call', 'id': block.get('id'), 'name': block.get('name'), 'args': args};
+            if (args == null) event.insert('text', json);
+            return [event];
+        }
+        if (name == 'messageStop') {
+            state.insert('stop', data.get('stopReason') ?? 'end_turn');
+            return [];
+        }
+        if (name == 'metadata') {
+            // usage comes after messageStop: the stream is over with it
+            if (data.get('usage') != null) state.insert('usage', self.usage(data.get('usage')));
+            return self.finish(state);
+        }
+        []
+    }
+
+    /**
+     * The end of a stream: its usage, and its stop.
+     */
+    fn finish(state: map) -> list {
+        state.insert('stopped', true);
+        const events = [];
+        if (state.get('usage') != null) events.push_back({'type': 'usage', 'usage': state.get('usage')});
+        events.push_back({'type': 'stop', 'stop': self.stop_reason(state.get('stop'))});
+        events
+    }
+
+    /**
+     * A block this adapter doesn't translate, as a native part (sent back as it is).
+     */
+    fn native(block: map) -> map {
+        {'type': 'part', 'part': {'type': 'native', 'format': 'bedrock', 'data': block}}
+    }
+
+    /**
+     * Converse usage as common usage: `inputTokens` leaves out cached input.
+     */
+    fn usage(usage: map) -> map {
+        {
+            'input': usage.get('inputTokens') ?? 0,
+            'output': usage.get('outputTokens') ?? 0,
+            'cache_read': usage.get('cacheReadInputTokens') ?? 0,
+            'cache_write': usage.get('cacheWriteInputTokens') ?? 0,
+            'reasoning': 0,
+        }
+    }
+
+    /**
+     * A stop reason as a common stop: end, max_tokens, stop_sequence, tool_use, or filter (a guardrail or content
+     * filter); any other passes through.
+     */
+    fn stop_reason(reason: unknown) -> str {
+        if (reason == null || reason == 'end_turn') return 'end';
+        if (reason == 'guardrail_intervened' || reason == 'content_filtered') return 'filter';
+        reason
+    }
+
+
+    /*****************************************************************************
+     * Errors.
+     *****************************************************************************/
+
+    /**
+     * An error response as a common error: Bedrock names the error in the body's `__type` or the
+     * x-amzn-errortype header (Ex. ThrottlingException), and says why in `message`.
+     */
+    fn error(status: int, text: str) -> map {
+        const body = <Ai>.parse_json(text);
+        const type = (body?.get('__type') ?? '').split('#').back();
+        self.error_of(status, type, body?.get('message') ?? body?.get('Message') ?? text)
+    }
+
+    /**
+     * A common error from an error type (Ex. ThrottlingException, or a stream's throttlingException) and a message.
+     */
+    fn error_of(status: int, type: unknown, message: str) -> map {
+        const kind = (type ?? '').lower();
+        if (message == null || message == '') message = type ?? `HTTP ${status}`;
+        if (kind.contains('throttling')) return <Ai>.failure('rate_limit', message, true);
+        if (kind.contains('serviceunavailable')) return <Ai>.failure('overloaded', message, true);
+        if (kind.contains('accessdenied') || kind.contains('unrecognizedclient') || kind.contains('signature') || kind.contains('expiredtoken')) return <Ai>.failure('auth', message);
+        if (kind.contains('validation')) {
+            return message.lower().contains('too long') || message.lower().contains('too many tokens') ? <Ai>.failure('too_long', message) : <Ai>.failure('bad_request', message);
+        }
+        if (kind.contains('modeltimeout')) return <Ai>.failure('network', message, true);
+        if (kind.contains('modelstreamerror') || kind.contains('internalserver') || kind.contains('modelerror')) return <Ai>.failure('server', message, true);
+        if (kind.contains('resourcenotfound')) return <Ai>.failure('bad_request', message);
+        <Ai>.status_failure(status == 200 ? 500 : status, message)
+    }
+}

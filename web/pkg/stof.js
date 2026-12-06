@@ -627,6 +627,50 @@ export class Stof {
 if (Symbol.dispose) Stof.prototype[Symbol.dispose] = Stof.prototype.free;
 
 /**
+ * AWS event stream messages from a streamed body (http.ts Http.next(resp, 'aws'), Ex. Bedrock's): the same reader
+ * the native runtime uses. Push the bytes as they arrive, then take whole messages.
+ */
+export class StofAws {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        StofAwsFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_stofaws_free(ptr, 0);
+    }
+    constructor() {
+        const ret = wasm.stofaws_new();
+        this.__wbg_ptr = ret;
+        StofAwsFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * The next whole message as a Map (event, type, data), or null. A message that can't be read throws.
+     * @returns {any}
+     */
+    next() {
+        const ret = wasm.stofaws_next(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * Add bytes that arrived.
+     * @param {Uint8Array} bytes
+     */
+    push(bytes) {
+        const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.stofaws_push(this.__wbg_ptr, ptr0, len0);
+    }
+}
+if (Symbol.dispose) StofAws.prototype[Symbol.dispose] = StofAws.prototype.free;
+
+/**
  * JS Library Function.
  */
 export class StofFunc {
@@ -754,6 +798,41 @@ export class StofTask {
     }
 }
 if (Symbol.dispose) StofTask.prototype[Symbol.dispose] = StofTask.prototype.free;
+
+/**
+ * The headers that sign a request with AWS Signature Version 4 (http.ts, for Http's `sign`): the same signing the
+ * native runtime does. `key` is the host's key, already in place of its placeholder; `amz_date` the time (Ex.
+ * 20150830T123600Z). Gives a Map of header names to values.
+ * @param {string} method
+ * @param {string} url
+ * @param {Uint8Array} body
+ * @param {string} key
+ * @param {string} region
+ * @param {string} service
+ * @param {string} amz_date
+ * @returns {Map<any, any>}
+ */
+export function awsSign(method, url, body, key, region, service, amz_date) {
+    const ptr0 = passStringToWasm0(method, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(url, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ptr2 = passArray8ToWasm0(body, wasm.__wbindgen_malloc);
+    const len2 = WASM_VECTOR_LEN;
+    const ptr3 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len3 = WASM_VECTOR_LEN;
+    const ptr4 = passStringToWasm0(region, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len4 = WASM_VECTOR_LEN;
+    const ptr5 = passStringToWasm0(service, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len5 = WASM_VECTOR_LEN;
+    const ptr6 = passStringToWasm0(amz_date, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len6 = WASM_VECTOR_LEN;
+    const ret = wasm.awsSign(ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, ptr6, len6);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
 
 export function start() {
     wasm.start();
@@ -1314,7 +1393,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 11628, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 11855, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_3b9afeaa82ee37f3___convert__closures_____invoke___wasm_bindgen_3b9afeaa82ee37f3___JsValue__core_608f92abc48d28da___result__Result_____wasm_bindgen_3b9afeaa82ee37f3___JsError___true_);
             return ret;
         },
@@ -1369,6 +1448,9 @@ function wasm_bindgen_3b9afeaa82ee37f3___convert__closures_____invoke___wasm_bin
 const StofFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_stof_free(ptr, 1));
+const StofAwsFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_stofaws_free(ptr, 1));
 const StofFuncFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_stoffunc_free(ptr, 1));

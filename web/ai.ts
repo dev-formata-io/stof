@@ -73,7 +73,7 @@ export type AiEvent = { type: string; [field: string]: unknown };
 export type AiProvider = (call: AiCall) => AsyncIterable<AiEvent> | Iterable<AiEvent> | Promise<AsyncIterable<AiEvent> | Iterable<AiEvent>>;
 
 
-/** A provider's call in progress: its events, and the Stof call that opened it (it closes when that's over). */
+/** A provider's call in progress: its events, and the Stof call that opened it (it closes if that fails or is stopped; null once it's the document's). */
 interface HostAiCall {
     events: AsyncIterator<AiEvent> | Iterator<AiEvent>;
     owner: number | null;
@@ -152,6 +152,13 @@ export class AiHost {
     closeOwned(owner: number): void {
         for (const [id, call] of this.calls) {
             if (call.owner === owner) this.close(id);
+        }
+    }
+
+    /** A call returned: the provider calls it opened are the document's now (open until over or closed). */
+    release(owner: number): void {
+        for (const call of this.calls.values()) {
+            if (call.owner === owner) call.owner = null;
         }
     }
 }

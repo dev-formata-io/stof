@@ -28,3 +28,6 @@ import './mcp' as TestAiMcp;
 import './host' as TestAiHost;
 import './skills' as TestAiSkills;
 import './intent' as TestAiIntent;
+import './count' as TestAiCount;
+import './bedrock' as TestAiBedrock;
+import './gemini' as TestAiGemini;

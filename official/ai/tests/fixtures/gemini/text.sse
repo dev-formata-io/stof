@@ -1,0 +1,6 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Your refund for order 1042 "}]},"index":0}],"modelVersion":"gemini-2.5-flash","responseId":"resp-s1"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"is on its way."}]},"index":0}],"modelVersion":"gemini-2.5-flash","responseId":"resp-s1"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":156,"candidatesTokenCount":11,"totalTokenCount":167},"modelVersion":"gemini-2.5-flash","responseId":"resp-s1"}
+

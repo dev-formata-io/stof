@@ -54,7 +54,9 @@ fn start_watchdog() {
             if tick == last { same_for += 1; } else { same_for = 0; last = tick; }
             if same_for >= 15 {
                 let input = CURRENT.lock().map(|c| c.clone()).unwrap_or_default();
-                eprintln!("\nHANG: one input ran for 15 seconds without finishing:\n{input}\n");
+                // straight to stderr: the test harness captures eprintln! (in this thread too), and exit drops it
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "\nHANG: one input ran for 15 seconds without finishing:\n{input}\n");
                 std::process::exit(1);
             }
         }

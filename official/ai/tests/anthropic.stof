@@ -361,4 +361,197 @@ Ai AnthropicTests: {
         assert_eq(assistant.map((b: map): str => b.get('type')), ['server_tool_use', 'web_search_tool_result', 'text'], 'unchanged');
         drop(replay);
     }
+
+    /// What the Anthropic SDK sends goes through decode and back out as the same body.
+    #[test]
+    fn decode_then_request_gives_the_body_back() {
+        const body = {
+            'model': 'claude-sonnet-5-5', 'max_tokens': 1024, 'system': 'Be brief.',
+            'metadata': {'user_id': 'cus_42'},
+            'messages': [
+                {'role': 'user', 'content': [{'type': 'text', 'text': 'Weather in Boston?'}, {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.com/map.png'}}]},
+                {'role': 'assistant', 'content': [{'type': 'thinking', 'thinking': 'Use the tool.', 'signature': 'sig-1'}, {'type': 'text', 'text': 'Checking.'}, {'type': 'tool_use', 'id': 'toolu_1', 'name': 'get_weather', 'input': {'city': 'Boston'}}]},
+                {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': '18C, clear'}, {'type': 'text', 'text': 'And tomorrow?', 'cache_control': {'type': 'ephemeral'}}]},
+            ],
+            'tools': [{'name': 'get_weather', 'description': 'Weather for a city', 'input_schema': {'type': 'object', 'properties': {'city': {'type': 'string'}}}}],
+            'tool_choice': {'type': 'any', 'disable_parallel_tool_use': true},
+        };
+        const decoded = <Ai>.adapters.anthropic.decode(body);
+        assert_eq(decoded.get('stream'), false);
+        assert_eq(decoded.get('options'), {'metadata': {'user_id': 'cus_42'}}, 'what it does not map is sent as it is');
+        assert_eq(decoded.get('tool_choice'), 'required');
+        assert_eq(decoded.get('parallel'), false);
+        assert_eq(decoded.get('messages')[2], {'role': 'tool', 'content': [{'type': 'tool_result', 'id': 'toolu_1', 'content': '18C, clear', 'error': false}]});
+        assert_eq(decoded.get('messages')[3].get('content')[0].get('type'), 'native', 'a block with cache_control stays as it is');
+
+        decoded.insert('model', 'an-decode/' + decoded.get('model'));
+        decoded.remove('stream');
+        using request = <Ai>.owned(decoded);
+        using ctx = self.context('an-decode', request);
+        assert_eq(<Ai>.parse_json(<Ai>.adapters.anthropic.request(ctx, false).get('body')), body);
+    }
+
+    #[test]
+    fn decode_keeps_what_it_cannot_map() {
+        const body = {
+            'model': 'm', 'max_tokens': 10, 'messages': [{'role': 'user', 'content': 'hi'}],
+            'system': [{'type': 'text', 'text': 'Long cached prompt.', 'cache_control': {'type': 'ephemeral'}}],
+            'tools': [{'type': 'web_search_20250305', 'name': 'web_search'}],
+            'stream': true,
+        };
+        const decoded = <Ai>.adapters.anthropic.decode(body);
+        assert_eq(decoded.get('stream'), true);
+        assert_eq(decoded.get('system'), null);
+        assert_eq(decoded.get('options').get('system'), body.get('system'), 'a system prompt with cache_control goes as it is');
+        assert_eq(decoded.get('options').get('tools'), body.get('tools'), 'a server tool goes as it is');
+        assert_eq(decoded.get('messages'), [{'role': 'user', 'content': 'hi'}]);
+    }
+
+    /// Events encoded as the API's stream read back as the same events.
+    #[test]
+    fn encoded_streams_read_back_the_same() {
+        for (const lines in [self.tool_stream, self.thinking_stream, self.server_tool_stream]) {
+            using request = new { model: 'an-encode/m', messages: [] };
+            using ctx = self.context('an-encode', request);
+            const events = self.feed(ctx, lines);
+            const state = map();
+            const encoded = [];
+            for (const event in events) {
+                for (const frame in <Ai>.adapters.anthropic.encode_event(state, event)) encoded.push_back(frame.get('data'));
+            }
+            using again = self.context('an-encode-again', request);
+            assert_eq(self.feed(again, encoded), events);
+        }
+    }
+
+    /// A whole response encoded as the API's JSON reads back as the same events.
+    #[test]
+    fn encoded_responses_read_back_the_same() {
+        using request = new { model: 'an-encode-whole/m', messages: [] };
+        using ctx = self.context('an-encode-whole', request);
+        const events = <Ai>.adapters.anthropic.response(ctx, self.tool_response);
+        using response = new {
+            id: 'msg_01Aq9w938a90dw8q', model: 'claude-sonnet-5-5', stop: 'tool_use',
+            usage: {'input': 312, 'output': 95, 'cache_read': 0, 'cache_write': 2048, 'reasoning': 0},
+            message: new { role: 'assistant', content: [
+                {'type': 'thinking', 'text': 'The user wants order 1042.', 'signature': 'WaUjzkypQ2mUEVM36O2T'},
+                {'type': 'text', 'text': 'Looking it up.'},
+                {'type': 'tool_call', 'id': 'toolu_01A09q90qw90lq917835lq9', 'name': 'lookup_order', 'args': {'id': 1042}},
+            ] },
+        };
+        const again = <Ai>.adapters.anthropic.response(ctx, <Ai>.adapters.anthropic.encode(response));
+        assert_eq(again.len(), events.len());
+        // all but usage: the recorded one splits out the hour cache, which common usage doesn't carry back out
+        for (let i = 0; i < events.len(); i += 1) {
+            if (events[i].get('type') != 'usage') assert_eq(again[i], events[i]);
+        }
+    }
+
+    /// Errors go out with the status and body that give an SDK its usual error, and read back as the same kind.
+    #[test]
+    fn encoded_errors_read_back_the_same() {
+        for (const kind in ['bad_request', 'auth', 'rate_limit', 'overloaded', 'server']) {
+            const (status, body) = <Ai>.adapters.anthropic.encode_error(<Ai>.failure(kind, 'why'));
+            assert_eq(<Ai>.adapters.anthropic.error(status, body).get('kind'), kind);
+        }
+        const (status, body) = <Ai>.adapters.anthropic.encode_error(<Ai>.failure('denied', 'out of credits'));
+        assert_eq(status, 403, 'a refusal: an SDK does not retry it');
+        assert_eq(<Ai>.parse_json(body), {'type': 'error', 'error': {'type': 'permission_error', 'message': 'out of credits'}});
+    }
+
+    /// A refusal for `forward`: what a Limitr gate does when a customer is out of credits.
+    gate: {
+        #[ai-before]
+        fn check(ctx: obj) -> unknown {
+            ctx.request.get('meta')?.get('blocked') == true ? 'out of credits' : null
+        }
+    }
+
+    /// Server-sent event text as its data lines.
+    fn data_lines(text: str) -> list {
+        const lines = [];
+        for (const line in text.split('\n')) {
+            if (line.starts_with('data: ')) lines.push_back(line.substring(6));
+        }
+        lines
+    }
+
+    #[test]
+    fn forward_answers_in_the_apis_format() {
+        using ai = new Ai {};
+        const replay = new ReplayAnthropic { turns: [self.tool_stream] } on ai;
+        ai.provider('fw', {'adapter': replay});
+        const body = '{"model":"claude-opus-5","max_tokens":100,"messages":[{"role":"user","content":"Weather in SF?"}]}';
+        const answer = await ai.forward('anthropic', body, provider = 'fw');
+        assert_eq(answer.get('status'), 200);
+        const message = <Ai>.parse_json(answer.get('body'));
+        assert_eq(message.get('type'), 'message');
+        assert_eq(message.get('stop_reason'), 'tool_use');
+        assert_eq(message.get('content').map((b: map): str => b.get('type')), ['text', 'tool_use']);
+        assert_eq(message.get('content')[1].get('input'), {'location': 'San Francisco, CA'});
+        assert_eq(message.get('usage').get('output_tokens'), 89);
+        assert_eq(replay.bodies[0].get('messages'), [{'role': 'user', 'content': [{'type': 'text', 'text': 'Weather in SF?'}]}]);
+    }
+
+    #[test]
+    fn forward_streams_in_the_apis_format() {
+        using ai = new Ai {};
+        const replay = new ReplayAnthropic { turns: [self.tool_stream] } on ai;
+        ai.provider('fws', {'adapter': replay});
+        const answer = await ai.forward('anthropic', {'model': 'claude-opus-5', 'max_tokens': 100, 'stream': true, 'messages': [{'role': 'user', 'content': 'Weather in SF?'}]}, provider = 'fws');
+        assert_eq(answer.get('status'), 200);
+        let text = '';
+        let chunk = await ai.forward_next(answer.get('stream'));
+        while (chunk != null) {
+            text += chunk;
+            chunk = await ai.forward_next(answer.get('stream'));
+        }
+        assert(text.starts_with('event: message_start\ndata: '), text);
+        // over: null again, and nothing to close, also given as JavaScript gives a dropped object (its ID, a string)
+        assert_null(await ai.forward_next(answer.get('stream')));
+        assert_null(await ai.forward_next('dropped-call-id'));
+        assert_not(await ai.forward_close(answer.get('stream')));
+        assert_not(await ai.forward_close('dropped-call-id'));
+        using request = new { model: 'an-fws/m', messages: [] };
+        using a = self.context('an-fws-a', request);
+        using b = self.context('an-fws-b', request);
+        assert_eq(self.feed(a, self.data_lines(text)), self.feed(b, self.tool_stream), 'the same events as the provider sent');
+    }
+
+    #[test]
+    fn forward_refusals_are_the_apis_errors() {
+        using ai = new Ai {};
+        const replay = new ReplayAnthropic { turns: [self.tool_stream] } on ai;
+        ai.provider('fwr', {'adapter': replay});
+        const body = {'model': 'm', 'max_tokens': 10, 'messages': [{'role': 'user', 'content': 'hi'}]};
+        // the gate reads the customer from the request's meta, which a router sets (Ex. from a header)
+        assert_eq((await ai.forward('anthropic', body, <Ai>.hooks(self.gate), 'fwr', {'blocked': false})).get('status'), 200);
+        const refused = await ai.forward('anthropic', body, <Ai>.hooks(self.gate), 'fwr', {'blocked': true});
+        assert_eq(refused.get('status'), 403, 'an SDK raises PermissionDeniedError, and does not retry');
+        assert_eq(<Ai>.parse_json(refused.get('body')).get('error').get('message'), 'out of credits');
+        body.insert('stream', true);
+        const streamed = await ai.forward('anthropic', body, <Ai>.hooks(self.gate), 'fwr', {'blocked': true});
+        assert_eq(streamed.get('status'), 403, 'refused before the stream opens');
+
+        const bad = await ai.forward('anthropic', '[1, 2]', provider = 'fwr');
+        assert_eq(bad.get('status'), 400);
+        assert_eq(<Ai>.parse_json(bad.get('body')).get('error').get('type'), 'invalid_request_error');
+    }
+
+    #[test]
+    fn forward_answers_counts_and_says_how_to_read_it() {
+        using ai = new Ai {};
+        ai.provider('fwc', {'adapter': 'anthropic'});
+        const body = {'model': 'claude-sonnet-5-5', 'system': 'Be brief.', 'messages': [{'role': 'user', 'content': 'hello world'}]};
+        const counted = await ai.forward_count('anthropic', body, provider = 'fwc');
+        assert_eq(counted.get('status'), 200);
+        assert_eq(counted.get('headers'), {'content-type': 'application/json'});
+        using decoded = <Ai>.owned(<Ai>.adapters.anthropic.decode(body));
+        assert_eq(<Ai>.parse_json(counted.get('body')), {'input_tokens': <Ai>.estimate(decoded)}, 'counted here, as the counting endpoint answers');
+        assert_eq(<Ai>.parse_json((await ai.forward_count('openai', {'model': 'gpt-5.4', 'input': 'hello world'}, provider = 'fwc')).get('body')).get('object'), 'response.input_tokens');
+        assert_eq(<Ai>.parse_json((await ai.forward_count('gemini', {'model': 'gemini-2.5-flash', 'contents': [{'role': 'user', 'parts': [{'text': 'hello world'}]}]}, provider = 'fwc')).get('body')), {'totalTokens': 2});
+
+        const error = <Ai>.forward_error(<Ai>.adapters.anthropic, {'kind': 'denied', 'message': 'out of credits', 'retry_after': 3600});
+        assert_eq(error.get('headers').get('retry-after'), '3600', 'a hook that knows when the customer can try again says so');
+    }
 }

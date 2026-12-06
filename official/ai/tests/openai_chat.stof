@@ -307,4 +307,110 @@ Ai OpenAIChatTests: {
         assert_eq(self.adapter(ctx.provider), adapter, "a provider's adapter can be an instance");
         drop(adapter);
     }
+
+    /// What the OpenAI SDK sends goes through decode and back out as the same body.
+    #[test]
+    fn decode_then_request_gives_the_body_back() {
+        const body = {
+            'model': 'gpt-4o', 'max_completion_tokens': 500, 'temperature': 0.2, 'user': 'cus_42',
+            'response_format': {'type': 'json_object'},
+            'messages': [
+                {'role': 'system', 'content': 'Be brief.'},
+                {'role': 'user', 'content': [{'type': 'text', 'text': 'What is this?'}, {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,iVBORw0KGgo=', 'detail': 'low'}}]},
+                {'role': 'assistant', 'content': 'Checking.', 'tool_calls': [{'id': 'call_1', 'type': 'function', 'function': {'name': 'get_weather', 'arguments': '{"city":"Paris"}'}}]},
+                {'role': 'tool', 'tool_call_id': 'call_1', 'content': '18C'},
+                {'role': 'user', 'content': [{'type': 'input_audio', 'input_audio': {'data': 'UklGRg==', 'format': 'wav'}}]},
+            ],
+            'tools': [{'type': 'function', 'function': {'name': 'get_weather', 'description': 'Weather', 'parameters': {'type': 'object', 'properties': {'city': {'type': 'string'}}}}}],
+            'tool_choice': {'type': 'function', 'function': {'name': 'get_weather'}},
+            'parallel_tool_calls': false,
+        };
+        const decoded = <Ai>.adapters.openai_chat.decode(body);
+        assert_eq(decoded.get('options'), {'user': 'cus_42', 'response_format': {'type': 'json_object'}});
+        assert_eq(decoded.get('messages')[1].get('content')[1], {'type': 'image', 'media': 'image/png', 'data': 'iVBORw0KGgo=', 'detail': 'low'}, 'an image as its data, so a count can read its size');
+        assert_eq(decoded.get('tool_choice'), 'get_weather');
+
+        decoded.insert('model', 'oc-decode/' + decoded.get('model'));
+        decoded.remove('stream');
+        using request = <Ai>.owned(decoded);
+        using ctx = self.context('oc-decode', request);
+        assert_eq(<Ai>.parse_json(<Ai>.adapters.openai_chat.request(ctx, false).get('body')), body);
+    }
+
+    #[test]
+    fn decode_keeps_strict_tools_as_they_are() {
+        const body = {'model': 'gpt-4o', 'stream': true, 'stream_options': {'include_usage': true}, 'messages': [{'role': 'user', 'content': 'hi'}],
+            'tools': [{'type': 'function', 'function': {'name': 'f', 'parameters': {'type': 'object'}, 'strict': true}}], 'tool_choice': 'required'};
+        const decoded = <Ai>.adapters.openai_chat.decode(body);
+        assert_eq(decoded.get('stream'), true);
+        assert_eq(decoded.get('tools'), null);
+        assert_eq(decoded.get('options'), {'tools': body.get('tools'), 'tool_choice': 'required'});
+    }
+
+    /// Events encoded as the API's chunks read back as the same events.
+    #[test]
+    fn encoded_streams_read_back_the_same() {
+        for (const lines in [self.text_stream, self.tool_stream]) {
+            using request = new { model: 'oc-encode/m', messages: [] };
+            using ctx = self.context('oc-encode', request);
+            const events = self.feed(ctx, lines);
+            const state = map();
+            const encoded = [];
+            for (const event in events) {
+                for (const frame in <Ai>.adapters.openai_chat.encode_event(state, event)) encoded.push_back(frame.get('data'));
+            }
+            assert_eq(encoded.back(), '[DONE]');
+            using again = self.context('oc-encode-again', request);
+            assert_eq(self.feed(again, encoded), events);
+        }
+    }
+
+    /// A whole response encoded as the API's JSON reads back as the same events.
+    #[test]
+    fn encoded_responses_read_back_the_same() {
+        using request = new { model: 'oc-whole/m', messages: [] };
+        using ctx = self.context('oc-whole', request);
+        const events = <Ai>.adapters.openai_chat.response(ctx, self.tool_response);
+        using response = new {
+            id: 'chatcmpl-C9xy', model: 'o4-mini-2025-04-16', stop: 'tool_use',
+            usage: {'input': 86, 'output': 300, 'cache_read': 1920, 'cache_write': 0, 'reasoning': 192},
+            message: new { role: 'assistant', content: [
+                {'type': 'text', 'text': 'Checking both.'},
+                {'type': 'tool_call', 'id': 'call_1', 'name': 'get_weather', 'args': {'city': 'Paris'}},
+                {'type': 'tool_call', 'id': 'call_2', 'name': 'get_time', 'args': map()},
+            ] },
+        };
+        const text = <Ai>.adapters.openai_chat.encode(response);
+        assert_eq(<Ai>.adapters.openai_chat.response(ctx, text), events);
+        assert(<Ai>.parse_json(text).get('created') > 1700000000, 'created is Unix seconds');
+    }
+
+    /// Errors go out with the status and body that give an SDK its usual error, and read back as the same kind.
+    #[test]
+    fn encoded_errors_read_back_the_same() {
+        for (const kind in ['bad_request', 'too_long', 'auth', 'rate_limit', 'overloaded', 'server']) {
+            const (status, body) = <Ai>.adapters.openai_chat.encode_error(<Ai>.failure(kind, 'why'));
+            assert_eq(<Ai>.adapters.openai_chat.error(status, body).get('kind'), kind);
+        }
+        const (status, body) = <Ai>.adapters.openai_chat.encode_error(<Ai>.failure('denied', 'out of credits'));
+        assert_eq(status, 403, 'a refusal: an SDK does not retry it');
+        assert_eq(<Ai>.parse_json(body).get('error').get('message'), 'out of credits');
+    }
+
+    #[test]
+    fn forward_speaks_chat_completions() {
+        using ai = new Ai {};
+        ai.provider('oc-fw', {'adapter': self.replay, 'lines': self.tool_stream});
+        const body = {'model': 'gpt-4o', 'stream': true, 'messages': [{'role': 'user', 'content': 'Weather in Paris?'}]};
+        const streamed = await ai.forward('openai_chat', body, provider = 'oc-fw');
+        assert_eq(streamed.get('status'), 200);
+        let text = '';
+        let chunk = await ai.forward_next(streamed.get('stream'));
+        while (chunk != null) {
+            text += chunk;
+            chunk = await ai.forward_next(streamed.get('stream'));
+        }
+        assert(text.starts_with('data: {'), 'chunks have no event names');
+        assert(text.ends_with('data: [DONE]\n\n'), text);
+    }
 }

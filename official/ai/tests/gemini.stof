@@ -1,0 +1,179 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+// Tests of the gemini adapter, without a network: request bodies, whole and streamed responses, thought signatures,
+// the native format (for forward), and errors. tests/ai.rs sends calls over HTTP, to AI Studio and Vertex.
+
+Ai GeminiTests: {
+    tool_response: '{"candidates":[{"content":{"role":"model","parts":[{"text":"Let me check.","thought":true},{"text":"Looking it up."},{"functionCall":{"name":"lookup_order","args":{"id":1042}},"thoughtSignature":"c2lnLTE="}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":420,"candidatesTokenCount":25,"thoughtsTokenCount":12,"cachedContentTokenCount":100,"totalTokenCount":457},"modelVersion":"gemini-2.5-flash","responseId":"resp-abc"}'
+
+    text_stream: [
+        '{"candidates":[{"content":{"role":"model","parts":[{"text":"Your refund "}]},"index":0}],"modelVersion":"gemini-2.5-flash","responseId":"resp-s1"}',
+        '{"candidates":[{"content":{"role":"model","parts":[{"text":"is on its way."}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":156,"candidatesTokenCount":11,"totalTokenCount":167},"modelVersion":"gemini-2.5-flash","responseId":"resp-s1"}',
+    ]
+
+    fn context(provider: str, request: obj, config: map = null) -> obj {
+        const ctx = new { state: map(), model: 'gemini-2.5-flash' } on self;
+        ctx.request = <Ai>.copy_request(request, <Ai>.hooks(), ctx);
+        const settings = config ?? map();
+        settings.insert('adapter', 'gemini');
+        ctx.provider = self.provider(provider, settings);
+        ctx
+    }
+
+    fn feed(ctx: obj, lines: list) -> list {
+        const events = [];
+        for (const line in lines) {
+            for (const event in <Ai>.adapters.gemini.event(ctx, {'event': 'message', 'data': line, 'id': null})) events.push_back(event);
+        }
+        for (const event in <Ai>.adapters.gemini.event(ctx, null)) events.push_back(event);
+        events
+    }
+
+    #[test]
+    fn request_body() {
+        using request = new {
+            model: 'gm-body/m', system: 'Be brief.', max_tokens: 300, tool_choice: 'lookup_order',
+            tools: [{'name': 'lookup_order', 'description': 'An order', 'schema': {'type': 'object'}}],
+            messages: [
+                new { role: 'user', content: [{'type': 'text', 'text': 'Where is it?'}, {'type': 'image', 'media': 'image/png', 'data': 'AAAA'}] },
+                new { role: 'assistant', content: [{'type': 'tool_call', 'id': 'call_1', 'name': 'lookup_order', 'args': {'id': 1042}, 'item_id': 'c2lnLTE='}] },
+                new { role: 'tool', content: [{'type': 'tool_result', 'id': 'call_1', 'content': '{"status":"refunded"}'}] },
+            ],
+        };
+        using ctx = self.context('gm-body', request);
+        const req = <Ai>.adapters.gemini.request(ctx, true);
+        assert_eq(req.get('url'), 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse');
+        const body = <Ai>.parse_json(req.get('body'));
+        assert_eq(body.get('systemInstruction'), {'parts': [{'text': 'Be brief.'}]});
+        assert_eq(body.get('generationConfig'), {'maxOutputTokens': 300});
+        assert_eq(body.get('toolConfig'), {'functionCallingConfig': {'mode': 'ANY', 'allowedFunctionNames': ['lookup_order']}});
+        assert_eq(body.get('contents'), [
+            {'role': 'user', 'parts': [{'text': 'Where is it?'}, {'inlineData': {'mimeType': 'image/png', 'data': 'AAAA'}}]},
+            {'role': 'model', 'parts': [{'functionCall': {'name': 'lookup_order', 'args': {'id': 1042}}, 'thoughtSignature': 'c2lnLTE='}]},
+            {'role': 'user', 'parts': [{'functionResponse': {'name': 'lookup_order', 'response': {'result': {'status': 'refunded'}}}}]},
+        ], 'the signature goes back on its call, and a result is named by its call');
+    }
+
+    #[test]
+    fn vertex_urls() {
+        using request = new { model: 'gm-vx/m', messages: [] };
+        using ctx = self.context('gm-vx', request, {'vertex': {'project': 'acme', 'region': 'us-central1'}});
+        assert_eq(<Ai>.adapters.gemini.request(ctx, false).get('url'), 'https://us-central1-aiplatform.googleapis.com/v1/projects/acme/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent');
+    }
+
+    #[test]
+    fn whole_response() {
+        using request = new { model: 'gm-whole/m', messages: [] };
+        using ctx = self.context('gm-whole', request);
+        const events = <Ai>.adapters.gemini.response(ctx, self.tool_response);
+        assert_eq(events.map((e: map): str => e.get('type')), ['start', 'thinking', 'text', 'tool_call', 'usage', 'stop']);
+        assert_eq(events[3].get('item_id'), 'c2lnLTE=', 'its thought signature, to send back');
+        assert_eq(events[4].get('usage'), {'input': 320, 'output': 37, 'cache_read': 100, 'cache_write': 0, 'reasoning': 12});
+        assert_eq(events[5].get('stop'), 'tool_use');
+    }
+
+    #[test]
+    fn streamed_response() {
+        using request = new { model: 'gm-stream/m', messages: [] };
+        using ctx = self.context('gm-stream', request);
+        assert_eq(self.feed(ctx, self.text_stream), [
+            {'type': 'start', 'id': 'resp-s1', 'model': 'gemini-2.5-flash'},
+            {'type': 'text', 'text': 'Your refund '},
+            {'type': 'text', 'text': 'is on its way.'},
+            {'type': 'usage', 'usage': {'input': 156, 'output': 11, 'cache_read': 0, 'cache_write': 0, 'reasoning': 0}},
+            {'type': 'stop', 'stop': 'end'},
+        ]);
+        using cut = self.context('gm-cut', request);
+        assert_eq(self.feed(cut, [self.text_stream[0]]).back().get('error').get('kind'), 'network', 'cut off before it finished');
+    }
+
+    /// What Google's Gen AI SDK sends (with the model and streaming from its URL) goes through decode and back out.
+    #[test]
+    fn decode_then_request_gives_the_body_back() {
+        const body = {
+            'contents': [
+                {'role': 'user', 'parts': [{'text': 'Where is it?'}]},
+                {'role': 'model', 'parts': [{'functionCall': {'name': 'lookup_order', 'args': {'id': 1042}}, 'thoughtSignature': 'c2lnLTE='}]},
+                {'role': 'user', 'parts': [{'functionResponse': {'name': 'lookup_order', 'response': {'result': {'status': 'refunded'}}}}]},
+            ],
+            'systemInstruction': {'parts': [{'text': 'Be brief.'}]},
+            'generationConfig': {'maxOutputTokens': 300, 'thinkingConfig': {'thinkingBudget': 0}},
+            'safetySettings': [{'category': 'HARM_CATEGORY_HARASSMENT', 'threshold': 'BLOCK_NONE'}],
+            'tools': [{'functionDeclarations': [{'name': 'lookup_order', 'description': 'An order', 'parameters': {'type': 'object'}}]}],
+        };
+        const given = map();
+        for (const (key, value) in body) given.insert(key, value);
+        given.insert('model', 'gemini-2.5-flash');
+        const decoded = <Ai>.adapters.gemini.decode(given);
+        assert_eq(decoded.get('options').get('safetySettings'), body.get('safetySettings'));
+        decoded.insert('model', 'gm-decode/' + decoded.get('model'));
+        decoded.remove('stream');
+        using request = <Ai>.owned(decoded);
+        using ctx = self.context('gm-decode', request);
+        const sent = <Ai>.parse_json(<Ai>.adapters.gemini.request(ctx, false).get('body'));
+        // generationConfig: the settings it maps, then the rest from options (thinkingConfig) over them
+        assert_eq(sent.get('generationConfig'), {'thinkingConfig': {'thinkingBudget': 0}});
+        sent.remove('generationConfig');
+        body.remove('generationConfig');
+        assert_eq(sent, body);
+    }
+
+    #[test]
+    fn encoded_responses_read_back_the_same() {
+        using request = new { model: 'gm-enc/m', messages: [] };
+        using ctx = self.context('gm-enc', request);
+        const events = <Ai>.adapters.gemini.response(ctx, self.tool_response);
+        using response = new {
+            id: 'resp-abc', model: 'gemini-2.5-flash', stop: 'tool_use',
+            usage: {'input': 320, 'output': 37, 'cache_read': 100, 'cache_write': 0, 'reasoning': 12},
+            message: new { role: 'assistant', content: [
+                {'type': 'thinking', 'text': 'Let me check.'},
+                {'type': 'text', 'text': 'Looking it up.'},
+                {'type': 'tool_call', 'id': 'x', 'name': 'lookup_order', 'args': {'id': 1042}, 'item_id': 'c2lnLTE='},
+            ] },
+        };
+        const again = <Ai>.adapters.gemini.response(ctx, <Ai>.adapters.gemini.encode(response));
+        for (let i = 0; i < events.len(); i += 1) {
+            if (events[i].get('type') == 'tool_call') {
+                assert_eq([again[i].get('name'), again[i].get('args'), again[i].get('item_id')], ['lookup_order', {'id': 1042}, 'c2lnLTE='], 'ids are made up when Gemini gives none');
+            } else assert_eq(again[i], events[i]);
+        }
+
+        const state = map();
+        const lines = [];
+        using streamed = self.context('gm-enc-s', request);
+        const stream_events = self.feed(streamed, self.text_stream);
+        for (const event in stream_events) {
+            for (const frame in <Ai>.adapters.gemini.encode_event(state, event)) lines.push_back(frame.get('data'));
+        }
+        using back = self.context('gm-enc-b', request);
+        assert_eq(self.feed(back, lines), stream_events);
+    }
+
+    #[test]
+    fn errors() {
+        const adapter = <Ai>.adapters.gemini;
+        assert_eq(adapter.error(429, '{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}').get('kind'), 'quota');
+        assert_eq(adapter.error(429, '{"error":{"code":429,"message":"Too many requests per minute","status":"RESOURCE_EXHAUSTED"}}').get('kind'), 'rate_limit');
+        assert_eq(adapter.error(400, '{"error":{"code":400,"message":"API key not valid.","status":"INVALID_ARGUMENT"}}').get('kind'), 'bad_request');
+        assert_eq(adapter.error(503, '{"error":{"code":503,"message":"The model is overloaded.","status":"UNAVAILABLE"}}').get('kind'), 'overloaded');
+        for (const kind in ['bad_request', 'auth', 'rate_limit', 'overloaded', 'server']) {
+            const (status, body) = adapter.encode_error(<Ai>.failure(kind, 'why'));
+            assert_eq(adapter.error(status, body).get('kind'), kind);
+        }
+    }
+}

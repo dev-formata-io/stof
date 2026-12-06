@@ -1,6 +1,6 @@
 {
     "name": "@formata/stof",
-    "version": "0.14.1",
+    "version": "0.14.2",
     "description": "Just-in-time software: data and logic together, in one document that runs anywhere, travels anywhere, and builds itself as it goes. Sandboxed, in Rust, JavaScript, and Python.",
     "type": "module",
     "main": "./dist/doc.js",

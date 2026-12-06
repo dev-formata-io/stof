@@ -79,6 +79,22 @@ pub fn graph_expr(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofParseE
     for ins in additional { block.ins.push_back(ins); }
     Ok((input, Arc::new(block)))
 }
+/// What can follow a value to chain on it (Ex. after a parenthesized expression): `.field`, `.method(..)`,
+/// `?.field` (null-safe), and `[index]`, any number of times.
+pub fn value_chain(input: &str) -> IResult<&str, Vec<Arc<dyn Instruction>>, StofParseError> {
+    many0(alt((
+        preceded(tag("?."), null_chained_var_func),
+        preceded(char('.'), chained_var_func),
+        chained_index,
+    ))).parse(input)
+}
+/// `[index]` chained on a value (and nothing else without a '.').
+fn chained_index(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofParseError> {
+    if !input.starts_with('[') {
+        return Err(nom::Err::Error(nom::error::ParseError::from_error_kind(input, nom::error::ErrorKind::Char)));
+    }
+    chained_var_func(input)
+}
 pub fn chained_var_func(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofParseError> {
     var_func(input, true, false, false)
 }

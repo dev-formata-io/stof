@@ -107,6 +107,31 @@ fn bstf_reimport_copies() {
     assert_eq(original.inner.x, 1);
 }
 
+#[test]
+/// bstz is bstf compressed: it loads as bstf does (parse detects it, either format name works), and repetitive
+/// documents shrink a lot (the built-in AI package is about a tenth the size).
+fn bstz_round_trip() {
+    using original = new { name: 'tiers', inner: new { x: 1 }, rows: [] };
+    for (let i = 0; i < 200; i += 1) original.rows.push_back(new { name: 'row', up_to: i, unit: 'tokens' });
+    original.double = (x: int): int => x * 2;
+
+    const plain = blobify('bstf', original);
+    const packed = blobify('bstz', original);
+    assert(packed.len() * 2 < plain.len());
+
+    using a = new {};
+    parse(packed, a, 'bstz');
+    using b = new {};
+    parse(packed, b, 'bstf');
+    for (const copy in [a, b]) {
+        assert_eq(copy.name, 'tiers');
+        assert_eq(copy.inner.x, 1);
+        assert_eq(copy.rows.len(), 200);
+        assert_eq(copy.rows[199].up_to, 199);
+        assert_eq(copy.double(21), 42);
+    }
+}
+
 
 // A document compiled by Stof 0.12.0, before values and calls were redesigned: it has to load and run the same.
 import './compat-0.12.bstf' as self.Compat;

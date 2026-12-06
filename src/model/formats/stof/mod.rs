@@ -154,17 +154,67 @@ impl Format for StofFormat {
 }
 
 
+/// The most a compressed bstf may hold once it's decompressed, without a memory limit (the host's, otherwise).
+#[cfg(feature = "pkg")]
+const MAX_BSTF_BYTES: u64 = 512 * 1024 * 1024;
+
+#[cfg(feature = "pkg")]
+/// A bstf, compressed ('bstz'): deflate, in a zip archive with one entry (the zip support the pkg format has), with no
+/// timestamp, so the same document compresses to the same bytes.
+fn compress(bytes: &[u8]) -> Result<Bytes, Error> {
+    use std::io::Write;
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .compression_level(Some(9))
+        .last_modified_time(zip::DateTime::default());
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let error = |error: String| Error::BSTFExport(format!("compressing: {error}"));
+    zip.start_file("graph.bstf", options).map_err(|e| error(e.to_string()))?;
+    zip.write_all(bytes).map_err(|e| error(e.to_string()))?;
+    Ok(zip.finish().map_err(|e| error(e.to_string()))?.into_inner().into())
+}
+
+#[cfg(not(feature = "pkg"))]
+fn compress(_bytes: &[u8]) -> Result<Bytes, Error> {
+    Err(Error::BSTFExport("'bstz' needs the pkg feature (its zip support)".into()))
+}
+
+#[cfg(feature = "pkg")]
+/// A compressed bstf's bytes ('bstz'), up to the memory limit.
+fn decompress(bytes: &[u8], max_memory: Option<usize>) -> Result<Bytes, Error> {
+    use std::io::Read;
+    let error = |error: String| Error::BSTFImport(format!("a compressed bstf (bstz) that can't be read: {error}"));
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| error(e.to_string()))?;
+    let mut entry = archive.by_index(0).map_err(|e| error(e.to_string()))?;
+    let limit = max_memory.map(|max| max as u64).unwrap_or(MAX_BSTF_BYTES);
+    if entry.size() > limit { return Err(error(format!("it's larger than {limit} bytes decompressed"))); }
+    let mut out = Vec::with_capacity(entry.size() as usize);
+    entry.by_ref().take(limit + 1).read_to_end(&mut out).map_err(|e| error(e.to_string()))?;
+    if out.len() as u64 > limit { return Err(error(format!("it's larger than {limit} bytes decompressed"))); }
+    Ok(out.into())
+}
+
+#[cfg(not(feature = "pkg"))]
+fn decompress(_bytes: &[u8], _max_memory: Option<usize>) -> Result<Bytes, Error> {
+    Err(Error::BSTFImport("a compressed bstf (bstz) needs the pkg feature (its zip support)".into()))
+}
+
 #[derive(Debug)]
-/// .bstf format (serialized graph)
+/// .bstf format (serialized graph), and 'bstz': the same, compressed (deflate, in a zip archive with one entry), about a
+/// tenth the size, Ex. for a package built in or sent as base64. Importing reads either one, whichever name it's given.
 pub struct BstfFormat;
 impl Format for BstfFormat {
     fn identifiers(&self) -> Vec<String> {
-        vec!["bstf".into()]
+        vec!["bstf".into(), "bstz".into()]
     }
     fn content_type(&self) -> String {
         "application/bstf".into()
     }
-    fn binary_export(&self, graph: &Graph, _format: &str, node: Option<NodeRef>) -> Result<bytes::Bytes, Error> {
+    fn binary_export(&self, graph: &Graph, format: &str, node: Option<NodeRef>) -> Result<bytes::Bytes, Error> {
+        if format == "bstz" {
+            let bytes = self.binary_export(graph, "bstf", node)?;
+            return compress(&bytes);
+        }
         if let Some(node) = node {
             let mut context = FxHashSet::default();
             context.insert(node);
@@ -190,6 +240,7 @@ impl Format for BstfFormat {
     }
     fn binary_import(&self, graph: &mut Graph, _format: &str, bytes: bytes::Bytes, node: Option<NodeRef>, _profile: &Profile) -> Result<(), Error> {
         if bytes.is_empty() { return Ok(()); }
+        let bytes = if bytes.starts_with(b"PK\x03\x04") { decompress(&bytes, graph.max_memory)? } else { bytes };
         match crate::model::cautious::bincode_deserialize::<Graph>(bytes.as_ref()) {
             Ok(mut imported) => {
                 // Imported into an object: objects and data whose IDs are already in this document (Ex. diffing a policy

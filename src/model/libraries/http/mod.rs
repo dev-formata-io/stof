@@ -274,6 +274,8 @@ lazy_static! {
 
 
 pub mod sse;
+pub mod sign;
+pub mod aws;
 #[cfg(feature = "http")]
 pub mod stream;
 #[cfg(feature = "http")]
@@ -323,8 +325,10 @@ Http::secret('openai', env('OPENAI_API_KEY'), ['api.openai.com']); // the docume
         library: HTTP_LIB.clone(),
         name: "fetch".into(),
         is_async: true,
-        docs: r#"# async Http::fetch(url: str, method: str = "get", body: str | blob = null, headers: map = null, timeout: seconds = null, query: map = null, bearer: str = null, max: bytes = null) -> Promise<map>
+        docs: r#"# async Http::fetch(url: str, method: str = "get", body: str | blob = null, headers: map = null, timeout: seconds = null, query: map = null, bearer: str = null, max: bytes = null, sign: map = null) -> Promise<map>
 Make an HTTP request, using the thread pool in the background so that other Stof processes can continue running. `max` is the largest response body it reads (Ex. `10MB`); by default, the call's memory limit (the host's max memory, 256 MB unless it's changed). A larger response isn't read: the response map has an `error` instead (and no status).
+
+`sign` signs the request as sent, with a key the document can't read: `{'aws': Http::secret('aws'), 'region': 'us-east-1', 'service': 'bedrock'}` signs it with AWS Signature Version 4, where the host's key is `access key id:secret access key` (and `:session token` for temporary credentials), given for the service's hosts (Ex. `doc.secret('aws', key, ['bedrock-runtime.us-east-1.amazonaws.com'])`).
 ```rust
 const resp = await Http::fetch("https://restcountries.com/v3.1/region/europe");
 assert(Http::text(resp).len() > 100); // response map: status, ok, headers, content_type, bytes
@@ -338,6 +342,7 @@ assert(Http::text(resp).len() > 100); // response map: status, ok, headers, cont
             Param { name: "query".into(), param_type: Type::Map, default: Some(Arc::new(Base::Literal(Val::Null))) },
             Param { name: "bearer".into(), param_type: Type::Str, default: Some(Arc::new(Base::Literal(Val::Null))) },
             Param { name: "max".into(), param_type: Type::Num(NumT::Float), default: Some(Arc::new(Base::Literal(Val::Null))) },
+            Param { name: "sign".into(), param_type: Type::Map, default: Some(Arc::new(Base::Literal(Val::Null))) },
         ],
         return_type: None,
         unbounded_args: false,
@@ -357,8 +362,8 @@ assert(Http::text(resp).len() > 100); // response map: status, ok, headers, cont
         library: HTTP_LIB.clone(),
         name: "stream".into(),
         is_async: true,
-        docs: r#"# async Http::stream(url: str, method: str = "get", body: str | blob = null, headers: map = null, timeout: seconds = null, query: map = null, bearer: str = null, max: bytes = null, idle: seconds = null) -> Promise<map>
-Make an HTTP request whose body is read as it arrives (Ex. a model's answer streamed as server-sent events). It returns once the response's status and headers are in: the same map as `Http::fetch` (`status`, `ok`, `headers`, `content_type`, or `error`), without `bytes`. Read the body with `Http::next`, and stop early with `Http::close`. `max` caps the whole body (by default the call's memory limit), `idle` caps the time between chunks, and `timeout` the whole request. The stream closes once the call that opened it is over, and any process in that call can read it.
+        docs: r#"# async Http::stream(url: str, method: str = "get", body: str | blob = null, headers: map = null, timeout: seconds = null, query: map = null, bearer: str = null, max: bytes = null, idle: seconds = null, sign: map = null) -> Promise<map>
+Make an HTTP request whose body is read as it arrives (Ex. a model's answer streamed as server-sent events). It returns once the response's status and headers are in: the same map as `Http::fetch` (`status`, `ok`, `headers`, `content_type`, or `error`), without `bytes`. Read the body with `Http::next`, and stop early with `Http::close`. `max` caps the whole body (by default the call's memory limit), `idle` caps the time between chunks, and `timeout` the whole request. `sign` signs it, as for `Http::fetch`. Any call can read it: it stays open until it's read to its end, closed, or the document goes away, or until the call that opened it fails or is stopped (a call that returns leaves it open for later calls, Ex. `ai.forward`, then `ai.forward_next`).
 ```rust
 const resp = await Http::stream('https://api.example.com/events', 'post', body, headers, idle = 30s);
 if (!resp['ok']) throw(resp['status']);
@@ -378,6 +383,7 @@ loop {
             Param { name: "bearer".into(), param_type: Type::Str, default: Some(Arc::new(Base::Literal(Val::Null))) },
             Param { name: "max".into(), param_type: Type::Num(NumT::Float), default: Some(Arc::new(Base::Literal(Val::Null))) },
             Param { name: "idle".into(), param_type: Type::Num(NumT::Float), default: Some(Arc::new(Base::Literal(Val::Null))) },
+            Param { name: "sign".into(), param_type: Type::Map, default: Some(Arc::new(Base::Literal(Val::Null))) },
         ],
         return_type: None,
         unbounded_args: false,
@@ -398,7 +404,7 @@ loop {
         name: "next".into(),
         is_async: true,
         docs: r#"# async Http::next(response: map, mode: str = null) -> Promise<blob | map | null>
-The next part of a streamed body (`Http::stream`), once it arrives (other processes run meanwhile): a blob of the bytes that came in, or with `mode` 'sse', the next server-sent event as a map (`event`, 'message' when the server named none; `data`, its data lines joined; `id`, the last event ID or null). Null once the body has ended (or the stream was closed). An error the download hit (too large, `idle` passed, the connection dropped) is thrown, once.
+The next part of a streamed body (`Http::stream`), once it arrives (other processes run meanwhile): a blob of the bytes that came in, or with `mode` 'sse', the next server-sent event as a map (`event`, 'message' when the server named none; `data`, its data lines joined; `id`, the last event ID or null), or with `mode` 'aws', the next AWS event stream message (Ex. Bedrock's) as a map (`event`, its event or exception type; `type`, 'event', 'exception', or 'error'; `data`, its payload as text). Null once the body has ended (or the stream was closed). An error the download hit (too large, `idle` passed, the connection dropped) is thrown, once.
 ```rust
 const resp = await Http::stream(url);
 let body = '';
@@ -429,7 +435,7 @@ loop {
         name: "close".into(),
         is_async: false,
         docs: r#"# Http::close(response: map) -> bool
-Stop reading a streamed body (`Http::stream`): the download stops and the connection closes. Returns whether it was still open. A stream also closes once it ends, and once the call that opened it is over.
+Stop reading a streamed body (`Http::stream`): the download stops and the connection closes. Returns whether it was still open. A stream also closes once it ends, and with a call that opened it and failed or was stopped.
 ```rust
 const resp = await Http::stream(url);
 const first = await Http::next(resp);
@@ -1108,14 +1114,38 @@ enum Next {
 }
 
 #[cfg(feature = "http")]
+#[derive(Clone, Copy, PartialEq)]
+/// How Http::next reads a stream: its bytes, server-sent events, or AWS event stream messages.
+enum ReadMode {
+    Bytes,
+    Sse,
+    Aws,
+}
+
+#[cfg(feature = "http")]
 /// Read the next chunk (or server-sent event) of a stream. Null once it has ended (or was closed); an error the
 /// download hit (Ex. too large, idle too long, the connection dropped) is thrown once, and the stream closes.
-fn next_chunk(graph: &mut Graph, id: u64, sse: bool) -> Result<Next, Error> {
+fn next_chunk(graph: &mut Graph, id: u64, mode: ReadMode) -> Result<Next, Error> {
     graph.http_streams.prune();
     let Some(stream) = graph.http_streams.get_mut(id) else { return Ok(Next::Value(Val::Null)) };
     loop {
         // what's already read first
-        if sse {
+        if mode == ReadMode::Aws {
+            if let Some(event) = aws::next_aws_event(&mut stream.buffer) {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(error) => {
+                        graph.http_streams.remove(id);
+                        return Err(Error::HttpSendError(error));
+                    },
+                };
+                let mut map = OrdMap::default();
+                map.insert(Item::new(Val::Str("event".into())), Item::new(Val::Str(event.event.into())));
+                map.insert(Item::new(Val::Str("type".into())), Item::new(Val::Str(event.kind.into())));
+                map.insert(Item::new(Val::Str("data".into())), Item::new(Val::Str(event.data.into())));
+                return Ok(Next::Value(Val::Map(map)));
+            }
+        } else if mode == ReadMode::Sse {
             if let Some(event) = stream.sse.next_event(&mut stream.buffer, stream.ended) {
                 let mut map = OrdMap::default();
                 map.insert(Item::new(Val::Str("event".into())), Item::new(Val::Str(event.event.into())));
@@ -1260,6 +1290,11 @@ impl Instruction for HttpIns {
                 // create the HTTPRequest and use the sender to send it off to be executed in the background
                 // Http.send(url: str, method: str, body: blob | str, headers: map, timeout: ms, query: map, bearer: str) -> map;
                 // Http.stream(.., idle: s) -> map, the same with a streamed body
+                let sign = match env.stack.pop().map(|var| var.get()) {
+                    None | Some(Val::Void) | Some(Val::Null) => None,
+                    Some(Val::Map(sign)) => Some(sign),
+                    Some(_) => return Err(Error::HttpArgs(format!("sign must be a map (Ex. {{'aws': Http::secret('aws'), 'region': 'us-east-1', 'service': 'bedrock'}})"))),
+                };
                 let mut idle = None;
                 if *streamed {
                     match env.stack.pop().map(|var| var.get()) {
@@ -1453,6 +1488,31 @@ impl Instruction for HttpIns {
                     keyed |= has_key;
                     bearer = Some(token);
                 }
+                if let Some(sign) = sign {
+                    // signed as sent: the query goes in the URL first
+                    if let Some(pairs) = query.take() {
+                        let mut pairs = pairs.into_iter().collect::<Vec<_>>();
+                        pairs.sort();
+                        let joined = pairs.iter().map(|(key, value)| format!("{}={}", urlencoding::encode(key), urlencoding::encode(value))).collect::<Vec<_>>().join("&");
+                        if !joined.is_empty() { url = format!("{url}{}{joined}", if url.contains('?') { '&' } else { '?' }); }
+                    }
+                    let field = |name: &str| sign.get(&Item::new(Val::Str(name.into()))).map(|value| value.read().print(graph));
+                    let Some(key) = field("aws") else {
+                        return Err(Error::HttpArgs(format!("sign names how to sign: {{'aws': Http::secret(name), 'region': .., 'service': ..}}")));
+                    };
+                    let (key, has_key) = fill_secrets(&key, &url, graph)?;
+                    keyed |= has_key;
+                    let (Some(region), Some(service)) = (field("region"), field("service")) else {
+                        return Err(Error::HttpArgs(format!("signing for AWS needs a 'region' and a 'service' (Ex. 'bedrock')")));
+                    };
+                    let now = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+                    let empty = Bytes::new();
+                    let signed = sign::aws_sigv4(method.as_str(), &url, body.as_ref().unwrap_or(&empty), &sign::AwsSign { key: &key, region: &region, service: &service }, &now)
+                        .map_err(|error| Error::HttpSendError(error))?;
+                    for (name, value) in signed {
+                        if let (Ok(name), Ok(value)) = (HeaderName::from_str(&name), value.parse()) { headers.insert(name, value); }
+                    }
+                }
 
                 let map = crate::runtime::ValRef::new(Val::Map(OrdMap::default())); // the request's results, filled in as it completes
                 let request = HTTPRequest {
@@ -1481,11 +1541,12 @@ impl Instruction for HttpIns {
             #[cfg(feature = "http")]
             Self::NextChunk => {
                 let Some(mode) = env.stack.pop() else { return Err(Error::StackError) };
-                let sse = match mode.get() {
-                    Val::Null | Val::Void => false,
-                    Val::Str(mode) if mode.as_str() == "sse" => true,
-                    Val::Str(mode) if mode.as_str() == "bytes" => false,
-                    _ => return Err(Error::HttpArgs("Http::next's mode is 'sse', or null for bytes".into())),
+                let read = match mode.get() {
+                    Val::Null | Val::Void => ReadMode::Bytes,
+                    Val::Str(mode) if mode.as_str() == "sse" => ReadMode::Sse,
+                    Val::Str(mode) if mode.as_str() == "aws" => ReadMode::Aws,
+                    Val::Str(mode) if mode.as_str() == "bytes" => ReadMode::Bytes,
+                    _ => return Err(Error::HttpArgs("Http::next's mode is 'sse', 'aws', or null for bytes".into())),
                 };
                 let Some(response) = env.stack.pop() else { return Err(Error::StackError) };
                 let id = match response.get() {
@@ -1495,7 +1556,7 @@ impl Instruction for HttpIns {
                     },
                     _ => return Err(Error::HttpArgs("Http::next needs a response from Http::stream".into())),
                 };
-                match next_chunk(graph, id, sse)? {
+                match next_chunk(graph, id, read)? {
                     Next::Value(val) => env.stack.push(Variable::val(val)),
                     Next::Wait(waker) => {
                         // sleep until the download has more, then read again
@@ -2233,21 +2294,29 @@ mod tests {
     }
 
     #[test]
-    fn stream_closes_when_its_call_is_over() {
+    /// A call that returns leaves its streams open for later calls to read (Ex. ai.forward, then ai.forward_next); a
+    /// call that fails closes its own.
+    fn stream_outlives_a_call_that_returns() {
         let (port, _) = script_server(|_| Reply { status: "200 OK", headers: vec![], chunks: chunks(&[("a", 0), ("b", 5000)]) });
         let mut graph = local_graph();
         let res = run(&mut graph, &format!(r#"
             fn leave_open() -> map {{ await Http::stream('http://127.0.0.1:{port}/') }}
         "#));
         assert!(matches!(res, Val::Map(_)));
-        assert_eq!(graph.http_streams.len(), 1, "still registered until something prunes");
         run(&mut graph, "fn another() -> int { 1 }");
-        assert!(graph.http_streams.is_empty(), "the next call closes what the last one left");
+        assert_eq!(graph.http_streams.len(), 1, "a later call doesn't close it");
+        graph.parse_stof_src("fn read_old(resp: map) -> str { (await Http::next(resp)) as str }", None, Profile::default()).unwrap();
+        assert_eq!(graph.call("read_old", None, vec![res]).unwrap(), Val::from("a"), "and can read it");
 
-        // a later call can't read it either: next gives null
-        let resp = res.clone();
-        graph.parse_stof_src("fn read_old(resp: map) -> bool { (await Http::next(resp)) == null }", None, Profile::default()).unwrap();
-        assert_eq!(graph.call("read_old", None, vec![resp]).unwrap(), Val::Bool(true));
+        graph.parse_stof_src(&format!(r#"
+            opened: null
+            fn open_then_fail() {{ self.opened = await Http::stream('http://127.0.0.1:{port}/'); throw('failed'); }}
+            fn the_opened() -> map {{ self.opened }}
+        "#), None, Profile::default()).unwrap();
+        assert!(graph.call("open_then_fail", None, vec![]).is_err());
+        let opened = graph.call("the_opened", None, vec![]).unwrap();
+        graph.parse_stof_src("fn read_gone(resp: map) -> bool { (await Http::next(resp)) == null }", None, Profile::default()).unwrap();
+        assert_eq!(graph.call("read_gone", None, vec![opened]).unwrap(), Val::Bool(true), "closed with the call that failed");
     }
 
     #[test]

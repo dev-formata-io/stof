@@ -105,7 +105,11 @@ OpenAIResponsesAdapter: {
                 } else if (type == 'text') {
                     parts.push_back({'type': 'input_text', 'text': typeof part == 'str' ? part : part.get('text')});
                 } else if (type == 'image') {
-                    parts.push_back({'type': 'input_image', 'image_url': part.get('url') ?? `data:${part.get('media')};base64,${part.get('data')}`});
+                    const image = {'type': 'input_image', 'image_url': part.get('url') ?? `data:${part.get('media')};base64,${part.get('data')}`};
+                    if (part.get('detail') != null) image.insert('detail', part.get('detail'));
+                    parts.push_back(image);
+                } else if (type == 'native' && part.get('format') == 'openai') {
+                    parts.push_back(<Ai>.plain(part.get('data')));
                 }
             }
             if (parts.len() > 0) out.push_back({'role': sender, 'content': parts});
@@ -310,6 +314,16 @@ OpenAIResponsesAdapter: {
     }
 
     /**
+     * Text counts exactly with the 'o200k_base' vocabulary when it's loaded (`ai.vocabulary('o200k_base', ..)`), the
+     * vocabulary of OpenAI's current models; images as the default (`AiAdapter.count_rules`).
+     */
+    fn count_rules(ctx: obj) -> map {
+        const rules = self.count_rules<AiAdapter>(ctx);
+        rules.insert('vocabulary', 'o200k_base');
+        rules
+    }
+
+    /**
      * Responses usage as common usage: `input_tokens` includes cached tokens (and cache writes), so `input` is the
      * rest.
      */
@@ -340,5 +354,283 @@ OpenAIResponsesAdapter: {
             if (reason != null) return reason;
         }
         calls ? 'tool_use' : 'end'
+    }
+
+    /*****************************************************************************
+     * The native format: a Responses request in, and the answer out as the API gives it (Ex. a router in front of
+     * the OpenAI SDK's `responses`).
+     *****************************************************************************/
+
+    /**
+     * A Responses request body (a map) as a common request (a map): `model`, `system` (from `instructions`),
+     * `messages` (from `input`: a function call's output is a tool message, and an assistant's items are one
+     * assistant message), `tools`, `tool_choice`, `parallel`, `max_tokens`, `temperature`, `top_p`, and `stream`.
+     * Fields it doesn't map go in `options`, sent as they are (Ex. `store`, `include`, `previous_response_id`); items
+     * and parts it doesn't map are native parts.
+     */
+    fn decode(body: map) -> map {
+        const out = {'model': body.get('model'), 'messages': [], 'options': map()};
+        const options = out.get('options');
+        const mapped = ['model', 'instructions', 'input', 'tools', 'tool_choice', 'parallel_tool_calls', 'max_output_tokens', 'temperature', 'top_p', 'stream'];
+        for (const (key, value) in body) {
+            if (!mapped.contains(key)) options.insert(key, value);
+        }
+        if (typeof body.get('instructions') == 'str') out.insert('system', body.get('instructions'));
+        if (body.get('max_output_tokens') != null) out.insert('max_tokens', body.get('max_output_tokens'));
+        if (body.get('temperature') != null) out.insert('temperature', body.get('temperature'));
+        if (body.get('top_p') != null) out.insert('top_p', body.get('top_p'));
+        if (body.get('parallel_tool_calls') == false) out.insert('parallel', false);
+        out.insert('stream', body.get('stream') == true);
+
+        const messages = out.get('messages');
+        const input = body.get('input');
+        if (typeof input == 'str') messages.push_back({'role': 'user', 'content': input});
+        for (const item in typeof input == 'list' ? input : []) {
+            const type = item.get('type') ?? 'message';
+            const role = item.get('role');
+            if (type == 'function_call_output') {
+                messages.push_back({'role': 'tool', 'content': [{'type': 'tool_result', 'id': item.get('call_id'), 'content': <Ai>.text_of(item.get('output')), 'error': false}]});
+                continue;
+            }
+            const assistant = type != 'message' || role == 'assistant';
+            if (assistant) {
+                // an assistant's items in a row are one message (the adapter sends them back in their order)
+                if (messages.len() < 1 || messages.back().get('role') != 'assistant') messages.push_back({'role': 'assistant', 'content': []});
+                const parts = messages.back().get('content');
+                if (type == 'function_call') {
+                    const call = {'type': 'tool_call', 'id': item.get('call_id'), 'name': item.get('name'), 'args': <Ai>.parse_json(item.get('arguments') ?? '{}') ?? map()};
+                    if (item.get('id') != null) call.insert('item_id', item.get('id'));
+                    parts.push_back(call);
+                } else if (type == 'message' && item.get('id') == null) {
+                    for (const piece in typeof item.get('content') == 'list' ? item.get('content') : [{'type': 'output_text', 'text': <Ai>.text_of(item.get('content'))}]) {
+                        const text = {'type': 'text', 'text': piece.get('text') ?? ''};
+                        if (item.get('phase') != null) text.insert('phase', item.get('phase'));
+                        parts.push_back(text);
+                    }
+                } else parts.push_back({'type': 'native', 'format': 'openai', 'data': item});
+                continue;
+            }
+            const content = item.get('content');
+            if (typeof content != 'list') {
+                messages.push_back({'role': role, 'content': content ?? ''});
+                continue;
+            }
+            const parts = [];
+            for (const part in content) {
+                const kind = part.get('type');
+                if (kind == 'input_text') parts.push_back({'type': 'text', 'text': part.get('text') ?? ''});
+                else if (kind == 'input_image' && typeof part.get('image_url') == 'str') {
+                    parts.push_back(<Ai>.image_part(part.get('image_url'), part.get('detail')));
+                } else parts.push_back({'type': 'native', 'format': 'openai', 'data': part});
+            }
+            messages.push_back({'role': role, 'content': parts});
+        }
+
+        const tools = body.get('tools');
+        if (tools != null) {
+            let plain = true;
+            const mapped_tools = [];
+            for (const tool in tools) {
+                if (tool.get('type') != 'function') plain = false;
+                for (const (key, value) in tool) {
+                    if (key != 'type' && key != 'name' && key != 'description' && key != 'parameters') plain = false;
+                }
+                mapped_tools.push_back({'name': tool.get('name'), 'description': tool.get('description') ?? '', 'schema': tool.get('parameters')});
+            }
+            const choice = body.get('tool_choice');
+            if (plain) {
+                out.insert('tools', mapped_tools);
+                if (typeof choice == 'str') out.insert('tool_choice', choice);
+                else if (choice != null && choice.get('type') == 'function') out.insert('tool_choice', choice.get('name'));
+                else if (choice != null) options.insert('tool_choice', choice);
+            } else {
+                options.insert('tools', tools);
+                if (choice != null) options.insert('tool_choice', choice);
+            }
+        }
+        out
+    }
+
+    /**
+     * A token count as the Responses API's input token count answers.
+     */
+    fn encode_count(tokens: int) -> str {
+        <Ai>.json({'object': 'response.input_tokens', 'input_tokens': tokens})
+    }
+
+    /**
+     * A whole response as a Responses `response` (JSON).
+     */
+    fn encode(response: obj) -> str {
+        const output = [];
+        const texts = [];
+        let phase = null;
+        for (const part in response.message?.content ?? []) {
+            const type = typeof part == 'str' ? 'text' : part.get('type');
+            const part_phase = typeof part == 'str' ? null : part.get('phase');
+            if ((type != 'text' || part_phase != phase) && texts.len() > 0) {
+                output.push_back(self.message_item(`msg_${nanoid(24)}`, texts.join(''), phase));
+                texts.clear();
+            }
+            if (type == 'text') {
+                texts.push_back(typeof part == 'str' ? part : part.get('text'));
+                phase = part_phase;
+            } else if (type == 'tool_call') {
+                output.push_back({'id': part.get('item_id') ?? `fc_${nanoid(24)}`, 'type': 'function_call', 'status': 'completed', 'call_id': part.get('id'), 'name': part.get('name'), 'arguments': <Ai>.json(<Ai>.plain(part.get('args') ?? map()))});
+            } else if (type == 'native' && part.get('format') == 'openai') {
+                output.push_back(<Ai>.plain(part.get('data')));
+            }
+        }
+        if (texts.len() > 0) output.push_back(self.message_item(`msg_${nanoid(24)}`, texts.join(''), phase));
+        <Ai>.json(self.response_object(response.id ?? `resp_${nanoid(24)}`, response.model ?? '', self.created(), output, response.stop, response.usage))
+    }
+
+    /**
+     * A Responses `response` object: completed, or incomplete when it stopped at max_tokens or a filter.
+     */
+    fn response_object(id: str, model: str, created: int, output: list, stop: unknown, usage: unknown) -> map {
+        let status = 'completed';
+        let incomplete = null;
+        if (stop == 'max_tokens') { status = 'incomplete'; incomplete = {'reason': 'max_output_tokens'}; }
+        else if (stop == 'filter') { status = 'incomplete'; incomplete = {'reason': 'content_filter'}; }
+        const object = {'id': id, 'object': 'response', 'created_at': created, 'status': status, 'model': model, 'output': output, 'error': null, 'incomplete_details': incomplete};
+        if (usage != null) object.insert('usage', self.native_usage(usage));
+        object
+    }
+
+    /**
+     * An assistant output message item.
+     */
+    fn message_item(id: str, text: str, phase: unknown) -> map {
+        const item = {'id': id, 'type': 'message', 'status': 'completed', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': text, 'annotations': []}]};
+        if (phase != null) item.insert('phase', phase);
+        item
+    }
+
+    /**
+     * Common usage as Responses usage: `input_tokens` includes cached tokens (and cache writes).
+     */
+    fn native_usage(usage: unknown) -> map {
+        const cached = usage?.get('cache_read') ?? 0;
+        const input = (usage?.get('input') ?? 0) + cached + (usage?.get('cache_write') ?? 0);
+        const output = usage?.get('output') ?? 0;
+        {
+            'input_tokens': input,
+            'input_tokens_details': {'cached_tokens': cached},
+            'output_tokens': output,
+            'output_tokens_details': {'reasoning_tokens': usage?.get('reasoning') ?? 0},
+            'total_tokens': input + output,
+        }
+    }
+
+    /**
+     * A call's event as Responses server-sent events (a list of maps with `event` and `data`, JSON). The call's
+     * `state` keeps the open item, the output so far (for `response.completed`), and the sequence number.
+     */
+    fn encode_event(state: map, event: map) -> list {
+        const frames = [];
+        if (state.get('output') == null) {
+            state.insert('output', []);
+            state.insert('calls', map());
+            state.insert('sequence', 0);
+        }
+        const send = (data: map) => {
+            data.insert('sequence_number', state.get('sequence'));
+            state.insert('sequence', state.get('sequence') + 1);
+            frames.push_back({'event': data.get('type'), 'data': <Ai>.json(data)});
+        };
+        const index = (): int => state.get('output').len();
+        const close = () => {
+            const open = state.get('open');
+            if (open == null) return;
+            state.insert('open', null);
+            if (open.get('kind') == 'message') {
+                const text = open.get('text').join('');
+                send({'type': 'response.output_text.done', 'item_id': open.get('id'), 'output_index': index(), 'content_index': 0, 'text': text});
+                send({'type': 'response.content_part.done', 'item_id': open.get('id'), 'output_index': index(), 'content_index': 0, 'part': {'type': 'output_text', 'text': text, 'annotations': []}});
+                const item = self.message_item(open.get('id'), text, open.get('phase'));
+                send({'type': 'response.output_item.done', 'output_index': index(), 'item': item});
+                state.get('output').push_back(item);
+            }
+        };
+        const type = event.get('type');
+        if (type == 'start') {
+            state.insert('id', event.get('id') ?? `resp_${nanoid(24)}`);
+            state.insert('model', event.get('model') ?? '');
+            state.insert('created', self.created());
+            const response = self.response_object(state.get('id'), state.get('model'), state.get('created'), [], null, null);
+            response.insert('status', 'in_progress');
+            send({'type': 'response.created', 'response': response});
+        } else if (type == 'text') {
+            const open = state.get('open');
+            if (open == null || open.get('kind') != 'message' || open.get('phase') != event.get('phase')) {
+                close();
+                const id = `msg_${nanoid(24)}`;
+                state.insert('open', {'kind': 'message', 'id': id, 'phase': event.get('phase'), 'text': []});
+                const item = {'id': id, 'type': 'message', 'status': 'in_progress', 'role': 'assistant', 'content': []};
+                if (event.get('phase') != null) item.insert('phase', event.get('phase'));
+                send({'type': 'response.output_item.added', 'output_index': index(), 'item': item});
+                send({'type': 'response.content_part.added', 'item_id': id, 'output_index': index(), 'content_index': 0, 'part': {'type': 'output_text', 'text': '', 'annotations': []}});
+            }
+            state.get('open').get('text').push_back(event.get('text'));
+            send({'type': 'response.output_text.delta', 'item_id': state.get('open').get('id'), 'output_index': index(), 'content_index': 0, 'delta': event.get('text')});
+        } else if (type == 'thinking') {
+            const open = state.get('open');
+            if (open == null || open.get('kind') != 'reasoning') {
+                close();
+                const id = `rs_${nanoid(24)}`;
+                state.insert('open', {'kind': 'reasoning', 'id': id});
+                send({'type': 'response.output_item.added', 'output_index': index(), 'item': {'id': id, 'type': 'reasoning', 'summary': []}});
+                send({'type': 'response.reasoning_summary_part.added', 'item_id': id, 'output_index': index(), 'summary_index': 0, 'part': {'type': 'summary_text', 'text': ''}});
+            }
+            send({'type': 'response.reasoning_summary_text.delta', 'item_id': state.get('open').get('id'), 'output_index': index(), 'summary_index': 0, 'delta': event.get('text')});
+        } else if (type == 'part') {
+            const part = event.get('part');
+            if (part?.get('type') == 'native' && part.get('format') == 'openai') {
+                const item = <Ai>.plain(part.get('data'));
+                const open = state.get('open');
+                if (open == null || open.get('kind') != 'reasoning' || item.get('type') != 'reasoning') {
+                    close();
+                    send({'type': 'response.output_item.added', 'output_index': index(), 'item': item});
+                }
+                state.insert('open', null);
+                send({'type': 'response.output_item.done', 'output_index': index(), 'item': item});
+                state.get('output').push_back(item);
+            }
+        } else if (type == 'tool_call_start') {
+            close();
+            const id = `fc_${nanoid(24)}`;
+            state.get('calls').insert(event.get('id'), {'id': id, 'index': index()});
+            send({'type': 'response.output_item.added', 'output_index': index(), 'item': {'id': id, 'type': 'function_call', 'status': 'in_progress', 'call_id': event.get('id'), 'name': event.get('name'), 'arguments': ''}});
+        } else if (type == 'tool_call_args') {
+            const call = state.get('calls').get(event.get('id'));
+            if (call != null) send({'type': 'response.function_call_arguments.delta', 'item_id': call.get('id'), 'output_index': call.get('index'), 'delta': event.get('delta')});
+        } else if (type == 'tool_call') {
+            close();
+            let call = state.get('calls').get(event.get('id'));
+            const id = event.get('item_id') ?? call?.get('id') ?? `fc_${nanoid(24)}`;
+            const args = <Ai>.json(<Ai>.plain(event.get('args') ?? map()));
+            if (call == null) {
+                call = {'id': id, 'index': index()};
+                send({'type': 'response.output_item.added', 'output_index': index(), 'item': {'id': id, 'type': 'function_call', 'status': 'in_progress', 'call_id': event.get('id'), 'name': event.get('name'), 'arguments': ''}});
+            }
+            send({'type': 'response.function_call_arguments.done', 'item_id': call.get('id'), 'output_index': call.get('index'), 'arguments': args});
+            const item = {'id': id, 'type': 'function_call', 'status': 'completed', 'call_id': event.get('id'), 'name': event.get('name'), 'arguments': args};
+            send({'type': 'response.output_item.done', 'output_index': call.get('index'), 'item': item});
+            state.get('output').push_back(item);
+        } else if (type == 'usage') {
+            state.insert('usage', event.get('usage'));
+        } else if (type == 'stop') {
+            close();
+            const response = self.response_object(state.get('id'), state.get('model'), state.get('created'), state.get('output'), event.get('stop'), state.get('usage'));
+            send({'type': response.get('status') == 'completed' ? 'response.completed' : 'response.incomplete', 'response': response});
+        } else if (type == 'error') {
+            close();
+            const error = event.get('error');
+            const (status, body) = self.encode_error(error);
+            const detail = <Ai>.parse_json(body).get('error');
+            send({'type': 'error', 'code': detail.get('code'), 'message': detail.get('message'), 'param': null});
+        }
+        frames
     }
 }

@@ -156,3 +156,21 @@ Changing: {
         assert_eq(results, ['deep', 'changed', 'gone']);
     }
 }
+
+async fn answer() -> map { {'data': 'x', 'list': [10, 20]} }
+
+#[test]
+/// A parenthesized expression chains like a name does: an index, a field or method, and `?.`, any number of times
+/// (an index after the parentheses used to be dropped, giving the whole value).
+async fn chains_after_parentheses() {
+    assert_eq((await self.answer())['data'], 'x');
+    assert_eq((await self.answer())['list'][1], 20);
+    assert_eq((await self.answer())['list'].len(), 2);
+    const m = {'a': {'b': 1}};
+    assert_eq((m)['a']['b'], 1);
+    assert_eq(([1, 2, 3])[0], 1);
+    assert_eq(('abc').len(), 3);
+    const missing = null;
+    assert_null((missing)?.name);
+    assert_eq((1 + 2), 3);
+}

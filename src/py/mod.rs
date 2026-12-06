@@ -303,6 +303,16 @@ impl Doc {
         }
     }
 
+    #[pyo3(signature = (path, args = None, close = None))]
+    /// Call a function again and again, giving each value it returns as it comes, until it returns None: a call's
+    /// output as it arrives (Ex. `ai.forward_next`, server-sent event text to write as it is). Stopping early (`close()`
+    /// on the iterator, leaving a `with` block, or the iterator being dropped) calls the function `close` with the same
+    /// arguments, when given, so what the call holds is freed (Ex. 'ai.forward_close').
+    /// Ex. `for chunk in doc.iterate('ai.forward_next', [call], close='ai.forward_close'): write(chunk)`
+    pub fn iterate(slf: &Bound<'_, Self>, path: String, args: Option<Py<PyAny>>, close: Option<String>) -> DocIter {
+        DocIter { doc: slf.clone().unbind(), path, args, close, done: false }
+    }
+
     #[pyo3(signature = (path, args = None, id = None, timeout = None))]
     /// Call a singular function in the document by path.
     /// Arguments are a list (Ex. `doc.call('total', [21])`), a single value, or omitted/None for no arguments.
@@ -902,12 +912,82 @@ impl Doc {
 }
 
 
+#[pyclass]
+/// What `Doc.iterate` gives: an iterator over a function's results until it returns None (also a context manager).
+pub struct DocIter {
+    doc: Py<Doc>,
+    path: String,
+    args: Option<Py<PyAny>>,
+    close: Option<String>,
+    done: bool,
+}
+
+impl DocIter {
+    /// Stop early: call the close function (once), unless the results already ended.
+    fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
+        if self.done { return Ok(()); }
+        self.done = true;
+        if let Some(close) = self.close.clone() {
+            let args = self.args.as_ref().map(|args| args.bind(py).clone());
+            self.doc.get().call(py, &close, args.as_ref(), None, None)?;
+        }
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl DocIter {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        if self.done { return Ok(None); }
+        let args = self.args.as_ref().map(|args| args.bind(py).clone());
+        let value = match self.doc.get().call(py, &self.path, args.as_ref(), None, None) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = self.finish(py); // an error ends it: free what the call holds
+                return Err(error);
+            },
+        };
+        if value.is_none() {
+            self.done = true;
+            return Ok(None);
+        }
+        Ok(Some(value))
+    }
+
+    /// Stop early, calling the close function (once). Nothing to do once the results ended.
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.finish(py)
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (*_exc))]
+    fn __exit__(&mut self, py: Python<'_>, _exc: &Bound<'_, pyo3::types::PyTuple>) -> PyResult<bool> {
+        self.finish(py)?;
+        Ok(false)
+    }
+}
+
+impl Drop for DocIter {
+    fn drop(&mut self) {
+        if self.done || self.close.is_none() { return; }
+        Python::attach(|py| { let _ = self.finish(py); });
+    }
+}
+
+
 #[pymodule]
 /// Python module implemented in Rust.
 /// Name must match the lib name in Cargo.toml
 mod pystof {
     #[pymodule_export]
-    use super::Doc;
+    use super::{Doc, DocIter};
 }
 
 

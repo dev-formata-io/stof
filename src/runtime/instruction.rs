@@ -302,7 +302,6 @@ impl Instructions {
         self.take_pending();
         if self.markers.is_empty() { self.markers.push(None); }
         let keep_count = limit > 0;
-        let mut since_clock_check: u32 = 0;
         let mut confined_late = false; // a confined part ran past its own time (an error code outside it can catch)
         'exec_loop: loop {
             if keep_count {
@@ -316,10 +315,11 @@ impl Instructions {
                 limit -= 1;
             }
 
-            // enforce max execution time (reading the clock every instruction was a measurable cost: check every 256)
-            since_clock_check += 1;
-            if since_clock_check >= 256 {
-                since_clock_check = 0;
+            // enforce max execution time (reading the clock every instruction was a measurable cost: check every 256,
+            // counted on the process, so turns shorter than that, with several processes running, are still checked)
+            env.since_clock_check += 1;
+            if env.since_clock_check >= 256 {
+                env.since_clock_check = 0;
                 if env.stop.as_ref().is_some_and(|stop| stop.stopped()) {
                     return Ok(ProcRes::Exit(None)); // the host stopped this call (the runtime ends the rest)
                 }

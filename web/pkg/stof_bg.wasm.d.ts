@@ -2,9 +2,11 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const __wbg_stof_free: (a: number, b: number) => void;
+export const __wbg_stofaws_free: (a: number, b: number) => void;
 export const __wbg_stoffunc_free: (a: number, b: number) => void;
 export const __wbg_stofsse_free: (a: number, b: number) => void;
 export const __wbg_stoftask_free: (a: number, b: number) => void;
+export const awsSign: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number, number];
 export const start: () => void;
 export const stofEdit: (a: number, b: number, c: number, d: number) => [number, number, number, number];
 export const stofGenerateKey: () => [number, number];
@@ -48,6 +50,9 @@ export const stof_sync_call: (a: number, b: number, c: number, d: any) => [numbe
 export const stof_sync_call_source: (a: number, b: number, c: number, d: any, e: any) => [number, number, number];
 export const stof_sync_run: (a: number, b: any) => [number, number, number, number];
 export const stof_unseal: (a: number, b: number, c: number) => [number, number];
+export const stofaws_new: () => number;
+export const stofaws_next: (a: number) => [number, number, number];
+export const stofaws_push: (a: number, b: number, c: number) => void;
 export const stoffunc_docid: (a: number) => [number, number];
 export const stoffunc_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: any, h: number) => number;
 export const stoffunc_setParams: (a: number, b: number, c: number) => void;

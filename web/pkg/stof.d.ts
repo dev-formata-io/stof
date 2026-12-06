@@ -189,6 +189,24 @@ export class Stof {
 }
 
 /**
+ * AWS event stream messages from a streamed body (http.ts Http.next(resp, 'aws'), Ex. Bedrock's): the same reader
+ * the native runtime uses. Push the bytes as they arrive, then take whole messages.
+ */
+export class StofAws {
+    free(): void;
+    [Symbol.dispose](): void;
+    constructor();
+    /**
+     * The next whole message as a Map (event, type, data), or null. A message that can't be read throws.
+     */
+    next(): any;
+    /**
+     * Add bytes that arrived.
+     */
+    push(bytes: Uint8Array): void;
+}
+
+/**
  * JS Library Function.
  */
 export class StofFunc {
@@ -237,6 +255,13 @@ export class StofTask {
     [Symbol.dispose](): void;
 }
 
+/**
+ * The headers that sign a request with AWS Signature Version 4 (http.ts, for Http's `sign`): the same signing the
+ * native runtime does. `key` is the host's key, already in place of its placeholder; `amz_date` the time (Ex.
+ * 20150830T123600Z). Gives a Map of header names to values.
+ */
+export function awsSign(method: string, url: string, body: Uint8Array, key: string, region: string, service: string, amz_date: string): Map<any, any>;
+
 export function start(): void;
 
 /**
@@ -274,9 +299,11 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_stof_free: (a: number, b: number) => void;
+    readonly __wbg_stofaws_free: (a: number, b: number) => void;
     readonly __wbg_stoffunc_free: (a: number, b: number) => void;
     readonly __wbg_stofsse_free: (a: number, b: number) => void;
     readonly __wbg_stoftask_free: (a: number, b: number) => void;
+    readonly awsSign: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number) => [number, number, number];
     readonly start: () => void;
     readonly stofEdit: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly stofGenerateKey: () => [number, number];
@@ -320,6 +347,9 @@ export interface InitOutput {
     readonly stof_sync_call_source: (a: number, b: number, c: number, d: any, e: any) => [number, number, number];
     readonly stof_sync_run: (a: number, b: any) => [number, number, number, number];
     readonly stof_unseal: (a: number, b: number, c: number) => [number, number];
+    readonly stofaws_new: () => number;
+    readonly stofaws_next: (a: number) => [number, number, number];
+    readonly stofaws_push: (a: number, b: number, c: number) => void;
     readonly stoffunc_docid: (a: number) => [number, number];
     readonly stoffunc_new: (a: number, b: number, c: number, d: number, e: number, f: number, g: any, h: number) => number;
     readonly stoffunc_setParams: (a: number, b: number, c: number) => void;

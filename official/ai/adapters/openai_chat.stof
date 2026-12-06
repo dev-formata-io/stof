@@ -99,7 +99,11 @@ OpenAIChatAdapter: {
                     parts.push_back({'type': 'text', 'text': typeof part == 'str' ? part : part.get('text')});
                 } else if (type == 'image') {
                     const url = part.get('url') ?? `data:${part.get('media')};base64,${part.get('data')}`;
-                    parts.push_back({'type': 'image_url', 'image_url': {'url': url}});
+                    const image = {'url': url};
+                    if (part.get('detail') != null) image.insert('detail', part.get('detail'));
+                    parts.push_back({'type': 'image_url', 'image_url': image});
+                } else if (type == 'native' && part.get('format') == 'openai_chat') {
+                    parts.push_back(<Ai>.plain(part.get('data')));
                 }
             }
             if (parts.len() > 0) out.push_back({'role': role == 'tool' ? 'user' : role, 'content': parts});
@@ -306,6 +310,211 @@ OpenAIChatAdapter: {
         if (reason == 'tool_calls' || reason == 'function_call') return 'tool_use';
         if (reason == 'content_filter') return 'filter';
         reason
+    }
+
+
+    /*****************************************************************************
+     * The native format: a Chat Completions request in, and the answer out as the API gives it (Ex. a router in
+     * front of the OpenAI SDK).
+     *****************************************************************************/
+
+    /**
+     * A Chat Completions request body (a map) as a common request (a map): `model`, `messages` (system and developer
+     * messages stay messages), `tools`, `tool_choice`, `parallel`, `max_tokens`, `stop`, `temperature`, `top_p`, and
+     * `stream`. Fields it doesn't map go in `options`, sent as they are; so do tools it would lose something from (Ex.
+     * `strict`), and content parts it doesn't map are native parts.
+     */
+    fn decode(body: map) -> map {
+        const out = {'model': body.get('model'), 'messages': [], 'options': map()};
+        const options = out.get('options');
+        const mapped = ['model', 'messages', 'tools', 'tool_choice', 'parallel_tool_calls', 'max_tokens', 'max_completion_tokens', 'stop', 'temperature', 'top_p', 'stream', 'stream_options'];
+        for (const (key, value) in body) {
+            if (!mapped.contains(key)) options.insert(key, value);
+        }
+        const max = body.get('max_completion_tokens') ?? body.get('max_tokens');
+        if (max != null) out.insert('max_tokens', max);
+        if (body.get('stop') != null) out.insert('stop', body.get('stop'));
+        if (body.get('temperature') != null) out.insert('temperature', body.get('temperature'));
+        if (body.get('top_p') != null) out.insert('top_p', body.get('top_p'));
+        if (body.get('parallel_tool_calls') == false) out.insert('parallel', false);
+        out.insert('stream', body.get('stream') == true);
+
+        for (const message in body.get('messages') ?? []) {
+            const role = message.get('role');
+            const content = message.get('content');
+            if (role == 'tool') {
+                out.get('messages').push_back({'role': 'tool', 'content': [{'type': 'tool_result', 'id': message.get('tool_call_id'), 'content': <Ai>.text_of(content), 'error': false}]});
+                continue;
+            }
+            if (role == 'assistant') {
+                const parts = [];
+                const text = <Ai>.text_of(content);
+                if (text != '') parts.push_back({'type': 'text', 'text': text});
+                for (const call in message.get('tool_calls') ?? []) {
+                    const func = call.get('function') ?? map();
+                    parts.push_back({'type': 'tool_call', 'id': call.get('id'), 'name': func.get('name'), 'args': <Ai>.parse_json(func.get('arguments') ?? '{}') ?? map()});
+                }
+                out.get('messages').push_back({'role': 'assistant', 'content': parts});
+                continue;
+            }
+            if (typeof content != 'list') {
+                out.get('messages').push_back({'role': role, 'content': content ?? ''});
+                continue;
+            }
+            const parts = [];
+            for (const part in content) {
+                const type = part.get('type');
+                const image = part.get('image_url');
+                if (type == 'text') parts.push_back({'type': 'text', 'text': part.get('text') ?? ''});
+                else if (type == 'image_url' && image != null) {
+                    parts.push_back(<Ai>.image_part(image.get('url') ?? '', image.get('detail')));
+                } else parts.push_back({'type': 'native', 'format': 'openai_chat', 'data': part});
+            }
+            out.get('messages').push_back({'role': role, 'content': parts});
+        }
+
+        const tools = body.get('tools');
+        if (tools != null) {
+            let plain = true;
+            const mapped_tools = [];
+            for (const tool in tools) {
+                const func = tool.get('function') ?? map();
+                if (tool.get('type') != 'function' || tool.len() != 2) plain = false;
+                for (const (key, value) in func) {
+                    if (key != 'name' && key != 'description' && key != 'parameters') plain = false;
+                }
+                mapped_tools.push_back({'name': func.get('name'), 'description': func.get('description') ?? '', 'schema': func.get('parameters')});
+            }
+            const choice = body.get('tool_choice');
+            if (plain) {
+                out.insert('tools', mapped_tools);
+                if (typeof choice == 'str') out.insert('tool_choice', choice);
+                else if (choice != null) out.insert('tool_choice', choice.get('function')?.get('name'));
+            } else {
+                options.insert('tools', tools);
+                if (choice != null) options.insert('tool_choice', choice);
+            }
+        }
+        out
+    }
+
+    /**
+     * A whole response as a Chat Completions `chat.completion` (JSON).
+     */
+    fn encode(response: obj) -> str {
+        const texts = [];
+        const calls = [];
+        for (const part in response.message?.content ?? []) {
+            const type = typeof part == 'str' ? 'text' : part.get('type');
+            if (type == 'text') texts.push_back(typeof part == 'str' ? part : part.get('text'));
+            else if (type == 'tool_call') calls.push_back({'id': part.get('id'), 'type': 'function', 'function': {'name': part.get('name'), 'arguments': <Ai>.json(<Ai>.plain(part.get('args') ?? map()))}});
+        }
+        const message = {'role': 'assistant', 'content': texts.len() > 0 ? texts.join('') : null, 'refusal': null};
+        if (calls.len() > 0) message.insert('tool_calls', calls);
+        <Ai>.json({
+            'id': response.id ?? `chatcmpl-${nanoid(24)}`,
+            'object': 'chat.completion',
+            'created': self.created(),
+            'model': response.model ?? '',
+            'choices': [{'index': 0, 'message': message, 'finish_reason': self.native_stop(response.stop), 'logprobs': null}],
+            'usage': self.native_usage(response.usage),
+        })
+    }
+
+    /**
+     * A call's event as Chat Completions chunks (a list of maps with `data`, JSON, and the last `[DONE]`). The
+     * call's `state` keeps the id, model, and the tool calls' indexes between events.
+     */
+    fn encode_event(state: map, event: map) -> list {
+        const frames = [];
+        if (state.get('calls') == null) state.insert('calls', map());
+        const chunk = (delta: map, finish: unknown) => {
+            frames.push_back({'event': null, 'data': <Ai>.json({'id': state.get('id'), 'object': 'chat.completion.chunk', 'created': state.get('created'), 'model': state.get('model'), 'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish, 'logprobs': null}]})});
+        };
+        const start_call = (id: str, name: str) => {
+            const index = state.get('calls').len();
+            state.get('calls').insert(id, index);
+            chunk({'tool_calls': [{'index': index, 'id': id, 'type': 'function', 'function': {'name': name, 'arguments': ''}}]}, null);
+        };
+        const type = event.get('type');
+        if (type == 'start') {
+            state.insert('id', event.get('id') ?? `chatcmpl-${nanoid(24)}`);
+            state.insert('model', event.get('model') ?? '');
+            state.insert('created', self.created());
+            chunk({'role': 'assistant', 'content': '', 'refusal': null}, null);
+        } else if (type == 'text') {
+            chunk({'content': event.get('text')}, null);
+        } else if (type == 'tool_call_start') {
+            start_call(event.get('id'), event.get('name'));
+        } else if (type == 'tool_call_args') {
+            const index = state.get('calls').get(event.get('id'));
+            if (index != null) chunk({'tool_calls': [{'index': index, 'function': {'arguments': event.get('delta')}}]}, null);
+        } else if (type == 'tool_call') {
+            if (state.get('calls').get(event.get('id')) == null) {
+                // a whole call (from a provider that doesn't stream its arguments): its arguments as one piece
+                start_call(event.get('id'), event.get('name'));
+                chunk({'tool_calls': [{'index': state.get('calls').get(event.get('id')), 'function': {'arguments': <Ai>.json(<Ai>.plain(event.get('args') ?? map()))}}]}, null);
+            }
+        } else if (type == 'usage') {
+            state.insert('usage', event.get('usage'));
+        } else if (type == 'stop') {
+            chunk(map(), self.native_stop(event.get('stop')));
+            if (state.get('usage') != null) {
+                frames.push_back({'event': null, 'data': <Ai>.json({'id': state.get('id'), 'object': 'chat.completion.chunk', 'created': state.get('created'), 'model': state.get('model'), 'choices': [], 'usage': self.native_usage(state.get('usage'))})});
+            }
+            frames.push_back({'event': null, 'data': '[DONE]'});
+        } else if (type == 'error') {
+            const (status, body) = self.encode_error(event.get('error'));
+            frames.push_back({'event': null, 'data': body});
+        }
+        frames
+    }
+
+    /**
+     * An error map as the API answers it: the HTTP status and the JSON body, so an SDK raises its usual error (Ex. a
+     * `rate_limit` is a 429, a `RateLimitError`). A refusal by a hook (`denied`) is a 403, a `PermissionDeniedError`
+     * (an SDK doesn't retry it).
+     */
+    fn encode_error(error: map) -> (int, str) {
+        const kind = error.get('kind');
+        const types = {'bad_request': 'invalid_request_error', 'too_long': 'invalid_request_error', 'auth': 'invalid_request_error', 'denied': 'permission_error', 'quota': 'permission_error', 'rate_limit': 'requests'};
+        const codes = {'too_long': 'context_length_exceeded', 'auth': 'invalid_api_key', 'quota': 'insufficient_quota', 'rate_limit': 'rate_limit_exceeded'};
+        (<Ai>.error_status(kind), <Ai>.json({'error': {'message': error.get('message') ?? kind ?? 'error', 'type': types.get(kind) ?? 'server_error', 'param': null, 'code': codes.get(kind)}}))
+    }
+
+    /**
+     * A common stop as a finish reason.
+     */
+    fn native_stop(stop: unknown) -> unknown {
+        if (stop == null) return null;
+        if (stop == 'end' || stop == 'stop_sequence') return 'stop';
+        if (stop == 'max_tokens') return 'length';
+        if (stop == 'tool_use') return 'tool_calls';
+        if (stop == 'filter') return 'content_filter';
+        'stop'
+    }
+
+    /**
+     * Common usage as Chat Completions usage: `prompt_tokens` includes cached tokens.
+     */
+    fn native_usage(usage: unknown) -> map {
+        const cached = usage?.get('cache_read') ?? 0;
+        const prompt = (usage?.get('input') ?? 0) + cached + (usage?.get('cache_write') ?? 0);
+        const completion = usage?.get('output') ?? 0;
+        {
+            'prompt_tokens': prompt,
+            'completion_tokens': completion,
+            'total_tokens': prompt + completion,
+            'prompt_tokens_details': {'cached_tokens': cached},
+            'completion_tokens_details': {'reasoning_tokens': usage?.get('reasoning') ?? 0},
+        }
+    }
+
+    /**
+     * Now, in Unix seconds (a response's `created`).
+     */
+    fn created() -> int {
+        Num::floor(Time::now() / 1000) as int
     }
 
 

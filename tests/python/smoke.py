@@ -622,6 +622,35 @@ def ai_package():
     other.parse("import '@formata/ai';\nAi ai: {}")
     assert other.get('AiAdapters') is not None, "import '@formata/ai' without a file"
 
+def forwarded_stream():
+    doc = Doc()
+    doc.ai()
+    finished = []
+    def local(call):
+        try:
+            yield {'type': 'start', 'id': 'r1', 'model': call['model']}
+            yield {'type': 'text', 'text': 'hel'}
+            yield {'type': 'text', 'text': 'lo'}
+            yield {'type': 'stop', 'stop': 'end'}
+        finally:
+            finished.append(True)
+    doc.ai_provider('local', local)
+    doc.parse("""
+        Ai ai: {}
+        #[init] fn providers() { self.ai.provider('local', {'adapter': 'host'}); }
+    """)
+    # what the Anthropic SDK sends, answered by a provider the host runs: in the Messages API's own events
+    body = '{"model":"m","max_tokens":50,"stream":true,"messages":[{"role":"user","content":"hi"}]}'
+    answer = doc.call('ai.forward', ['anthropic', body, None, 'local'])
+    assert answer['status'] == 200
+    text = ''.join(doc.iterate('ai.forward_next', [answer['stream']], close='ai.forward_close'))
+    assert text.startswith('event: message_start\n') and '"text":"hel"' in text and 'event: message_stop' in text, text
+    assert finished == [True]
+    again = doc.call('ai.forward', ['anthropic', body, None, 'local'])
+    with doc.iterate('ai.forward_next', [again['stream']], close='ai.forward_close') as chunks:
+        next(chunks)
+    assert len(finished) == 2, "leaving early closed the call, and the provider's generator with it"
+
 def keys():
     secret = Doc.generate_key(); public = Doc.public_key(secret)
     assert secret != Doc.generate_key()
@@ -689,7 +718,7 @@ def cloned():
     assert twin.call('one') == 1, 'still works once the original is gone'
 
 for name, fn in [('empty document', empty_document), ('calls', calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('values', values), ('memory limit', memory_limit),
-                 ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login), ('AI package', ai_package), ('collected', collected), ('cloned', cloned)]:
+                 ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login), ('AI package', ai_package), ('forwarded stream', forwarded_stream), ('collected', collected), ('cloned', cloned)]:
     check(name, fn)
 print(f'{failed} failed' if failed else 'all ok')
 raise SystemExit(1 if failed else 0)

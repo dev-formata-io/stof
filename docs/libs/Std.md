@@ -498,10 +498,11 @@ set_env("HOST", "localhost");
 ```
 
 
-# Std::sha256(data: str | blob) -> str
-The SHA-256 of text (its UTF-8 bytes) or a blob, as lowercase hex: the same as any other SHA-256 of those bytes, so another system can check it (Ex. a hash a protocol sends). For a part of the document (its logic and structure), use `digest`.
+# Std::sha256(data: str | blob, key: str | blob = null) -> str
+The SHA-256 of text (its UTF-8 bytes) or a blob, as lowercase hex: the same as any other SHA-256 of those bytes, so another system can check it (Ex. a hash a protocol sends). With a `key`, the HMAC-SHA256 instead (Ex. to check a webhook's signature). A key from `Http::secret` can't be read: Http signs requests with it (`sign`). For a part of the document (its logic and structure), use `digest`.
 ```rust
 assert_eq(sha256('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+assert_eq(sha256('what do ya want for nothing?', 'Jefe'), '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843');
 ```
 
 

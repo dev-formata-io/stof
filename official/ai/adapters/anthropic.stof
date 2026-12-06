@@ -186,11 +186,22 @@ AnthropicAdapter: {
      *****************************************************************************/
 
     /**
-     * The request's input tokens, from the API's token counting endpoint (free, with its own rate limit). An error
-     * from it is thrown (an error map), like a call's.
+     * Images count by Claude's rule: 28-pixel patches, within the high-resolution limits of Claude 4.7 and later (a
+     * 2576-pixel long edge and 4784 patches), the higher count when the model's tier isn't known. Text is estimated
+     * (Claude's vocabulary isn't public).
+     */
+    fn count_rules(ctx: obj) -> map {
+        {'image': {'kind': 'patch', 'size': 28, 'max_edge': 2576, 'max_patches': 4784}}
+    }
+
+    /**
+     * With the provider's `count: 'api'`, the request's input tokens from the API's token counting endpoint (free,
+     * with its own rate limit, and a network call); an error from it is thrown (an error map), like a call's.
+     * Otherwise null, and Ai counts locally.
      */
     async fn count(ctx: obj) -> unknown {
         const provider = ctx.provider;
+        if (provider.get('count') != 'api') return null;
         const body = self.body(ctx);
         for (const (key, value) in <Ai>.plain_fields(provider.get('options'))) {
             if (key == 'thinking' || key == 'output_config' || key == 'cache_control') body.insert(key, value);
@@ -372,6 +383,224 @@ AnthropicAdapter: {
         if (reason == null || reason == 'end_turn') return 'end';
         if (reason == 'refusal') return 'filter';
         reason
+    }
+
+
+    /*****************************************************************************
+     * The native format: a Messages API request in, and the answer out as the API gives it (Ex. a router in front
+     * of the Anthropic SDK).
+     *****************************************************************************/
+
+    /**
+     * A Messages API request body (a map) as a common request (a map): `model`, `system`, `messages`, `tools`,
+     * `tool_choice`, `parallel`, `max_tokens`, `stop`, `temperature`, `top_p`, and `stream` (whether it asked to
+     * stream). Fields it doesn't map go in `options`, sent as they are; so do blocks it doesn't map (as native parts),
+     * and a system prompt or tools it would lose something from (Ex. `cache_control`, or a server tool).
+     */
+    fn decode(body: map) -> map {
+        const out = {'model': body.get('model'), 'messages': [], 'options': map()};
+        const options = out.get('options');
+        const mapped = ['model', 'system', 'messages', 'tools', 'tool_choice', 'max_tokens', 'stop_sequences', 'temperature', 'top_p', 'stream'];
+        for (const (key, value) in body) {
+            if (!mapped.contains(key)) options.insert(key, value);
+        }
+        if (body.get('max_tokens') != null) out.insert('max_tokens', body.get('max_tokens'));
+        if (body.get('stop_sequences') != null) out.insert('stop', body.get('stop_sequences'));
+        if (body.get('temperature') != null) out.insert('temperature', body.get('temperature'));
+        if (body.get('top_p') != null) out.insert('top_p', body.get('top_p'));
+        out.insert('stream', body.get('stream') == true);
+
+        const system = body.get('system');
+        if (typeof system == 'str') out.insert('system', system);
+        else if (typeof system == 'list') {
+            const texts = [];
+            let plain = true;
+            for (const block in system) {
+                if (block.get('type') != 'text' || block.len() != 2) plain = false;
+                texts.push_back(block.get('text') ?? '');
+            }
+            if (plain) out.insert('system', texts.join('\n\n'));
+            else options.insert('system', system);
+        }
+
+        for (const message in body.get('messages') ?? []) {
+            const role = message.get('role');
+            const content = message.get('content');
+            if (typeof content != 'list') {
+                out.get('messages').push_back({'role': role, 'content': content ?? ''});
+                continue;
+            }
+            const parts = [];
+            const results = [];
+            for (const block in content) {
+                const type = block.get('type');
+                if (type == 'text' && block.len() == 2) parts.push_back({'type': 'text', 'text': block.get('text') ?? ''});
+                else if (type == 'image' && block.len() == 2 && block.get('source')?.get('type') == 'base64') {
+                    parts.push_back({'type': 'image', 'media': block.get('source').get('media_type'), 'data': block.get('source').get('data')});
+                } else if (type == 'image' && block.len() == 2 && block.get('source')?.get('type') == 'url') {
+                    parts.push_back({'type': 'image', 'url': block.get('source').get('url')});
+                } else if (type == 'tool_use') {
+                    parts.push_back({'type': 'tool_call', 'id': block.get('id'), 'name': block.get('name'), 'args': block.get('input') ?? map()});
+                } else if (type == 'tool_result' && block.get('cache_control') == null) {
+                    results.push_back({'type': 'tool_result', 'id': block.get('tool_use_id'), 'content': <Ai>.text_of(block.get('content')), 'error': block.get('is_error') == true});
+                } else if (type == 'thinking') {
+                    parts.push_back({'type': 'thinking', 'text': block.get('thinking') ?? '', 'signature': block.get('signature')});
+                } else {
+                    parts.push_back({'type': 'native', 'format': 'anthropic', 'data': block});
+                }
+            }
+            // tool results are a tool message before the rest of the user's turn (the adapter puts them back together)
+            if (results.len() > 0) out.get('messages').push_back({'role': 'tool', 'content': results});
+            if (parts.len() > 0) out.get('messages').push_back({'role': role, 'content': parts});
+        }
+
+        const tools = body.get('tools');
+        if (tools != null) {
+            let plain = true;
+            const mapped_tools = [];
+            for (const tool in tools) {
+                if (tool.get('type') != null && tool.get('type') != 'custom') plain = false;
+                if (tool.get('cache_control') != null) plain = false;
+                mapped_tools.push_back({'name': tool.get('name'), 'description': tool.get('description') ?? '', 'schema': tool.get('input_schema')});
+            }
+            const choice = body.get('tool_choice');
+            if (plain) {
+                out.insert('tools', mapped_tools);
+                if (choice != null) {
+                    const kind = choice.get('type');
+                    if (kind == 'any') out.insert('tool_choice', 'required');
+                    else if (kind == 'tool') out.insert('tool_choice', choice.get('name'));
+                    else if (kind == 'none') out.insert('tool_choice', 'none');
+                    else if (kind == 'auto') out.insert('tool_choice', 'auto');
+                    if (choice.get('disable_parallel_tool_use') == true) out.insert('parallel', false);
+                }
+            } else {
+                options.insert('tools', tools);
+                if (choice != null) options.insert('tool_choice', choice);
+            }
+        }
+        out
+    }
+
+    /**
+     * A whole response as the Messages API's JSON.
+     */
+    fn encode(response: obj) -> str {
+        const content = [];
+        for (const part in response.message?.content ?? []) {
+            const type = typeof part == 'str' ? 'text' : part.get('type');
+            if (type == 'text') content.push_back({'type': 'text', 'text': typeof part == 'str' ? part : part.get('text')});
+            else if (type == 'thinking') content.push_back({'type': 'thinking', 'thinking': part.get('text') ?? '', 'signature': part.get('signature') ?? ''});
+            else if (type == 'tool_call') content.push_back({'type': 'tool_use', 'id': part.get('id'), 'name': part.get('name'), 'input': <Ai>.plain(part.get('args') ?? map())});
+            else if (type == 'native' && part.get('format') == 'anthropic') content.push_back(<Ai>.plain(part.get('data')));
+        }
+        <Ai>.json({
+            'id': response.id ?? `msg_${nanoid(24)}`,
+            'type': 'message',
+            'role': 'assistant',
+            'model': response.model ?? '',
+            'content': content,
+            'stop_reason': self.native_stop(response.stop),
+            'stop_sequence': null,
+            'usage': self.native_usage(response.usage),
+        })
+    }
+
+    /**
+     * A call's event as the Messages API's server-sent events (a list of maps with `event` and `data`, JSON). The
+     * call's `state` keeps the open block between events.
+     */
+    fn encode_event(state: map, event: map) -> list {
+        const frames = [];
+        const send = (name: str, data: map) => frames.push_back({'event': name, 'data': <Ai>.json(data)});
+        const close = () => {
+            if (state.get('open') != null) {
+                send('content_block_stop', {'type': 'content_block_stop', 'index': state.get('index')});
+                state.insert('open', null);
+            }
+        };
+        const open = (kind: str, block: map) => {
+            close();
+            state.insert('index', (state.get('index') ?? -1) + 1);
+            state.insert('open', kind);
+            send('content_block_start', {'type': 'content_block_start', 'index': state.get('index'), 'content_block': block});
+        };
+        const delta = (data: map) => send('content_block_delta', {'type': 'content_block_delta', 'index': state.get('index'), 'delta': data});
+        const type = event.get('type');
+        if (type == 'start') {
+            send('message_start', {'type': 'message_start', 'message': {'id': event.get('id') ?? `msg_${nanoid(24)}`, 'type': 'message', 'role': 'assistant', 'model': event.get('model') ?? '', 'content': [], 'stop_reason': null, 'stop_sequence': null, 'usage': {'input_tokens': 0, 'output_tokens': 0}}});
+        } else if (type == 'text') {
+            if (state.get('open') != 'text') open('text', {'type': 'text', 'text': ''});
+            delta({'type': 'text_delta', 'text': event.get('text')});
+        } else if (type == 'thinking') {
+            if (state.get('open') != 'thinking') open('thinking', {'type': 'thinking', 'thinking': ''});
+            delta({'type': 'thinking_delta', 'thinking': event.get('text')});
+        } else if (type == 'thinking_signature') {
+            if (state.get('open') != 'thinking') open('thinking', {'type': 'thinking', 'thinking': ''});
+            delta({'type': 'signature_delta', 'signature': event.get('signature')});
+        } else if (type == 'tool_call_start') {
+            open('tool:' + event.get('id'), {'type': 'tool_use', 'id': event.get('id'), 'name': event.get('name'), 'input': map()});
+        } else if (type == 'tool_call_args') {
+            if (state.get('open') == 'tool:' + event.get('id')) delta({'type': 'input_json_delta', 'partial_json': event.get('delta')});
+        } else if (type == 'tool_call') {
+            if (state.get('open') != 'tool:' + event.get('id')) {
+                // a whole call (from a provider that doesn't stream its arguments): its arguments as one piece
+                open('tool:' + event.get('id'), {'type': 'tool_use', 'id': event.get('id'), 'name': event.get('name'), 'input': map()});
+                delta({'type': 'input_json_delta', 'partial_json': <Ai>.json(<Ai>.plain(event.get('args') ?? map()))});
+            }
+            close();
+        } else if (type == 'part') {
+            const part = event.get('part');
+            if (part?.get('type') == 'native' && part.get('format') == 'anthropic') {
+                open('native', <Ai>.plain(part.get('data')));
+                close();
+            }
+        } else if (type == 'usage') {
+            state.insert('usage', event.get('usage'));
+        } else if (type == 'stop') {
+            close();
+            send('message_delta', {'type': 'message_delta', 'delta': {'stop_reason': self.native_stop(event.get('stop')), 'stop_sequence': null}, 'usage': self.native_usage(state.get('usage'))});
+            send('message_stop', {'type': 'message_stop'});
+        } else if (type == 'error') {
+            close();
+            const (status, body) = self.encode_error(event.get('error'));
+            send('error', <Ai>.parse_json(body));
+        }
+        frames
+    }
+
+    /**
+     * An error map as the Messages API answers it: the HTTP status and the JSON body, so an SDK raises its usual
+     * error (Ex. a `rate_limit` is a 429, a `RateLimitError`). A refusal by a hook (`denied`) is a 403, a
+     * `PermissionDeniedError` (an SDK doesn't retry it).
+     */
+    fn encode_error(error: map) -> (int, str) {
+        const kind = error.get('kind');
+        const types = {'bad_request': 'invalid_request_error', 'too_long': 'invalid_request_error', 'auth': 'authentication_error', 'denied': 'permission_error', 'quota': 'permission_error', 'rate_limit': 'rate_limit_error', 'overloaded': 'overloaded_error', 'timeout': 'timeout_error'};
+        const status = kind == 'overloaded' ? 529 : <Ai>.error_status(kind); // Anthropic's overloaded is its own 529
+        (status, <Ai>.json({'type': 'error', 'error': {'type': types.get(kind) ?? 'api_error', 'message': error.get('message') ?? kind ?? 'error'}}))
+    }
+
+    /**
+     * A common stop as a Messages API stop reason.
+     */
+    fn native_stop(stop: unknown) -> unknown {
+        if (stop == null) return null;
+        if (stop == 'end') return 'end_turn';
+        if (stop == 'filter') return 'refusal';
+        stop
+    }
+
+    /**
+     * Common usage as Messages API usage.
+     */
+    fn native_usage(usage: unknown) -> map {
+        {
+            'input_tokens': usage?.get('input') ?? 0,
+            'output_tokens': usage?.get('output') ?? 0,
+            'cache_read_input_tokens': usage?.get('cache_read') ?? 0,
+            'cache_creation_input_tokens': usage?.get('cache_write') ?? 0,
+        }
     }
 
 

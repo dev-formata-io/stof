@@ -18,7 +18,7 @@
 // the fetch API, with the same checks as the native runtime: allowed hosts, the private network, confined parts'
 // host lists, and keys (Http.secret) put in headers only for their hosts.
 
-import { StofSse } from './pkg/stof.js';
+import { StofAws, StofSse, awsSign } from './pkg/stof.js';
 
 
 type StofHeaders = Map<string, unknown> | Record<string, unknown> | null | undefined;
@@ -158,6 +158,7 @@ async function sendRequest(
     timeout: number | null,
     query: StofHeaders,
     bearer: string | null,
+    sign: StofHeaders,
     scopes: string[][] | null,
     documentKeys: DocumentKeys | null,
 ): Promise<Response> {
@@ -190,6 +191,21 @@ async function sendRequest(
         const [filled, hasKey] = fillSecrets(String(bearer), target, keys);
         keyed ||= hasKey;
         requestHeaders.set('Authorization', `Bearer ${filled}`);
+    }
+    if (sign) {
+        // signed as sent (the query is in the URL), with the host's key in place of its placeholder
+        const fields = new Map(entries(sign));
+        const key = fields.get('aws');
+        if (key == null) throw new Error("sign names how to sign: {'aws': Http::secret(name), 'region': .., 'service': ..}");
+        const region = fields.get('region');
+        const service = fields.get('service');
+        if (region == null || service == null) throw new Error("signing for AWS needs a 'region' and a 'service' (Ex. 'bedrock')");
+        const [filled, hasKey] = fillSecrets(key, target, keys);
+        keyed ||= hasKey;
+        const bytes = body == null ? new Uint8Array() : typeof body === 'string' ? new TextEncoder().encode(body) : body;
+        const now = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, ''); // 20150830T123600Z
+        const signed = awsSign((method || 'get').toUpperCase(), target.href, bytes, filled, region, service, now) as Map<string, string>;
+        for (const [name, value] of signed) requestHeaders.set(name, value);
     }
 
     // On servers (no window), follow redirects here so every hop is checked before it's sent. Browsers keep their
@@ -249,8 +265,9 @@ function responseHead(response: Response): Map<string, unknown> {
  * Http.fetch for JavaScript hosts (added by StofDoc.allowHttp()).
  * Same signature and response map as the native runtime's Http.fetch, so documents behave the same everywhere:
  * Http.fetch(url, method = 'get', body = null, headers = null, timeout (seconds) = null, query = null, bearer = null,
- * max (bytes) = null) -> map { status, ok, headers, content_type, bytes }. A response larger than max (by default the
- * call's memory limit) isn't read: the map is { error } instead.
+ * max (bytes) = null, sign = null) -> map { status, ok, headers, content_type, bytes }. A response larger than max (by
+ * default the call's memory limit) isn't read: the map is { error } instead. `sign` signs the request (AWS Signature
+ * Version 4, with the engine's own signer).
  * From a confined sealed part, Stof adds the host lists it may reach (`scopes`): each must allow every hop.
  * When the document gave itself keys (Http::secret(name, key, hosts)), Stof adds them too (`documentKeys`).
  */
@@ -264,10 +281,11 @@ export async function stofFetch(
     query: StofHeaders = null,
     bearer: string | null = null,
     max: number | null = null,
+    sign: StofHeaders = null,
     scopes: string[][] | null = null,
     documentKeys: DocumentKeys | null = null,
 ): Promise<Map<string, unknown>> {
-    const response = await sendRequest(network, url, method, body, headers, timeout, query, bearer, scopes, documentKeys);
+    const response = await sendRequest(network, url, method, body, headers, timeout, query, bearer, sign, scopes, documentKeys);
     const bytes = await readBody(response, max);
     if (typeof bytes === 'string') return new Map<string, unknown>([['error', bytes]]); // too large: not read
     const result = responseHead(response);
@@ -281,13 +299,15 @@ interface HostStream {
     reader: ReadableStreamDefaultReader<Uint8Array> | null;
     /** The event parser (the engine's own), made on the first Http.next(resp, 'sse'). */
     sse: StofSse | null;
+    /** The AWS event stream reader (the engine's own), made on the first Http.next(resp, 'aws'). */
+    aws?: StofAws | null;
     /** Bytes read but not given out yet. */
     pending: Uint8Array[];
     read: number;
     max: number | null;
     idle: number | null;
     ended: boolean;
-    /** The call that opened it (closed when that call is over). */
+    /** The call that opened it (closed if that call fails or is stopped), or null once it's the document's. */
     owner: number | null;
 }
 
@@ -328,6 +348,13 @@ export class HostStreams {
         }
     }
 
+    /** A call returned: the streams it opened are the document's now (open until read to the end or closed). */
+    release(owner: number): void {
+        for (const stream of this.open.values()) {
+            if (stream.owner === owner) stream.owner = null;
+        }
+    }
+
     get size(): number {
         return this.open.size;
     }
@@ -356,10 +383,11 @@ export async function stofStream(
     bearer: string | null = null,
     max: number | null = null,
     idle: number | null = null,
+    sign: StofHeaders = null,
     scopes: string[][] | null = null,
     documentKeys: DocumentKeys | null = null,
 ): Promise<Map<string, unknown>> {
-    const response = await sendRequest(network, url, method, body, headers, timeout, query, bearer, scopes, documentKeys);
+    const response = await sendRequest(network, url, method, body, headers, timeout, query, bearer, sign, scopes, documentKeys);
     const id = streams.add({
         reader: response.body ? response.body.getReader() : null,
         sse: null,
@@ -407,19 +435,25 @@ function joinChunks(chunks: Uint8Array[]): Uint8Array {
 
 /**
  * Http.next for JavaScript hosts: the next chunk of a streamed body (bytes), or with mode 'sse' the next
- * server-sent event (a map: event, data, id), once it arrives. Null once the body has ended (or the stream was
+ * server-sent event (a map: event, data, id), or with mode 'aws' the next AWS event stream message (a map: event,
+ * type, data), once it arrives. Null once the body has ended (or the stream was
  * closed); an error the download hit is thrown once, and the stream closes.
  */
 export async function stofNext(streams: HostStreams, response: unknown, mode: string | null = null): Promise<unknown> {
     const id = streamId(response);
     if (id === null) throw new Error('Http::next needs a response from Http::stream');
-    if (mode != null && mode !== 'sse' && mode !== 'bytes') throw new Error("Http::next's mode is 'sse', or null for bytes");
+    if (mode != null && mode !== 'sse' && mode !== 'aws' && mode !== 'bytes') throw new Error("Http::next's mode is 'sse', 'aws', or null for bytes");
     const stream = streams.get(id);
     if (!stream) return null;
     const sse = mode === 'sse';
     try {
         for (;;) {
-            if (sse) {
+            if (mode === 'aws') {
+                stream.aws ??= new StofAws();
+                for (const chunk of stream.pending.splice(0)) stream.aws.push(chunk);
+                const message = stream.aws.next();
+                if (message !== null && message !== undefined) return message;
+            } else if (sse) {
                 stream.sse ??= new StofSse();
                 for (const chunk of stream.pending.splice(0)) stream.sse.push(chunk);
                 const event = stream.sse.next(stream.ended);

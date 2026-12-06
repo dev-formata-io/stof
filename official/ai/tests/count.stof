@@ -1,0 +1,137 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+// Tests of counting a request's tokens locally: estimates, loaded vocabularies, count rules by model, and images
+// (sizes read from their headers, counted by the rules providers document).
+
+Ai CountTests: {
+    /// Image headers of known sizes (just the bytes a size is read from), as base64.
+    images: {
+        png_1920x1080: 'iVBORw0KGgoAAAANSUhEUgAAB4AAAAQ4CAIAAABnsVYU'
+        jpeg_1024x1024: '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAQABAADASI='
+        gif_3x2: 'R0lGODdhAwACAIAAAAAAAA=='
+        webp_lossy_300x200: 'UklGRqYAAABXRUJQVlA4IJoAAABwEACdASosAcgAPtE='
+        webp_lossless_301x203: 'UklGRigAAABXRUJQVlA4TBwAAAAvLIEyAAdQgVQIIAA='
+        webp_alpha_640x480: 'UklGRpQCAABXRUJQVlA4WAoAAAAQAAAAfwIA3wEAQUw='
+    }
+
+    /// A small vocabulary (lowercase letters, space, comma, period, then merges), as a tiktoken file.
+    fn vocab_file() -> blob {
+        const lines = [];
+        let rank = 0;
+        for (const c in 'abcdefghijklmnopqrstuvwxyz ,.'.chars()) {
+            lines.push_back(Blob::base64(Blob::from_utf8(c)) + ' ' + (rank as str));
+            rank += 1;
+        }
+        for (const token in ['he', 'll', 'hell', 'hello', ' w', 'or', ' wor', 'ld', ' world']) {
+            lines.push_back(Blob::base64(Blob::from_utf8(token)) + ' ' + (rank as str));
+            rank += 1;
+        }
+        Blob::from_utf8(lines.join('\n'))
+    }
+
+    fn image(name: str) -> map {
+        {'type': 'image', 'media': 'image/png', 'data': self.images.get(name)}
+    }
+
+    #[test]
+    fn image_sizes_come_from_headers() {
+        assert_eq(<Ai>.image_size(self.image('png_1920x1080')), [1920, 1080]);
+        assert_eq(<Ai>.image_size(self.image('jpeg_1024x1024')), [1024, 1024]);
+        assert_eq(<Ai>.image_size(self.image('gif_3x2')), [3, 2]);
+        assert_eq(<Ai>.image_size(self.image('webp_lossy_300x200')), [300, 200]);
+        assert_eq(<Ai>.image_size(self.image('webp_lossless_301x203')), [301, 203]);
+        assert_eq(<Ai>.image_size(self.image('webp_alpha_640x480')), [640, 480]);
+        assert_eq(<Ai>.image_size({'type': 'image', 'url': 'https://example.com/a.png', 'width': 10, 'height': 20}), [10, 20], 'a size given on the part');
+        assert_eq(<Ai>.image_size({'type': 'image', 'url': 'https://example.com/a.png'}), null, "a URL alone has no size");
+        assert_eq(<Ai>.image_size({'type': 'image', 'data': 'bm90IGFuIGltYWdl'}), null, "data that isn't an image");
+    }
+
+    /// The examples in Anthropic's and OpenAI's docs, counted by their rules.
+    #[test]
+    fn images_count_by_the_documented_rules() {
+        const high = {'kind': 'patch', 'size': 28, 'max_edge': 2576, 'max_patches': 4784};
+        const standard = {'kind': 'patch', 'size': 28, 'max_edge': 1568, 'max_patches': 1568};
+        assert_eq(<Ai>.image_tokens(self.image('png_1920x1080'), high), (2691, true), 'Claude high resolution: not resized');
+        assert_eq(<Ai>.image_tokens(self.image('png_1920x1080'), standard), (1560, true), 'Claude standard: resized to 1456x819');
+        assert_eq(<Ai>.image_tokens({'type': 'image', 'width': 3840, 'height': 2160}, high), (4784, true), 'resized to 2576x1449');
+        assert_eq(<Ai>.image_tokens({'type': 'image', 'width': 3840, 'height': 2160}, standard), (1560, true));
+
+        const patches = {'kind': 'patch', 'size': 32, 'max_patches': 30000, 'max_edge': 65535, 'multiplier': 1.2};
+        assert_eq(<Ai>.image_tokens(self.image('jpeg_1024x1024'), patches), (1229, true), '32x32 patches, times 1.2');
+        const tiles = {'kind': 'tile', 'base': 85, 'per_tile': 170};
+        assert_eq(<Ai>.image_tokens(self.image('jpeg_1024x1024'), tiles), (765, true), 'gpt-4o: down to 768x768, 4 tiles');
+        assert_eq(<Ai>.image_tokens({'type': 'image', 'width': 500, 'height': 500}, tiles), (255, true), 'one tile');
+
+        // no size: the most the rule allows, and not exact
+        assert_eq(<Ai>.image_tokens({'type': 'image', 'url': 'https://example.com/a.png'}, high), (4784, false));
+        assert_eq(<Ai>.image_tokens({'type': 'image', 'url': 'https://example.com/a.png'}, tiles), (85 + 170 * 8, false));
+        assert_eq(<Ai>.image_tokens({'type': 'image', 'url': 'https://example.com/a.png'}, {'kind': 'flat', 'tokens': 258}), (258, true));
+    }
+
+    #[test]
+    fn counts_estimate_without_a_vocabulary() {
+        using ai = new Ai {}; // each test has its own Ai: async tests run at the same time
+        ai.provider('count-mock', {'adapter': 'mock'});
+        using request = new { model: 'count-mock/m', system: 'be brief', messages: [new { role: 'user', content: 'hello world' }] };
+        const detail = await ai.count(request, detail = true);
+        assert_eq(detail.get('exact'), false);
+        assert_eq(detail.get('vocabulary'), null);
+        assert_eq(detail.get('tokens'), <Ai>.estimate(request));
+        assert_eq(await ai.count(request), detail.get('tokens'));
+    }
+
+    #[test]
+    fn a_loaded_vocabulary_counts_exactly() {
+        if (!lib('Bpe')) return;
+        using ai = new Ai {};
+        ai.vocabulary('tiny', self.vocab_file());
+        ai.provider('count-exact', {'adapter': 'mock'});
+        ai.count_rules(['count-exact/tiny*'], {'vocabulary': 'tiny'});
+        using request = new { model: 'count-exact/tiny-1', messages: [new { role: 'user', content: 'hello world' }, new { role: 'assistant', content: 'hello' }] };
+        const detail = await ai.count(request, detail = true);
+        assert_eq(detail.get('exact'), true);
+        assert_eq(detail.get('vocabulary'), 'tiny');
+        assert_eq(detail.get('text'), 3, 'hello, world, then hello');
+
+        request.model = 'count-exact/other';
+        assert_eq((await ai.count(request, detail = true)).get('exact'), false, "a model the rules don't name is estimated");
+
+        ai.count_rules(['other'], {'vocabulary': 'tiny', 'message': 3, 'request': 3});
+        const framed = await ai.count(request, detail = true);
+        assert_eq(framed.get('framing'), 9, '3 for each message and 3 for the request');
+        assert_eq(framed.get('tokens'), 12);
+
+        assert(ai.forget_vocabulary('tiny'));
+        assert_not(ai.forget_vocabulary('tiny'));
+        assert_eq((await ai.count(request, detail = true)).get('exact'), false, 'a forgotten vocabulary is estimated');
+    }
+
+    #[test]
+    fn images_count_by_their_adapters_rules() {
+        using ai = new Ai {};
+        ai.provider('count-claude', {'adapter': 'anthropic', 'url': 'http://127.0.0.1:9'});
+        using request = new { model: 'count-claude/claude', messages: [new { role: 'user', content: [self.image('png_1920x1080'), 'what is this?'] }] };
+        const detail = await ai.count(request, detail = true);
+        assert_eq(detail.get('images'), 2691, "Claude's rule, counted here (no call to the counting endpoint)");
+
+        using both = new { model: 'count-claude/claude', messages: [new { role: 'user', content: [self.image('png_1920x1080'), {'type': 'image', 'url': 'https://example.com/a.png'}] }] };
+        assert_eq((await ai.count(both, detail = true)).get('images'), 2691 + 4784, 'an image with no size counts as the most it can be');
+
+        ai.count_rules(['count-claude/*'], {'image': {'kind': 'patch', 'size': 28, 'max_edge': 1568, 'max_patches': 1568}});
+        assert_eq((await ai.count(both, detail = true)).get('images'), 1560 + 1568, "an Ai's rules for a model go over its adapter's");
+    }
+}

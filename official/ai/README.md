@@ -119,9 +119,11 @@ const scratch = new Ai {} on self;               // in code (drop it when you're
 | `intent_model` | `''` | The model intents use when theirs doesn't name one |
 | `intents` | `{}` | The intents this Ai wrote (see Intents) |
 | `write` | `true` | Whether it writes intents (with false, it only runs what was written) |
+| `vocabularies` | `{}` | Vocabularies loaded for exact token counts, by name (see Counting tokens) |
+| `token_rules` | `[]` | How models count tokens, over their adapters' rules (see Counting tokens) |
 
 Functions that use an Ai's providers or settings are called on it: `provider`, `chat`, `stream`, `next`, `close`,
-`count`, `run_tools`, `agent`, `intent`, `build_intents`, `check_intents`, `intent_source`, and `forget_intent` (Ex.
+`count`, `vocabulary`, `forget_vocabulary`, `count_rules`, `run_tools`, `agent`, `intent`, `build_intents`, `check_intents`, `intent_source`, and `forget_intent` (Ex.
 `self.ai.chat(request)`). The rest don't need an instance, so they're static,
 called on the type: `<Ai>.hooks(..)`, `<Ai>.tools(..)`, `<Ai>.tool(..)`, `<Ai>.schema_of(..)`, `<Ai>.plain(..)`,
 `<Ai>.json(..)`, `<Ai>.parse_json(..)`, `<Ai>.usage(..)`, `<Ai>.estimate(..)`, and `<Ai>.failure(..)`.
@@ -157,13 +159,17 @@ self.ai.provider('anthropic', {'adapter': 'anthropic', 'key': 'anthropic'});
 self.ai.provider('groq', {'url': 'https://api.groq.com/openai/v1', 'key': 'groq'});
 self.ai.provider('local', {'url': 'http://localhost:11434/v1'});                 // Ollama: no key
 self.ai.provider('test', {'adapter': 'mock', 'script': [{'text': 'Hi!'}]});       // no network
+self.ai.provider('gemini', {'adapter': 'gemini', 'key': 'gemini'});                // Google AI Studio
+self.ai.provider('bedrock', {'adapter': 'bedrock', 'key': 'aws', 'region': 'us-west-2'}); // signed (SigV4)
+self.ai.provider('vertex', {'adapter': 'vertex', 'key': 'gcp', 'vertex': {'project': 'acme'}}); // Claude on Vertex
+self.ai.provider('azure', {'adapter': 'azure', 'key': 'azure', 'resource': 'acme'}); // Azure OpenAI
 ```
 
 Give `config` as a map. These fields are read:
 
 | Field | Meaning |
 |---|---|
-| `adapter` | `'openai_chat'` (the default), `'openai'`, `'anthropic'`, `'mock'`, the name of another adapter in `<Ai>.adapters`, or an adapter object (see Adapters) |
+| `adapter` | `'openai_chat'` (the default), `'openai'`, `'anthropic'`, `'gemini'`, `'bedrock'`, `'vertex'`, `'azure'`, `'mock'`, `'host'`, the name of another adapter in `<Ai>.adapters`, or an adapter object (see Adapters) |
 | `url` | The API's base URL (`openai_chat` and `openai`: `https://api.openai.com/v1`, `anthropic`: `https://api.anthropic.com`, by default) |
 | `key` | The name of a key the host gave (`secret(name, key, hosts)`), or the document gave itself (`Http::secret(name, key, hosts)`), sent the way the API wants it (a bearer token, or `x-api-key`). Null for none |
 | `headers` | Headers added to every request (a map) |
@@ -175,13 +181,18 @@ Give `config` as a map. These fields are read:
 | `store` | `openai`: `true` to have OpenAI keep responses (then reasoning isn't sent back); `false` by default |
 | `version` | `anthropic`: the `anthropic-version` header (`'2026-10-21'` by default) |
 | `max_tokens` | `anthropic`: the `max_tokens` to send when a request has none (the API requires it; 4096 by default) |
+| `count` | `anthropic`: `'api'` to count with the API's counting endpoint (a network call) instead of locally |
+| `region` | `bedrock`: the AWS region (`'us-east-1'` by default) |
+| `auth` | `bedrock`: `'bearer'` for a Bedrock API key (sent as a bearer token, not signed); `azure`: `'bearer'` for an Entra token instead of `api-key` |
+| `vertex` | `gemini` and `vertex`: `{'project': .., 'region': ..}` on Google Cloud's Vertex AI (`'global'` by default); the key is an access token the host keeps fresh |
+| `resource` | `azure`: the resource's name, for `https://{resource}.openai.azure.com/openai/v1` |
 
 The provider object stays in the Ai's `providers` (Ex. `self.ai.providers.get('openai')`). Hooks can read its fields as
 `ctx.provider`.
 
 **Known providers set themselves up.** A model naming `anthropic` or `openai` (Ex. `'anthropic/claude-sonnet-5-5'`)
-when the Ai has no provider by that name configures it the first time: the provider's adapter (`anthropic`, or
-`openai` for the Responses API), and the key of the same name. So a key is all they need:
+when the Ai has no provider by that name configures it the first time: the provider's adapter (`anthropic`, `openai`
+for the Responses API, `gemini`, or `bedrock`), and the key of the same name. So a key is all they need:
 
 ```stof
 Ai ai: {}
@@ -801,8 +812,83 @@ meter: {
 }
 ```
 
-To count a request's input before a call (Ex. in a before hook), `await self.ai.count(request)` gives the adapter's count
-when it has one (a provider's counting endpoint), or an estimate (about 4 characters a token).
+To count a request's input before a call (Ex. in a before hook), `await self.ai.count(request)` gives its input tokens,
+counted here: no network, no key, nothing to pay (see [Counting tokens](#counting-tokens)).
+
+### Forwarding a provider's own requests
+
+`await ai.forward(format, body, handlers, provider, meta)` takes a request in a provider's own format (Ex. what the
+Anthropic SDK sends) and answers in that format, with the hooks run as for any call: what a router in front of an
+app's SDK does. `format` names the adapter that reads and writes it (`'anthropic'`, `'openai'` for the Responses API,
+`'openai_chat'` for Chat Completions, or `'gemini'`, whose model and streaming are in its URL: give them in the body
+as `model` and `stream`), `body` is the request (JSON
+text or a map), the model is the body's on the provider named `provider` (`format` by default), and `meta` is what the
+hooks should know (Ex. the customer, from a header). It returns `status` and `body` (the answer, or an error as the API
+gives it: a hook's refusal is a 403, so an SDK raises its permission error and doesn't retry), or `stream` when the
+body asked to stream: read it with `await ai.forward_next(call)`, which gives server-sent event text to write as it
+is, and null once it's over (`ai.forward_close(call)` stops it early, Ex. when the client goes away). From a host,
+`doc.iterate` reads it as it arrives, and stopping early closes it:
+
+```typescript
+const answer = await doc.call('ai.forward', 'anthropic', body, null, null, { customer: 'cus_42' });
+if (answer.get('stream')) {
+    for await (const chunk of doc.iterate('ai.forward_next', [answer.get('stream')], { close: 'ai.forward_close' })) res.write(chunk);
+}
+```
+
+```python
+for chunk in doc.iterate('ai.forward_next', [answer['stream']], close='ai.forward_close'):
+    write(chunk)
+```
+
+Results carry `headers` for the answer (its `content-type`, and `retry-after` when an error has a `retry_after`, in
+seconds, Ex. a hook's refusal that knows when the customer can try again). `ai.forward_count(format, body, ...)`
+answers a token counting request in the format's own shape (Ex. the Anthropic SDK's `countTokens`), counted here.
+
+When the provider speaks the format the request came in and the hooks changed nothing but the model, the request is
+sent as it came (with the model) and the provider's answer comes back as it is, every field and event included; the
+hooks and usage work the same either way. Otherwise it's translated both ways.
+
+### Counting tokens
+
+`await ai.count(request)` counts a request's input tokens locally, so a gate can check a budget before a call. With
+`detail = true` it's a map: `tokens`, `exact` (whether every part was counted exactly), and the parts (`text`,
+`tools`, `images`, `framing`, and the `vocabulary` used, if any). Bill with the usage a response reports; count to
+decide before.
+
+- **Text** counts exactly when the model's vocabulary is loaded, and is estimated otherwise (`Bpe::estimate`: within a
+  few percent of OpenAI's `o200k_base` on code and prose). Stof ships no vocabularies; load one by name with
+  `ai.vocabulary(name, blob)` (a tiktoken file, Ex. from the Limitr repo) and free it with `forget_vocabulary(name)`.
+  The `openai` adapter uses 'o200k_base' when it's loaded. Claude's vocabulary isn't public, so Claude is estimated.
+- **Images** count by their model's rule, from their size: read from the header of a part's `data` (PNG, JPEG, GIF,
+  or WebP), or its `width` and `height`. An image with only a `url` counts as the most an image can be under the rule
+  (`exact` is false), so a gate errs high rather than low.
+- **Rules** come from the adapter (`count_rules(ctx)`), and an Ai's own go over them by model:
+
+```rust
+ai.vocabulary('o200k_base', fs.read('vocab/o200k_base.tiktoken'));
+ai.count_rules(['gpt-4o*', 'openai/gpt-4.1'], {
+    'vocabulary': 'o200k_base',
+    'image': {'kind': 'tile', 'base': 85, 'per_tile': 170},
+});
+ai.count_rules(['anthropic/claude-haiku*'], {'image': {'kind': 'patch', 'size': 28, 'max_edge': 1568, 'max_patches': 1568}});
+```
+
+A rule map can have `vocabulary`, `scale` (estimates are multiplied by it), `message` and `request` (the tokens each
+message and the request add), and `image`. Later rules win where they overlap; a model name ending in '*' matches
+every model it starts. Image rules, by `kind`:
+
+| Kind | Fields | Counts |
+|---|---|---|
+| `patch` | `size`, `max_edge`, `max_patches`, `multiplier` (1) | `size`-pixel squares after fitting within `max_edge` and then `max_patches`, times `multiplier` |
+| `tile` | `base`, `per_tile`, `fit` (2048), `short` (768), `tile` (512) | fit within `fit`, the short side down to `short`, then `base` plus `per_tile` for each `tile` square |
+| `flat` | `tokens` | the same for every image |
+
+Adapters' defaults: `anthropic` counts images as Claude's high-resolution tier does (28-pixel patches, a 2576-pixel
+long edge, 4784 patches); the others as OpenAI's newest models do (32-pixel patches, up to 30,000, times 1.2). Each is
+the higher count when the model isn't known; the Limitr catalog has rules for each model. An adapter can also count
+some other way (`count(ctx)`): with the provider's `count: 'api'`, `anthropic` asks the API's counting endpoint (a
+network call) instead.
 
 **Events out to a host.** An event hook calls a host library function, as events reach hosts today:
 
@@ -853,7 +939,9 @@ across a stream's chunks).
 | `response(ctx, text: str)` | a whole response's events (a list), ending with `stop` or `error` |
 | `event(ctx, sse)` | a streamed server-sent event's events (`sse` is a map: `event`, `data`, `id`), or the last ones when `sse` is null (the body ended) |
 | `error(status: int, text: str)` | an error response as an error map (`kind`, `message`, `retry`); `AiAdapter`'s goes by the status alone |
-| `count(ctx)` | the request's input tokens, or null (`AiAdapter`'s), so Ai estimates |
+| `count(ctx)` | the request's input tokens from elsewhere (Ex. a counting endpoint), or null (`AiAdapter`'s), so Ai counts them by `count_rules` |
+| `count_rules(ctx)` | how its models count tokens (a map: `vocabulary`, `scale`, `message`, `request`, `image`; see Counting tokens) |
+| `decode(body)`, `encode(response)`, `encode_event(state, event)`, `encode_error(error)`, `encode_count(tokens)` | its API's own format, for `forward`: a request body as a common request, and a response, event, error, or token count as the API gives them (`anthropic`, `openai`, `openai_chat`, and `gemini`; `vertex` and `azure` too, through theirs) |
 | `send(ctx, stream: bool)` | the call's events without HTTP (a provider that answers itself, or one a host bridges): a list of them all, true when it streams them itself (with `next`), or null (`AiAdapter`'s), so Ai sends `request(..)` over HTTP |
 | `next(ctx)` | when `send` gave true: the next events (a list, or one), or null once it's done. An error event, or a thrown error map, fails the call (a thrown message is the kind 'server', not tried again) |
 | `close(ctx)` | when `send` gave true: stop the call, when it ends before its events did (closed, cancelled, failed, or done) |
@@ -904,9 +992,24 @@ results are the user's turn, and consecutive turns of one role are merged). Imag
 thinking goes back with its signature. Under `2026-10-21` it doesn't send `temperature` or `top_p`, which that version
 removed (a request with them is refused). It reads text, thinking and signatures, tool calls (built from their
 streamed pieces), and usage (`input_tokens` already leaves out cached input). Blocks it doesn't translate (redacted
-thinking, server tools and their results) become `native` parts, sent back unchanged. `count` uses the API's free
-token counting endpoint. Errors go by the API's error type: a spend cap or `billing_error` is `quota`, and "prompt is
+thinking, server tools and their results) become `native` parts, sent back unchanged. `count` is local; with the
+provider's `count: 'api'` it uses the API's free token counting endpoint. Errors go by the API's error type: a spend cap or `billing_error` is `quota`, and "prompt is
 too long" is `too_long`.
+
+**`gemini`** (`GeminiAdapter`) speaks Google's Gemini API (generateContent), on AI Studio (the key as
+`x-goog-api-key`) or Vertex AI (a `vertex` config, and a bearer token the host keeps fresh). Thinking comes back as
+thinking parts (thought summaries); a function call's thought signature rides on its tool call as `item_id` and goes
+back with it, and a tool result is named by the call it answers. Images count as 258 tokens a 768-pixel tile.
+
+**`bedrock`** (`BedrockAdapter`) speaks Amazon Bedrock's Converse API, for every model on Bedrock. Requests are signed
+with AWS Signature Version 4 by Http (`sign`), with the host's key (`access key id:secret access key`, and
+`:session token` for temporary credentials) never read by the document; a Bedrock API key (`auth: 'bearer'`) goes as
+a bearer token instead. Streams are AWS event stream messages (`Http::next(resp, 'aws')`). Images go as their bytes
+(Converse takes no image URLs).
+
+**`vertex`** (`VertexAnthropicAdapter`) is Claude on Vertex AI: the `anthropic` adapter at the project's
+`rawPredict`, with Vertex's version in the body and a bearer token. **`azure`** (`AzureAdapter`) is Azure OpenAI:
+`openai_chat` at the resource's v1 API, with the key as `api-key`.
 
 **`host`** (`HostAdapter`) runs the call in the host's own code (see [Hosts](#hosts)).
 
@@ -1069,7 +1172,7 @@ through your browser). `node --experimental-strip-types official/ai/live/mcp.ts`
 These are planned and not in this version:
 
 - **Citations:** Anthropic's citations and OpenAI's annotations come back as text without them for now.
-- **OpenAI extras:** `count` for `openai` estimates (the token counting endpoint isn't used yet), and stored
-  conversations (`previous_response_id`) aren't used: every call sends the whole conversation.
+- **OpenAI extras:** stored conversations (`previous_response_id`) aren't used: every call sends the whole
+  conversation.
 - **MCP extras:** the stdio transport, subscriptions, and progress notifications (see [MCP servers](#mcp-servers)).
 - **Provider extras:** fields an adapter doesn't map (Ex. annotations) aren't kept on the response yet.

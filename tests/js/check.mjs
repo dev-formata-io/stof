@@ -18,7 +18,7 @@
 // Pass a dist folder to check another build (Ex. node tests/js/check.mjs path/to/dist).
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import path from 'node:path';
 import v8 from 'node:v8';
 import vm from 'node:vm';
@@ -426,6 +426,13 @@ const streamServer = http.createServer(async (req, res) => {
     if (req.url === '/away') { res.writeHead(302, { location: `http://localhost:${streamServer.address().port}/landed` }); res.end(); return; }
     if (req.url === '/here') { res.writeHead(302, { location: '/landed' }); res.end(); return; }
     if (req.url === '/missing') { res.writeHead(404); res.end('no such thing'); return; }
+    if (req.url.startsWith('/signed')) {
+        // echoes what came, for the signature to be checked
+        let body = ''; for await (const chunk of req) body += chunk;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ method: req.method, url: req.url, headers: req.headers, body }));
+        return;
+    }
     res.writeHead(200); res.end('landed');
 }).listen(0, '127.0.0.1');
 await new Promise((resolve) => streamServer.once('listening', resolve));
@@ -448,7 +455,7 @@ await check('ai: Http.stream reads server-sent events split anywhere, and bytes'
     assert(await doc.call('events') === '200 true false start={"n":1}|message=two\nlines|stop=end', await doc.call('events'));
     assert(await doc.call('bytes') === '404 false no such thing true', 'an error status keeps its body');
 });
-await check('ai: Http.close stops a stream; idle and max are errors; a call\'s streams close with it', async () => {
+await check('ai: Http.close stops a stream; idle and max are errors; a returned call\'s streams stay open, a failed one\'s close', async () => {
     const doc = await StofDoc.new(`
         fn first() -> str {
             const resp = await Http::stream('${streamUrl}/forever');
@@ -462,7 +469,10 @@ await check('ai: Http.close stops a stream; idle and max are errors; a call\'s s
             try { const big = await Http::stream('${streamUrl}/big', max = 100bytes); loop { if ((await Http::next(big)) == null) break; } } catch (e, message) { max = message; }
             \`\${idle} || \${max}\`
         }
-        fn leave_open() -> map { await Http::stream('${streamUrl}/forever') }`);
+        fn leave_open() -> map { await Http::stream('${streamUrl}/forever') }
+        fn read_one(resp: map) -> str { const ev = await Http::next(resp, 'sse'); ev['data'] }
+        fn close_it(resp: map) -> bool { Http::close(resp) }
+        fn fail_open() { const resp = await Http::stream('${streamUrl}/forever'); throw('failed'); }`);
     doc.allowHttp(['127.0.0.1']);
     const start = Date.now();
     assert(await doc.call('first') === 'tick true false true', 'closed');
@@ -470,8 +480,12 @@ await check('ai: Http.close stops a stream; idle and max are errors; a call\'s s
     const [idle, max] = String(await doc.call('limits')).split(' || ');
     assert(idle.includes('idle'), idle);
     assert(max.includes('larger than 100 bytes'), max);
-    await doc.call('leave_open');
-    assert(doc.streams.size === 0, 'closed when its call ended');
+    const open = await doc.call('leave_open');
+    assert(doc.streams.size === 1, 'open after the call that opened it returned');
+    assert(await doc.call('read_one', open) === 'tick', 'read in a later call');
+    assert(await doc.call('close_it', open) === true && doc.streams.size === 0, 'closed');
+    assert(await doc.call('fail_open').then(() => false, () => true), 'failed');
+    assert(doc.streams.size === 0, 'closed with the call that failed');
 });
 await check('ai: Http.secret keys go in headers for their hosts only, never to the code', async () => {
     const doc = await StofDoc.new(`
@@ -501,6 +515,53 @@ await check('ai: Http.secret keys go in headers for their hosts only, never to t
     assert(doc.removeSecret('api') && !doc.removeSecret('api'), 'removeSecret');
     let bad = ''; try { doc.secret('a b', 'x', []); } catch (e) { bad = String(e?.message ?? e); }
     assert(bad.includes("isn't a key name"), bad);
+});
+// AWS Signature Version 4, worked out here from what the server got, to check what the engine signed
+function awsSignature(got, secretKey, region, service) {
+    const hmac = (key, data) => createHmac('sha256', key).update(data).digest();
+    const sha = (data) => createHash('sha256').update(data).digest('hex');
+    const auth = got.headers.authorization;
+    const signed = /SignedHeaders=([^,]+)/.exec(auth)[1];
+    const [path, query = ''] = got.url.split('?');
+    const encode = (text) => encodeURIComponent(text).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+    const canonicalQuery = query.split('&').filter(Boolean)
+        .map((pair) => pair.split('=').map((part) => encode(decodeURIComponent(part))))
+        .sort(([a, x], [b, y]) => (a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0))
+        .map(([k, v = '']) => `${k}=${v}`).join('&');
+    const headers = signed.split(';').map((name) => `${name}:${String(got.headers[name]).trim()}\n`).join('');
+    const request = [got.method, path, canonicalQuery, headers, signed, sha(got.body)].join('\n');
+    const date = got.headers['x-amz-date'];
+    const scope = `${date.slice(0, 8)}/${region}/${service}/aws4_request`;
+    const toSign = ['AWS4-HMAC-SHA256', date, scope, sha(request)].join('\n');
+    let key = hmac('AWS4' + secretKey, date.slice(0, 8));
+    for (const part of [region, service, 'aws4_request']) key = hmac(key, part);
+    return { expected: createHmac('sha256', key).update(toSign).digest('hex'), got: /Signature=([0-9a-f]+)/.exec(auth)[1], scope };
+}
+
+await check('ai: Http.fetch and Http.stream sign with the host\'s key (sign), from code that never sees it', async () => {
+    const doc = await StofDoc.new(`
+        fn signed(how: str) -> str {
+            const sign = {'aws': Http::secret('aws'), 'region': 'us-east-1', 'service': 'bedrock'};
+            const url = '${streamUrl}/signed/model/converse?b=2&a=1';
+            if (how == 'stream') {
+                const resp = await Http::stream(url, 'post', '{"messages":[]}', timeout = 5s, sign = sign);
+                let text = '';
+                let chunk = await Http::next(resp);
+                while (chunk != null) { text += chunk as str; chunk = await Http::next(resp); }
+                return text;
+            }
+            Http::text(await Http::fetch(url, 'post', '{"messages":[]}', timeout = 5s, sign = sign))
+        }`);
+    doc.allowHttp(['127.0.0.1']);
+    doc.allowPrivateNetwork();
+    doc.secret('aws', 'AKIDEXAMPLE:wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY', [`127.0.0.1:${streamServer.address().port}`]);
+    for (const how of ['fetch', 'stream']) {
+        const got = JSON.parse(await doc.call('signed', how));
+        assert(got.headers.authorization.startsWith('AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/'), `${how}: ${got.headers.authorization}`);
+        const { expected, got: signature, scope } = awsSignature(got, 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY', 'us-east-1', 'bedrock');
+        assert(got.headers.authorization.includes(scope) && signature === expected, `${how}: signature ${signature}, expected ${expected}`);
+        assert(!JSON.stringify(got).includes('{{stof.secret'), `${how}: no placeholder sent`);
+    }
 });
 await check('ai: a document gives itself keys with Http.secret(name, key, hosts); the host\'s win', async () => {
     const port = streamServer.address().port;
@@ -590,10 +651,17 @@ await check('ai: doc.aiProvider gives the AiHost library: open, next, close (the
             const event = await AiHost::next(handle);
             [event.get('type'), AiHost::close(handle), AiHost::close(handle)]
         }
-        fn leave_open(name: str) -> str {
+        fn leave_open(name: str) -> unknown {
             const handle = await AiHost::open(name, {'model': 'm'});
             await AiHost::next(handle);
-            'left open'
+            handle
+        }
+        fn next_type(handle: unknown) -> str { (await AiHost::next(handle)).get('type') }
+        fn close_it(handle: unknown) -> bool { AiHost::close(handle) }
+        fn open_then_fail(name: str) {
+            const handle = await AiHost::open(name, {'model': 'm'});
+            await AiHost::next(handle);
+            throw('failed');
         }
         fn failing(name: str) -> str {
             try {
@@ -634,8 +702,11 @@ await check('ai: doc.aiProvider gives the AiHost library: open, next, close (the
     const first = await doc.call('first', 'gen');
     assert(JSON.stringify(first) === '["start",true,false]', `close stops it once: ${JSON.stringify(first)}`);
     assert(finished === 2, 'closing ran the generator\'s finally');
-    assert(await doc.call('leave_open', 'gen') === 'left open');
-    assert(finished === 3, 'a call\'s open provider calls close when it\'s over');
+    const open = await doc.call('leave_open', 'gen');
+    assert(finished === 2 && await doc.call('next_type', open) === 'text', 'open after its call returned, read in a later one');
+    assert(await doc.call('close_it', open) === true && finished === 3, 'closed');
+    assert(await doc.call('open_then_fail', 'gen').then(() => false, () => true), 'failed');
+    assert(finished === 4, 'a call that fails closes its open provider calls');
 
     assert((await doc.call('failing', 'broken')).includes('SDK exploded'), 'a thrown error reaches the document');
     assert((await doc.call('failing', 'nobody')).includes("there's no AI provider named 'nobody'"), 'an unknown provider');
@@ -734,6 +805,38 @@ await check('ai: doc.ai() gives the document the AI package, built in (once; imp
     const other = await StofDoc.new();
     await other.ai();
     assert(other.get('AiPackage.AiAdapters') != null, 'each document loads it');
+});
+
+await check('ai: doc.iterate reads a forwarded stream as it arrives, and closes it when stopped early', async () => {
+    const doc = await StofDoc.new();
+    await doc.ai();
+    let finished = 0;
+    doc.aiProvider('local', async function* (call) {
+        try {
+            yield { type: 'start', id: 'r1', model: call.model };
+            yield { type: 'text', text: 'hel' };
+            yield { type: 'text', text: 'lo' };
+            yield { type: 'stop', stop: 'end' };
+        } finally {
+            finished += 1;
+        }
+    });
+    doc.parse(`
+        Ai ai: {}
+        #[init] fn providers() { self.ai.provider('local', {'adapter': 'host'}); }
+    `);
+    // what the Anthropic SDK sends, answered by a provider the host runs: in the Messages API's own events
+    const body = JSON.stringify({ model: 'm', max_tokens: 50, stream: true, messages: [{ role: 'user', content: 'hi' }] });
+    const answer = await doc.call('ai.forward', 'anthropic', body, null, 'local');
+    assert(answer.get('status') === 200, 'opened');
+    let text = '';
+    for await (const chunk of doc.iterate('ai.forward_next', [answer.get('stream')], { close: 'ai.forward_close' })) text += chunk;
+    assert(text.startsWith('event: message_start\n') && text.includes('"text":"hel"') && text.includes('event: message_stop'), text);
+    assert(finished === 1, 'the provider finished');
+
+    const again = await doc.call('ai.forward', 'anthropic', body, null, 'local');
+    for await (const chunk of doc.iterate('ai.forward_next', [again.get('stream')], { close: 'ai.forward_close' })) break;
+    assert(finished === 2, "stopping early closed the call, and the provider's stream with it");
 });
 
 await check('mcp: doc.mcpLogin logs in with OAuth (registration, PKCE, state and issuer checks), and refreshes', async () => {

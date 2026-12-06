@@ -57,6 +57,16 @@ class Doc:
 
     # Running
 
+    def iterate(self, path: str, args: Any = None, close: Optional[str] = None) -> "DocIter":
+        """
+        Call a function again and again, giving each value it returns as it comes, until it returns None: a call's
+        output as it arrives (Ex. `ai.forward_next`, server-sent event text to write as it is). Stopping early
+        (`close()`, leaving a `with` block, or dropping the iterator) calls `close` with the same arguments, when given
+        (Ex. 'ai.forward_close').
+        Ex. `for chunk in doc.iterate('ai.forward_next', [call], close='ai.forward_close'): write(chunk)`
+        """
+        ...
+
     def call(self, path: str, args: Any = None, id: Optional[str] = None, timeout: Optional[float] = None) -> Any:
         """
         Call a function in the document by path. Arguments are a list (Ex. `doc.call('total', [21])`), a single
@@ -259,3 +269,14 @@ class Doc:
         Edit a Stof text in place: edits like {'set': 'a.b', 'value': 1}, {'set': 'a.b', 'stof': '1GB'},
         {'set_fn': 'a.f', 'stof': 'fn f() {}'}, {'remove': 'a.b'}, or {'rename': 'a.b', 'to': 'c'}.
         """
+
+
+class DocIter:
+    """What `Doc.iterate` gives: an iterator over a function's results until it returns None (also a context manager)."""
+    def __iter__(self) -> "DocIter": ...
+    def __next__(self) -> Any: ...
+    def close(self) -> None:
+        """Stop early, calling the close function (once). Nothing to do once the results ended."""
+        ...
+    def __enter__(self) -> "DocIter": ...
+    def __exit__(self, *exc: Any) -> bool: ...

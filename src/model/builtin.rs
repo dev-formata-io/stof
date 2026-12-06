@@ -16,6 +16,6 @@
 
 //! Packages built into the crate.
 
-/// The AI package (official/ai) compiled to bstf: `stof run project.stof -a ai` writes it (official/ai/ai.bstf) from
-/// the package's source. `import '@formata/ai'` and `Graph::load_ai` parse it.
+/// The AI package (official/ai) compiled to bstf and compressed (bstz): `stof run project.stof -a ai` writes it
+/// (official/ai/ai.bstf) from the package's source. `import '@formata/ai'` and `Graph::load_ai` parse it.
 pub const AI_BSTF: &[u8] = include_bytes!("../../official/ai/ai.bstf");

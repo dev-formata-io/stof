@@ -71,6 +71,12 @@ Ai: {
     /// attributes as seen, and its `Intent`.
     memo: null;
 
+    /// Vocabularies for exact token counts, by name (`vocabulary(name, vocab)`): each a `Data<Bpe>`.
+    obj vocabularies: {};
+
+    /// How models count tokens, over their adapters' own (`count_rules(models, rules)`), in the order given.
+    list token_rules: [];
+
     #[type_ignore]
     /// Adapters by name, for every Ai: a provider's `adapter` names one (or is an adapter object). Add your own by
     /// name: `<Ai>.adapters.set('mine', new MyAdapter {} on <Ai>.adapters)`.
@@ -80,6 +86,10 @@ Ai: {
         HostAdapter host: {}
         AnthropicAdapter anthropic: {}
         MockAdapter mock: {}
+        BedrockAdapter bedrock: {}
+        GeminiAdapter gemini: {}
+        VertexAnthropicAdapter vertex: {}
+        AzureAdapter azure: {}
     }
 
 
@@ -136,6 +146,8 @@ Ai: {
         {
             'anthropic': {'adapter': 'anthropic', 'key': 'anthropic'},
             'openai': {'adapter': 'openai', 'key': 'openai'},
+            'gemini': {'adapter': 'gemini', 'key': 'gemini'},
+            'bedrock': {'adapter': 'bedrock', 'key': 'bedrock'},
         }
     }
 
@@ -208,13 +220,17 @@ Ai: {
     }
 
     /**
-     * The input tokens of a request: the adapter's count when it has one (Ex. a provider's counting endpoint), or else
-     * an estimate (`<Ai>.estimate`), so a hook can check a budget before a call. The request can be a map.
+     * The input tokens of a request, so a hook can check a budget before a call: free, local, and fast. Text counts
+     * exactly when its model's vocabulary is loaded (`vocabulary(..)`), and is estimated otherwise; images count by
+     * their model's rule (`count_rules(..)`), from their size when the part has its data (or `width` and `height`).
+     * An adapter with its own count (Ex. `anthropic` with the provider's `count: 'api'`) gives that instead. With
+     * `detail`, a map: `tokens`, `exact`, and the parts (`text`, `tools`, `images`, `framing`). The request can be a
+     * map.
      */
-    async fn count(request: unknown, handlers: unknown = null) -> int {
+    async fn count(request: unknown, handlers: unknown = null, detail: bool = false) -> int | map {
         if (typeof request == 'map') {
             using owned = <Ai>.owned(request);
-            return await self.count(owned, handlers);
+            return await self.count(owned, handlers, detail);
         }
         using scratch = new {};
         const hooks = <Ai>.hooks(handlers);
@@ -223,7 +239,151 @@ Ai: {
         ctx.provider = provider;
         ctx.model = model;
         const counted = await self.adapter(provider).count(ctx);
-        counted ?? <Ai>.estimate(ctx.request)
+        if (counted != null) return detail ? {'tokens': counted, 'exact': true, 'from': 'adapter'} : counted;
+        const tally = self.tally(ctx);
+        detail ? tally : tally.get('tokens')
+    }
+
+    /**
+     * A request in a provider's own format, answered in that format: what a router in front of a provider's SDK
+     * does. `format` names the adapter that reads and writes it (Ex. 'anthropic'), and `body` is the request body
+     * (JSON text or a map). The model is the body's, on the provider named `provider` (`format` by default) unless it
+     * names one ('provider/model'); hooks run as for any call, and can change the model (another provider's answer
+     * still comes back in `format`). `meta` is the request's `meta` for the hooks (Ex. who the call is for, from a
+     * header). Returns a map: `status`, and `body` (the answer, or the error as the API gives it, Ex. a hook's refusal
+     * as a 403) or, when the body asked to stream and the call opened, `stream` (the call: read its server-sent
+     * events with `forward_next`).
+     */
+    async fn forward(format: str, body: unknown, handlers: unknown = null, provider: str = null, meta: map = null) -> map {
+        const adapter = <Ai>.adapters.get(format);
+        if (adapter == null) throw(<Ai>.failure('bad_request', `no adapter named '${format}'`));
+        const parsed = typeof body == 'str' ? <Ai>.parse_json(body) : body;
+        if (typeof parsed != 'map') return <Ai>.forward_error(adapter, <Ai>.failure('bad_request', "the request body isn't a JSON object"));
+        const decoded = <Ai>.forwarded(format, adapter, parsed, provider ?? format, meta);
+        const streamed = decoded.get('stream') == true;
+        decoded.remove('stream');
+        const request = <Ai>.owned(decoded);
+        try {
+            if (!streamed) {
+                const response = await self.chat(request, handlers);
+                const text = response.parent()?.raw ?? adapter.encode(response); // the provider's own answer, when passed through
+                drop(request);
+                return {'status': 200, 'headers': {'content-type': 'application/json'}, 'body': text};
+            }
+            const call = await self.stream(request, handlers);
+            call.forward = {'format': format, 'state': map(), 'request': request};
+            return {'status': 200, 'headers': {'content-type': 'text/event-stream', 'cache-control': 'no-cache'}, 'stream': call};
+        } catch (error) {
+            drop(request);
+            return <Ai>.forward_error(adapter, typeof error == 'map' ? error : <Ai>.failure('server', error as str));
+        }
+    }
+
+    /**
+     * A token counting request in a provider's own format (Ex. the Anthropic SDK's `messages.countTokens`, OpenAI's
+     * input token count, or Gemini's `countTokens`), answered here in that format, by `count`: no call to the
+     * provider. Takes what `forward` takes; returns `status`, `headers`, and `body`.
+     */
+    async fn forward_count(format: str, body: unknown, handlers: unknown = null, provider: str = null, meta: map = null) -> map {
+        const adapter = <Ai>.adapters.get(format);
+        if (adapter == null) throw(<Ai>.failure('bad_request', `no adapter named '${format}'`));
+        const parsed = typeof body == 'str' ? <Ai>.parse_json(body) : body;
+        if (typeof parsed != 'map') return <Ai>.forward_error(adapter, <Ai>.failure('bad_request', "the request body isn't a JSON object"));
+        const decoded = <Ai>.forwarded(format, adapter, parsed, provider ?? format, meta);
+        decoded.remove('stream');
+        try {
+            const tokens = await self.count(decoded, handlers);
+            return {'status': 200, 'headers': {'content-type': 'application/json'}, 'body': adapter.encode_count(tokens)};
+        } catch (error) {
+            return <Ai>.forward_error(adapter, typeof error == 'map' ? error : <Ai>.failure('server', error as str));
+        }
+    }
+
+    /**
+     * The next server-sent events of a call `forward` opened, as text to write to the response as it is (Ex.
+     * 'event: message_start\ndata: {...}\n\n'), or null once it's over (the call is dropped then). An error ends
+     * it with the API's error event.
+     */
+    async fn forward_next(call: unknown) -> unknown {
+        // a call that's over gives null: it's dropped, and from JavaScript a dropped object comes back as its ID
+        const forward = typeof call == 'obj' ? call.forward : null;
+        if (forward == null) return null;
+        const adapter = <Ai>.adapters.get(forward.get('format'));
+        let event = null;
+        let failed = false;
+        try { event = await self.next(call); }
+        catch (error) {
+            event = {'type': 'error', 'error': typeof error == 'map' ? error : <Ai>.failure('server', error as str)};
+            failed = true;
+        }
+        if (event == null) {
+            let rest = '';
+            for (const frame in call.raw_frames ?? []) rest += <Ai>.sse_text(frame);
+            drop(forward.get('request'));
+            return rest == '' ? null : rest; // the last call gives null
+        }
+        let frames = [];
+        if (call.raw_frames != null) {
+            // passed through: the provider's own events, as they came (an error it didn't send is encoded)
+            for (const frame in call.raw_frames) frames.push_back(frame);
+            call.raw_frames = [];
+            if (frames.len() < 1 && event.get('type') == 'error') frames = adapter.encode_event(forward.get('state'), event);
+        } else {
+            frames = adapter.encode_event(forward.get('state'), event);
+        }
+        let text = '';
+        for (const frame in frames) text += <Ai>.sse_text(frame);
+        if (failed) drop(forward.get('request')); // the call is over (and dropped with its request)
+        text
+    }
+
+    /**
+     * Stop a call `forward` opened before it's over (Ex. the client went away): the download stops, the error hooks
+     * run (the kind 'cancelled', so what a hook held is released), and the call is dropped. Returns whether it was
+     * still going.
+     */
+    async fn forward_close(call: unknown) -> bool {
+        const forward = typeof call == 'obj' ? call.forward : null; // over already (see forward_next)
+        if (forward == null) return false;
+        const open = await self.close(call);
+        drop(forward.get('request'));
+        open
+    }
+
+    /**
+     * Load a vocabulary for exact token counts by name: a tiktoken file (Ex. `o200k_base` from the Limitr repo), and
+     * its split pattern if it isn't `o200k_base`'s. Count rules name it (`vocabulary`); the `openai` adapter uses
+     * 'o200k_base' when it's loaded. Loading a name again replaces it, and `forget_vocabulary(name)` frees it. Needs
+     * the Bpe library (Stof's JavaScript, Python, and CLI builds have it). Returns the `Data<Bpe>`.
+     */
+    fn vocabulary(name: str, vocab: blob, pattern: str = null) -> data {
+        if (!lib('Bpe')) throw(<Ai>.failure('bad_request', "loading a vocabulary needs the Bpe library (this build of Stof doesn't have it)"));
+        self.forget_vocabulary(name);
+        const loaded = Bpe::from_blob(vocab, pattern, self.vocabularies);
+        self.vocabularies.set(name, loaded);
+        loaded
+    }
+
+    /**
+     * Free a vocabulary loaded with `vocabulary(..)`. Returns whether there was one.
+     */
+    fn forget_vocabulary(name: str) -> bool {
+        const loaded = self.vocabularies.get(name);
+        if (loaded == null) return false;
+        drop(loaded);
+        self.vocabularies.remove(name);
+        true
+    }
+
+    /**
+     * How some models count tokens, over their adapter's rules (later calls win where they overlap). `models` are
+     * names, with or without the provider ('gpt-5.5', 'openai/gpt-5.5'), and a name ending in '*' matches every model
+     * it starts (Ex. 'gpt-5*'). `rules` (a map): `vocabulary` (a name loaded with `vocabulary(..)`), `scale` (estimates
+     * are multiplied by it), `message` and `request` (the tokens each message and the request add), and `image` (how
+     * an image counts; see the README).
+     */
+    fn count_rules(models: list, rules: map) {
+        self.token_rules.push_back({'models': models, 'rules': rules});
     }
 
 
@@ -613,14 +773,240 @@ Ai: {
 
     #[static]
     /**
-     * About how many tokens a request's text is: 4 characters a token (rounded up), from its system prompt,
-     * messages, and tools.
+     * A request body in a provider's format as a common request for `forward`: its model on `provider` (unless it
+     * names one), the hooks' `meta`, and the body as it came (to send it as it came when nothing changes).
+     */
+    fn forwarded(format: str, adapter: obj, body: map, provider: str, meta: unknown) -> map {
+        const decoded = adapter.decode(body);
+        const model = decoded.get('model') ?? '';
+        if (!model.contains('/')) decoded.insert('model', provider + '/' + model);
+        if (meta != null) decoded.insert('meta', meta);
+        decoded.insert('forwarded', {'format': format, 'body': body}); // to send it as it came when nothing changes
+        decoded
+    }
+
+    #[static]
+    /**
+     * An error for `forward`, as the API answers it: `status`, `headers` (`retry-after` when the error has a
+     * `retry_after`, in seconds, Ex. from a hook that knows when the customer can try again), and `body`.
+     */
+    fn forward_error(adapter: obj, error: map) -> map {
+        const (status, text) = adapter.encode_error(error);
+        const headers = {'content-type': 'application/json'};
+        if (error.get('retry_after') != null) headers.insert('retry-after', (error.get('retry_after') as int) as str);
+        {'status': status, 'headers': headers, 'body': text}
+    }
+
+    #[static]
+    /**
+     * An image part from an image URL: a `data:` URL as its media type and base64 data (so a count can read its
+     * size), any other as its `url`; with its `detail`, when it has one.
+     */
+    fn image_part(url: str, detail: unknown = null) -> map {
+        const part = {'type': 'image'};
+        if (url.starts_with('data:') && url.contains(';base64,')) {
+            const at = url.index_of(';base64,');
+            part.insert('media', url.substring(5, at));
+            part.insert('data', url.substring(at + 8));
+        } else part.insert('url', url);
+        if (detail != null) part.insert('detail', detail);
+        part
+    }
+
+    #[static]
+    /**
+     * The HTTP status an error kind is answered with (`encode_error`): what gives an SDK its usual error. A hook's
+     * refusal (`denied`) and a quota are 403s, which SDKs don't retry; a rate limit is a 429, which they do.
+     */
+    fn error_status(kind: unknown) -> int {
+        if (kind == 'bad_request' || kind == 'too_long') return 400;
+        if (kind == 'auth') return 401;
+        if (kind == 'denied' || kind == 'quota') return 403;
+        if (kind == 'rate_limit') return 429;
+        if (kind == 'overloaded') return 503;
+        if (kind == 'timeout') return 504;
+        500
+    }
+
+    #[static]
+    /**
+     * A server-sent event (a map: `event`, `data`) as the text sent for it: no event line for a nameless event (or
+     * the default 'message').
+     */
+    fn sse_text(frame: map) -> str {
+        const name = frame.get('event');
+        let text = name != null && name != 'message' ? `event: ${name}\n` : '';
+        text + `data: ${frame.get('data')}\n\n`
+    }
+
+    #[static]
+    /**
+     * About how many tokens a request's text is (its system prompt, messages, and tools), with no vocabulary:
+     * `Bpe::estimate`, or 4 characters a token in a build without the Bpe library. Images aren't in it (`count` adds
+     * them by the model's rule).
      */
     fn estimate(request: obj) -> int {
-        let chars = <Ai>.text_of(request.get('system')).char_len();
-        for (const message in request.get('messages') ?? []) chars += <Ai>.text_of(message.get('content')).char_len();
-        for (const tool in request.get('tools') ?? []) chars += <Ai>.json({'name': tool.get('name'), 'description': tool.get('description'), 'schema': tool.get('schema')}).char_len();
+        const parts = <Ai>.count_parts(request);
+        <Ai>.estimate_text(parts.get('texts')) + <Ai>.estimate_text(parts.get('tools'))
+    }
+
+    #[static]
+    /**
+     * About how many tokens a list of text is, with no vocabulary.
+     */
+    fn estimate_text(texts: list) -> int {
+        if (lib('Bpe')) return Bpe::estimate(texts);
+        let chars = 0;
+        for (const text in texts) chars += text.char_len();
         Num::ceil(chars / 4.0) as int
+    }
+
+    #[static]
+    /**
+     * A request's parts as a count sees them: `texts` (the system prompt, and each message's text, tool calls, and
+     * tool results), `tools` (each tool's name, description, and schema as JSON), `images` (image parts), and
+     * `messages` (how many).
+     */
+    fn count_parts(request: obj) -> map {
+        const texts = [<Ai>.text_of(request.get('system'))];
+        const images = [];
+        let messages = 0;
+        for (const message in request.get('messages') ?? []) {
+            messages += 1;
+            const content = message.get('content');
+            if (typeof content != 'list') {
+                texts.push_back(<Ai>.text_of(content));
+                continue;
+            }
+            for (const part in content) {
+                const type = typeof part == 'str' ? 'text' : part.get('type');
+                if (type == 'image') images.push_back(part);
+                else if (type == 'tool_call') texts.push_back(<Ai>.json({'name': part.get('name'), 'args': <Ai>.plain(part.get('args') ?? map())}));
+                else texts.push_back(<Ai>.text_of([part]));
+            }
+        }
+        const tools = [];
+        for (const tool in request.get('tools') ?? []) tools.push_back(<Ai>.json({'name': tool.get('name'), 'description': tool.get('description'), 'schema': tool.get('schema')}));
+        {'texts': texts, 'tools': tools, 'images': images, 'messages': messages}
+    }
+
+    #[static]
+    /**
+     * An image part's tokens by a rule, and whether its size was known: a part with only a `url` (and no `width` and
+     * `height`) counts as the most an image can be under the rule. Rules (maps), by `kind`:
+     *
+     * - 'patch': `size`-pixel squares (Ex. 28 for Claude, 32 for OpenAI's newer models), after fitting within
+     *   `max_edge` and then `max_patches`, times `multiplier` (1 by default).
+     * - 'tile': OpenAI's older models: fit within `fit` (2048), the short side down to `short` (768), then `base` plus
+     *   `per_tile` for each `tile` (512) square.
+     * - 'flat': `tokens` for every image.
+     */
+    fn image_tokens(part: unknown, rule: unknown) -> (int, bool) {
+        if (rule == null) return (0, false);
+        const kind = rule.get('kind');
+        if (kind == 'flat') return (rule.get('tokens') as int, true);
+        const size = <Ai>.image_size(part);
+        if (kind == 'patch') {
+            const edge = (rule.get('size') ?? 32) as float;
+            const budget = rule.get('max_patches');
+            const multiplier = (rule.get('multiplier') ?? 1) as float;
+            if (size == null) return (Num::ceil((budget ?? 0) * multiplier) as int, false);
+            let width = size[0] as float;
+            let height = size[1] as float;
+            const max_edge = rule.get('max_edge');
+            const longest = max(width, height);
+            if (max_edge != null && longest > max_edge) {
+                width = Num::floor(width * max_edge / longest);
+                height = Num::floor(height * max_edge / longest);
+            }
+            let patches = Num::ceil(width / edge) * Num::ceil(height / edge);
+            if (budget != null && patches > budget) {
+                // the largest size that fits the budget, keeping the aspect ratio
+                const ratio = height / width;
+                const shrink = Num::sqrt(edge * edge * budget / (width * height));
+                width = Num::floor(width * shrink);
+                height = Num::floor(width * ratio);
+                patches = Num::ceil(width / edge) * Num::ceil(height / edge);
+                while (patches > budget && width > edge) {
+                    width = (Num::ceil(width / edge) - 1) * edge;
+                    height = Num::floor(width * ratio);
+                    patches = Num::ceil(width / edge) * Num::ceil(height / edge);
+                }
+            }
+            return (Num::ceil(patches * multiplier) as int, true);
+        }
+        if (kind == 'tile') {
+            const fit = (rule.get('fit') ?? 2048) as float;
+            const short = (rule.get('short') ?? 768) as float;
+            const tile = (rule.get('tile') ?? 512) as float;
+            const base = rule.get('base') ?? 0;
+            const per_tile = rule.get('per_tile') ?? 0;
+            if (size == null) return ((base + per_tile * Num::ceil(short / tile) * Num::ceil(fit / tile)) as int, false);
+            let width = size[0] as float;
+            let height = size[1] as float;
+            const longest = max(width, height);
+            if (longest > fit) {
+                width = Num::floor(width * fit / longest);
+                height = Num::floor(height * fit / longest);
+            }
+            const shortest = min(width, height);
+            if (shortest > short) {
+                width = Num::floor(width * short / shortest);
+                height = Num::floor(height * short / shortest);
+            }
+            return ((base + per_tile * Num::ceil(width / tile) * Num::ceil(height / tile)) as int, true);
+        }
+        throw(<Ai>.failure('bad_request', `an image rule's kind is 'patch', 'tile', or 'flat', not '${kind}'`));
+    }
+
+    #[static]
+    /**
+     * An image part's size in pixels, as a list (width, height): its `width` and `height`, or read from the header of
+     * its `data` (PNG, JPEG, GIF, or WebP). Null when it can't be known (Ex. a part with only a `url`).
+     */
+    fn image_size(part: unknown) -> unknown {
+        if (typeof part != 'map' && typeof part != 'obj') return null;
+        const width = part.get('width');
+        const height = part.get('height');
+        if (width != null && height != null) return [width as int, height as int];
+        const data = part.get('data');
+        if (typeof data != 'str') return null;
+        let bytes = null;
+        try { bytes = Blob::from_base64(data); }
+        catch { return null; }
+        const n = bytes.len();
+        const at = (i: int): int => bytes.at(i);
+        const be16 = (i: int): int => at(i) * 256 + at(i + 1);
+        const le16 = (i: int): int => at(i) + at(i + 1) * 256;
+        if (n >= 24 && at(0) == 137 && at(1) == 80 && at(2) == 78 && at(3) == 71) { // PNG: IHDR's width and height
+            return [be16(16) * 65536 + be16(18), be16(20) * 65536 + be16(22)];
+        }
+        if (n >= 10 && at(0) == 71 && at(1) == 73 && at(2) == 70) { // GIF
+            return [le16(6), le16(8)];
+        }
+        if (n >= 30 && at(0) == 82 && at(1) == 73 && at(2) == 70 && at(3) == 70 && at(8) == 87 && at(9) == 69 && at(10) == 66 && at(11) == 80) { // WebP
+            const chunk = at(15);
+            if (at(12) == 86 && at(13) == 80 && at(14) == 56) {
+                if (chunk == 32) return [le16(26) % 16384, le16(28) % 16384]; // 'VP8 '
+                if (chunk == 76) { // 'VP8L': 14-bit sizes, less one
+                    return [1 + at(21) + (at(22) % 64) * 256, 1 + Num::floor(at(22) / 64) + at(23) * 4 + (at(24) % 16) * 1024];
+                }
+                if (chunk == 88) return [1 + le16(24) + at(26) * 65536, 1 + le16(27) + at(29) * 65536]; // 'VP8X'
+            }
+            return null;
+        }
+        if (n >= 4 && at(0) == 255 && at(1) == 216) { // JPEG: the first start-of-frame marker
+            let i = 2;
+            while (i + 9 < n) {
+                if (at(i) != 255) { i += 1; continue; }
+                const marker = at(i + 1);
+                if (marker == 255) { i += 1; continue; }
+                if (marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204) return [be16(i + 7), be16(i + 5)];
+                if (marker == 216 || marker == 1 || (marker >= 208 && marker <= 215)) { i += 2; continue; }
+                i += 2 + be16(i + 2);
+            }
+        }
+        null
     }
 
     #[static]
@@ -770,6 +1156,58 @@ Ai: {
      *****************************************************************************/
 
     /**
+     * A request's tokens by its model's rules (`count` without an adapter's own count).
+     */
+    fn tally(ctx: obj) -> map {
+        const rules = self.rules_for(ctx);
+        const parts = <Ai>.count_parts(ctx.request);
+        const name = rules.get('vocabulary');
+        const vocab = name != null ? self.vocabularies.get(name) : null;
+        let text = 0;
+        let tools = 0;
+        if (vocab != null) {
+            text = vocab.count(parts.get('texts'));
+            tools = vocab.count(parts.get('tools'));
+        } else {
+            const scale = rules.get('scale') ?? 1.0;
+            text = Num::ceil(<Ai>.estimate_text(parts.get('texts')) * scale) as int;
+            tools = Num::ceil(<Ai>.estimate_text(parts.get('tools')) * scale) as int;
+        }
+        let images = 0;
+        let exact = vocab != null;
+        for (const part in parts.get('images')) {
+            const (tokens, known) = <Ai>.image_tokens(part, rules.get('image'));
+            images += tokens;
+            if (!known) exact = false;
+        }
+        const framing = (rules.get('message') ?? 0) * parts.get('messages') + (rules.get('request') ?? 0);
+        {'tokens': text + tools + images + framing, 'exact': exact, 'text': text, 'tools': tools, 'images': images, 'framing': framing, 'vocabulary': vocab != null ? name : null}
+    }
+
+    /**
+     * The count rules for a call: its adapter's, then this Ai's for its model, in the order given.
+     */
+    fn rules_for(ctx: obj) -> map {
+        const rules = map();
+        for (const (key, value) in self.adapter(ctx.provider).count_rules(ctx)) rules.insert(key, value);
+        const full = ctx.provider.name + '/' + ctx.model;
+        for (const entry in self.token_rules) {
+            let matched = false;
+            for (const pattern in entry.get('models')) {
+                if (pattern == ctx.model || pattern == full) matched = true;
+                else if (pattern.ends_with('*')) {
+                    const start = pattern.substring(0, pattern.len() - 1);
+                    if (ctx.model.starts_with(start) || full.starts_with(start)) matched = true;
+                }
+            }
+            if (matched) {
+                for (const (key, value) in entry.get('rules')) rules.insert(key, value);
+            }
+        }
+        rules
+    }
+
+    /**
      * One model call, to its end (or, with `pull`, until it's open, for `next` to read), tried again and falling back:
      *
      * - An error that says trying again can help (`retry`: rate limits, overloads, server and network errors) is
@@ -897,6 +1335,35 @@ Ai: {
     }
 
     /**
+     * For a call `forward` made: when the provider speaks the format it came in, and the hooks changed nothing but the
+     * model, send the request as it came (with the model) and keep the provider's own answer to give back as it is
+     * (`ctx.raw`, or `ctx.raw_frames` for a stream). Fields no adapter maps arrive untouched, both ways.
+     */
+    fn pass_through(ctx: obj, adapter: obj, req: map, stream: bool) {
+        const forwarded = ctx.request.get('forwarded');
+        if (forwarded == null || <Ai>.adapters.get(forwarded.get('format')) != adapter) return;
+        const original = forwarded.get('body');
+        const ours = adapter.decode(<Ai>.parse_json(req.get('body')));
+        const theirs = adapter.decode(original);
+        for (const decoded in [ours, theirs]) {
+            decoded.remove('model');
+            decoded.remove('stream');
+            // text content written either way (a string, or a list with one text part) is the same request
+            for (const message in decoded.get('messages') ?? []) {
+                const content = message.get('content');
+                if (typeof content == 'str') message.insert('content', content == '' ? [] : [{'type': 'text', 'text': content}]);
+            }
+        }
+        if (<Ai>.json(ours) != <Ai>.json(theirs)) return;
+        const body = map();
+        for (const (key, value) in original) body.insert(key, value);
+        body.insert('model', ctx.model);
+        req.insert('body', <Ai>.json(body));
+        ctx.passed = true;
+        if (stream) ctx.raw_frames = [];
+    }
+
+    /**
      * Send a call: streamed (read with `read`) or whole (its events queued). An adapter whose `send` answers gives the
      * call's events itself: all of them (a list), or true when it streams them (then `read` asks its `next` for more,
      * and the first are read here, so an error that's the first thing it gives fails the opening). Otherwise the
@@ -923,21 +1390,24 @@ Ai: {
         }
 
         const req = adapter.request(ctx, stream);
+        self.pass_through(ctx, adapter, req, stream);
         const timeout = ctx.request.timeout ?? ctx.provider.get('timeout');
         if (stream) {
             const idle = ctx.request.idle ?? ctx.provider.get('idle');
-            const resp = await Http::stream(req.get('url'), req.get('method') ?? 'post', req.get('body'), req.get('headers'), timeout = timeout, bearer = req.get('bearer'), idle = idle);
+            const resp = await Http::stream(req.get('url'), req.get('method') ?? 'post', req.get('body'), req.get('headers'), timeout = timeout, bearer = req.get('bearer'), idle = idle, sign = req.get('sign'));
             if (resp.get('error') != null) return await self.fail(ctx, <Ai>.failure('network', resp.get('error'), true));
             if (!resp.get('ok')) {
                 const body = await <Ai>.read_body(resp);
                 return await self.fail(ctx, <Ai>.status_error(adapter, resp, body));
             }
             ctx.http = resp;
+            ctx.read_mode = req.get('stream') ?? 'sse'; // how its stream is framed (Ex. 'aws' for Bedrock)
         } else {
-            const resp = await Http::fetch(req.get('url'), req.get('method') ?? 'post', req.get('body'), req.get('headers'), timeout = timeout, bearer = req.get('bearer'));
+            const resp = await Http::fetch(req.get('url'), req.get('method') ?? 'post', req.get('body'), req.get('headers'), timeout = timeout, bearer = req.get('bearer'), sign = req.get('sign'));
             if (resp.get('error') != null) return await self.fail(ctx, <Ai>.failure('network', resp.get('error'), true));
             const body = Http::text(resp);
             if (!resp.get('ok')) return await self.fail(ctx, <Ai>.status_error(adapter, resp, body));
+            if (ctx.passed == true) ctx.raw = body;
             for (const event in adapter.response(ctx, body)) ctx.queue.push_back(event);
             ctx.ended = true;
         }
@@ -965,12 +1435,13 @@ Ai: {
             }
             let sse = null;
             try {
-                sse = await Http::next(ctx.http, 'sse');
+                sse = await Http::next(ctx.http, ctx.read_mode);
             } catch (e, message) {
                 ctx.queue.push_back({'type': 'error', 'error': <Ai>.failure('network', <Ai>.reason(message), true)});
                 continue;
             }
             if (sse == null) ctx.ended = true;
+            else if (ctx.raw_frames != null) ctx.raw_frames.push_back(sse);
             for (const event in self.adapter(ctx.provider).event(ctx, sse)) ctx.queue.push_back(event);
         }
     }
@@ -1236,6 +1707,7 @@ Ai: {
             idle: request.get('idle'),
             options: <Ai>.plain_fields(request.get('options')),
             meta: request.get('meta') ?? map(), // the caller's, as given (Ex. who the call is for)
+            forwarded: request.get('forwarded'), // the body forward was given (see pass_through)
         } on on
     }
 

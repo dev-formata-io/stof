@@ -359,4 +359,93 @@ Ai OpenAITests: {
         assert_eq(response.text, 'Thinking out loud. The answer.');
         drop(replay);
     }
+
+    /// What the OpenAI SDK's `responses.create` sends goes through decode and back out as the same body.
+    #[test]
+    fn decode_then_request_gives_the_body_back() {
+        const body = {
+            'model': 'gpt-5.4', 'instructions': 'Be brief.', 'max_output_tokens': 800, 'store': false,
+            'include': ['reasoning.encrypted_content'], 'reasoning': {'effort': 'low'}, 'metadata': {'customer': 'cus_42'},
+            'input': [
+                {'role': 'user', 'content': [{'type': 'input_text', 'text': 'Where is my refund?'}, {'type': 'input_image', 'image_url': 'https://example.com/receipt.png', 'detail': 'high'}]},
+                self.reasoning(),
+                {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Let me look that up.'}], 'phase': 'commentary'},
+                {'type': 'function_call', 'id': 'fc_9d8e7f', 'call_id': 'call_8Qm2vL1sXc', 'name': 'lookup_order', 'arguments': '{"id":1042}'},
+                {'type': 'function_call_output', 'call_id': 'call_8Qm2vL1sXc', 'output': 'refunded'},
+            ],
+            'tools': [{'type': 'function', 'name': 'lookup_order', 'description': 'An order', 'parameters': {'type': 'object', 'properties': {'id': {'type': 'integer'}}}}],
+            'tool_choice': 'auto',
+        };
+        const decoded = <Ai>.adapters.openai.decode(body);
+        assert_eq(decoded.get('system'), 'Be brief.');
+        assert_eq(decoded.get('messages').len(), 3, 'user, the assistant (reasoning, message, call), and the tool result');
+        assert_eq(decoded.get('options').get('metadata'), {'customer': 'cus_42'});
+
+        decoded.insert('model', 'oa-decode/' + decoded.get('model'));
+        decoded.remove('stream');
+        using request = <Ai>.owned(decoded);
+        using ctx = self.context('oa-decode', request);
+        assert_eq(<Ai>.parse_json(<Ai>.adapters.openai.request(ctx, false).get('body')), body);
+    }
+
+    /// Events encoded as the API's stream read back as the same events.
+    #[test]
+    fn encoded_streams_read_back_the_same() {
+        for (const lines in [self.tools_stream, self.text_stream, self.incomplete_stream]) {
+            using request = new { model: 'oa-encode/m', messages: [] };
+            using ctx = self.context('oa-encode', request);
+            const events = self.feed(ctx, lines);
+            const state = map();
+            const encoded = [];
+            for (const event in events) {
+                for (const frame in <Ai>.adapters.openai.encode_event(state, event)) encoded.push_back(frame.get('data'));
+            }
+            using again = self.context('oa-encode-again', request);
+            assert_eq(self.feed(again, encoded), events);
+            const completed = <Ai>.parse_json(encoded.back()).get('response');
+            assert(completed.get('output').len() > 0, 'the last event has the whole response (its output), which the SDK reads');
+        }
+    }
+
+    /// A whole response encoded as the API's JSON reads back as the same events.
+    #[test]
+    fn encoded_responses_read_back_the_same() {
+        using request = new { model: 'oa-whole/m', messages: [] };
+        using ctx = self.context('oa-whole', request);
+        const events = <Ai>.adapters.openai.response(ctx, self.tool_response);
+        using response = new {
+            id: 'resp_tools1', model: 'gpt-5.4-2026-03-05', stop: 'tool_use',
+            usage: {'input': 388, 'output': 64, 'cache_read': 0, 'cache_write': 0, 'reasoning': 32},
+            message: new { role: 'assistant', content: [
+                {'type': 'native', 'format': 'openai', 'data': self.reasoning()},
+                {'type': 'text', 'text': 'Let me look that up.', 'phase': 'commentary'},
+                {'type': 'tool_call', 'id': 'call_8Qm2vL1sXc', 'name': 'lookup_order', 'args': {'id': 1042}, 'item_id': 'fc_9d8e7f'},
+            ] },
+        };
+        assert_eq(<Ai>.adapters.openai.response(ctx, <Ai>.adapters.openai.encode(response)), events);
+    }
+
+    #[test]
+    fn forward_speaks_the_responses_api() {
+        using ai = new Ai {};
+        const replay = new ReplayOpenAI { turns: [self.tools_stream, self.tools_stream] } on ai;
+        ai.provider('oa-fw', {'adapter': replay});
+        const body = {'model': 'gpt-5.4', 'input': 'Where is my refund?', 'store': false};
+        const answer = await ai.forward('openai', body, provider = 'oa-fw');
+        assert_eq(answer.get('status'), 200);
+        const response = <Ai>.parse_json(answer.get('body'));
+        assert_eq(response.get('object'), 'response');
+        assert_eq(response.get('output').map((item: map): str => item.get('type')), ['reasoning', 'message', 'function_call']);
+
+        body.insert('stream', true);
+        const streamed = await ai.forward('openai', body, provider = 'oa-fw');
+        let text = '';
+        let chunk = await ai.forward_next(streamed.get('stream'));
+        while (chunk != null) {
+            text += chunk;
+            chunk = await ai.forward_next(streamed.get('stream'));
+        }
+        assert(text.starts_with('event: response.created\ndata: '), text);
+        assert(text.contains('event: response.completed\n'));
+    }
 }

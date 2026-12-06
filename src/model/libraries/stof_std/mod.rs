@@ -1031,10 +1031,19 @@ impl Instruction for StdIns {
 
             Self::Sha256 => {
                 use sha2::{Digest, Sha256};
+                let key = match env.stack.pop().map(|var| var.get()) {
+                    None | Some(Val::Null) | Some(Val::Void) => None,
+                    Some(Val::Str(key)) if key.contains("{{stof.secret:") => return Err(Error::FuncArgsInfo("sha256 can't read a key from Http::secret (Http signs requests with it: sign)".into())),
+                    Some(Val::Str(key)) => Some(key.as_bytes().to_vec()),
+                    Some(Val::Blob(key)) => Some(key.to_vec()),
+                    Some(_) => return Err(Error::FuncArgsInfo("sha256's key is text or a blob".into())),
+                };
                 if let Some(var) = env.stack.pop() {
-                    let hash = match var.read().deref() {
-                        Val::Str(text) => Sha256::digest(text.as_bytes()),
-                        Val::Blob(bytes) => Sha256::digest(bytes),
+                    let hash: [u8; 32] = match (var.read().deref(), &key) {
+                        (Val::Str(text), Some(key)) => crate::model::seal::hmac_sha256(key, text.as_bytes()),
+                        (Val::Blob(bytes), Some(key)) => crate::model::seal::hmac_sha256(key, bytes),
+                        (Val::Str(text), None) => Sha256::digest(text.as_bytes()).into(),
+                        (Val::Blob(bytes), None) => Sha256::digest(bytes).into(),
                         _ => return Err(Error::FuncArgsInfo("sha256 takes text or a blob".into())),
                     };
                     env.stack.push(Variable::val(Val::Str(crate::model::seal::hex(&hash).into())));

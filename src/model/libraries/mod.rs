@@ -31,6 +31,9 @@ pub mod http;
 #[cfg(feature = "age_encrypt")]
 pub mod age;
 
+#[cfg(feature = "bpe")]
+pub mod bpe;
+
 pub mod stof_std;
 pub mod key;
 pub mod num;

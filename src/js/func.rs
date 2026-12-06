@@ -136,8 +136,8 @@ impl Instruction for JsLibFuncIns {
                 let context = JsValue::from(Val::Obj(env.self_ptr()));
                 // Http.fetch and Http.stream: their max (by default the call's memory limit) and, from a confined sealed
                 // part, the host lists it may reach (checked on every redirect too) go to the request, after its
-                // parameters (fetch has eight, stream nine: idle last)
-                let request_params = if library == "Http" && name == "fetch" { 8 } else if library == "Http" && name == "stream" { 9 } else { 0 };
+                // parameters (fetch has nine, stream ten: idle, then sign last for both)
+                let request_params = if library == "Http" && name == "fetch" { 9 } else if library == "Http" && name == "stream" { 10 } else { 0 };
                 let fetch_scopes = if request_params > 0 { Some(graph.confined_hosts()) } else { None };
                 // and the keys the document gave itself (Http::secret(name, key, hosts)), after the scopes
                 let document_keys: Vec<(String, String, Vec<String>)> = if request_params > 0 {
@@ -164,7 +164,7 @@ impl Instruction for JsLibFuncIns {
                                         // a JS number has no units: timeout and idle in seconds, max in bytes, as the
                                         // native runtime reads them (Ex. 500ms is 0.5, 1MB is 1000000)
                                         for (index, val) in vals.iter_mut().enumerate() {
-                                            let units = match index { 4 | 8 => Units::Seconds, 7 => Units::Bytes, _ => continue };
+                                            let units = match index { 4 => Units::Seconds, 8 if request_params == 10 => Units::Seconds, 7 => Units::Bytes, _ => continue };
                                             if let Val::Num(num) = val { *val = Val::Num(Num::Float(num.float(Some(units)))); }
                                         }
                                     }

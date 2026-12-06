@@ -127,6 +127,53 @@ impl StofSse {
 
 
 #[wasm_bindgen]
+/// AWS event stream messages from a streamed body (http.ts Http.next(resp, 'aws'), Ex. Bedrock's): the same reader
+/// the native runtime uses. Push the bytes as they arrive, then take whole messages.
+pub struct StofAws {
+    buffer: bytes::BytesMut,
+}
+#[wasm_bindgen]
+impl StofAws {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self { buffer: bytes::BytesMut::new() }
+    }
+
+    /// Add bytes that arrived.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    /// The next whole message as a Map (event, type, data), or null. A message that can't be read throws.
+    pub fn next(&mut self) -> Result<JsValue, JsError> {
+        match crate::model::http::aws::next_aws_event(&mut self.buffer) {
+            Some(Ok(event)) => {
+                let map = js_sys::Map::new();
+                map.set(&"event".into(), &event.event.into());
+                map.set(&"type".into(), &event.kind.into());
+                map.set(&"data".into(), &event.data.into());
+                Ok(map.into())
+            },
+            Some(Err(error)) => Err(JsError::new(&error)),
+            None => Ok(JsValue::NULL),
+        }
+    }
+}
+
+#[wasm_bindgen(js_name = awsSign)]
+/// The headers that sign a request with AWS Signature Version 4 (http.ts, for Http's `sign`): the same signing the
+/// native runtime does. `key` is the host's key, already in place of its placeholder; `amz_date` the time (Ex.
+/// 20150830T123600Z). Gives a Map of header names to values.
+pub fn aws_sign(method: &str, url: &str, body: &[u8], key: &str, region: &str, service: &str, amz_date: &str) -> Result<js_sys::Map, JsError> {
+    use crate::model::http::sign::{aws_sigv4, AwsSign};
+    let headers = aws_sigv4(method, url, body, &AwsSign { key, region, service }, amz_date).map_err(|error| JsError::new(&error))?;
+    let map = js_sys::Map::new();
+    for (name, value) in headers { map.set(&name.into(), &value.into()); }
+    Ok(map)
+}
+
+
+#[wasm_bindgen]
 /// Stof Document.
 /// This is the entire interface for wasm/js (Runtime + Graph).
 pub struct Stof {

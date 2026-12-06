@@ -21,3 +21,7 @@ import './openai';
 import './anthropic';
 import './mock';
 import './host';
+import './bedrock';
+import './gemini';
+import './vertex';
+import './azure';

@@ -346,15 +346,14 @@ pub fn wrapped_expr(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofPars
     finish_wrapped(input, ins)
 }
 fn finish_wrapped(input: &str, mut ins: Arc<dyn Instruction>) -> IResult<&str, Arc<dyn Instruction>, StofParseError> {
-    let (mut input, additional) = opt(preceded(char('.'), separated_list1(char('.'), chained_var_func))).parse(input)?;
+    // chained on: (expr).field, (expr).method(..), (expr)?.field, (expr)[index]
+    let (mut input, additional) = crate::parser::expr::graph::value_chain(input)?;
 
-    if additional.is_some() {
+    if !additional.is_empty() {
         let mut block = Block::default();
         block.ins.push_back(ins);
-        if let Some(additional) = additional {
-            for ins in additional {
-                block.ins.push_back(ins);
-            }
+        for ins in additional {
+            block.ins.push_back(ins);
         }
         ins = Arc::new(block);
     } else {

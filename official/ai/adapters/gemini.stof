@@ -1,0 +1,496 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+#[type]
+#[extends('AiAdapter')]
+/**
+ * Google's Gemini API (generateContent), on Google AI Studio or Vertex AI. Its name in `<Ai>.adapters` is 'gemini'.
+ *
+ * Provider config it reads: `key` (a key's name: sent as x-goog-api-key on AI Studio, or as a bearer token on Vertex,
+ * where the host keeps a fresh access token under that name), `vertex` (`{'project': .., 'region': ..}` for Vertex
+ * AI; 'global' by default), `url` (default https://generativelanguage.googleapis.com/v1beta, or Vertex's),
+ * `headers`, and `options` (fields added to every body, Ex. `{'generationConfig': {'thinkingConfig': {...}}}`).
+ *
+ * Thinking comes back as thinking parts (Gemini's thought summaries). A function call's thought signature, which
+ * Gemini needs back, rides on its tool call as `item_id` and goes back with it.
+ */
+GeminiAdapter: {
+    /*****************************************************************************
+     * Requests.
+     *****************************************************************************/
+
+    /**
+     * The HTTP request for a call: generateContent, or streamGenerateContent as server-sent events.
+     */
+    fn request(ctx: obj, stream: bool) -> map {
+        const req = ctx.request;
+        const provider = ctx.provider;
+        const body = self.body(req);
+        for (const (key, value) in <Ai>.plain_fields(provider.get('options'))) body.insert(key, value);
+        for (const (key, value) in req.options) body.insert(key, value);
+
+        const headers = {'content-type': 'application/json'};
+        for (const (name, value) in <Ai>.plain_fields(provider.get('headers'))) headers.insert(name, value);
+        const key = provider.get('key');
+        const vertex = provider.get('vertex');
+        if (key != null && vertex == null) headers.insert('x-goog-api-key', Http::secret(key));
+        const method = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+        {
+            'url': `${self.base(provider)}/models/${ctx.model}:${method}`,
+            'method': 'post',
+            'headers': headers,
+            'body': <Ai>.json(body),
+            'bearer': key != null && vertex != null ? Http::secret(key) : null,
+        }
+    }
+
+    /**
+     * Where a provider's models are: AI Studio's, or a Vertex project's Google models.
+     */
+    fn base(provider: obj) -> str {
+        let url = provider.get('url');
+        const vertex = provider.get('vertex');
+        if (url == null && vertex != null) {
+            const region = vertex.get('region') ?? 'global';
+            const host = region == 'global' ? 'aiplatform.googleapis.com' : `${region}-aiplatform.googleapis.com`;
+            url = `https://${host}/v1/projects/${vertex.get('project')}/locations/${region}/publishers/google`;
+        }
+        url = url ?? 'https://generativelanguage.googleapis.com/v1beta';
+        url.ends_with('/') ? url.substring(0, url.len() - 1) : url
+    }
+
+    /**
+     * A request's body: contents, the system instruction, tools, and generation settings.
+     */
+    fn body(req: obj) -> map {
+        const (system, contents) = self.contents(req);
+        const body = {'contents': contents};
+        if (system != '') body.insert('systemInstruction', {'parts': [{'text': system}]});
+        const config = map();
+        if (req.max_tokens != null) config.insert('maxOutputTokens', req.max_tokens);
+        if (req.temperature != null) config.insert('temperature', req.temperature);
+        if (req.top_p != null) config.insert('topP', req.top_p);
+        if (req.stop != null) config.insert('stopSequences', typeof req.stop == 'str' ? [req.stop] : req.stop);
+        if (config.len() > 0) body.insert('generationConfig', config);
+        if (req.tools.len() > 0) {
+            const declarations = [];
+            for (const tool in req.tools) {
+                const declaration = {'name': tool.get('name'), 'description': tool.get('description') ?? ''};
+                if (tool.get('schema') != null) declaration.insert('parameters', tool.get('schema'));
+                declarations.push_back(declaration);
+            }
+            body.insert('tools', [{'functionDeclarations': declarations}]);
+            const choice = req.tool_choice;
+            if (choice != null && choice != 'auto') {
+                const calling = {'mode': choice == 'none' ? 'NONE' : 'ANY'};
+                if (choice != 'none' && choice != 'required' && choice != 'any') calling.insert('allowedFunctionNames', [choice]);
+                body.insert('toolConfig', {'functionCallingConfig': calling});
+            }
+        }
+        body
+    }
+
+    /**
+     * The system prompt and the messages as contents: the assistant is 'model', tool results are function
+     * responses in the user's turn (named by the call they answer), and consecutive turns of one role are one turn.
+     */
+    fn contents(req: obj) -> (str, list) {
+        const systems = [];
+        if (req.system != null) systems.push_back(<Ai>.text_of(req.system));
+        const names = map(); // a tool call's name by its id, for the response that answers it
+        const out = [];
+        for (const message in req.messages) {
+            const role = message.get('role');
+            if (role == 'system') {
+                systems.push_back(<Ai>.text_of(message.get('content')));
+                continue;
+            }
+            const parts = self.parts(message.get('content'), names);
+            if (parts.len() < 1) continue;
+            const turn = role == 'assistant' ? 'model' : 'user';
+            if (out.len() > 0 && out.back().get('role') == turn) {
+                for (const part in parts) out.back().get('parts').push_back(part);
+            } else {
+                out.push_back({'role': turn, 'parts': parts});
+            }
+        }
+        (systems.filter((text: str): bool => text != '').join('\n\n'), out)
+    }
+
+    /**
+     * A message's content as parts.
+     */
+    fn parts(content: unknown, names: map) -> list {
+        if (content == null) return [];
+        if (typeof content != 'list') {
+            const text = <Ai>.text_of(content);
+            return text == '' ? [] : [{'text': text}];
+        }
+        const out = [];
+        for (const part in content) {
+            const type = typeof part == 'str' ? 'text' : part.get('type');
+            if (type == 'text') {
+                const text = typeof part == 'str' ? part : part.get('text');
+                if (text != null && text != '') out.push_back({'text': text});
+            } else if (type == 'image') {
+                if (part.get('data') != null) out.push_back({'inlineData': {'mimeType': part.get('media') ?? 'image/png', 'data': part.get('data')}});
+                else out.push_back({'fileData': {'mimeType': part.get('media') ?? 'image/png', 'fileUri': part.get('url')}});
+            } else if (type == 'tool_call') {
+                names.insert(part.get('id'), part.get('name'));
+                const call = {'functionCall': {'name': part.get('name'), 'args': <Ai>.plain(part.get('args') ?? map())}};
+                if (part.get('item_id') != null) call.insert('thoughtSignature', part.get('item_id'));
+                out.push_back(call);
+            } else if (type == 'tool_result') {
+                const text = <Ai>.text_of(part.get('content'));
+                const response = part.get('error') == true ? {'error': text} : {'result': <Ai>.parse_json(text) ?? text};
+                out.push_back({'functionResponse': {'name': names.get(part.get('id')) ?? part.get('name') ?? '', 'response': response}});
+            } else if (type == 'native' && part.get('format') == 'gemini') {
+                out.push_back(<Ai>.plain(part.get('data')));
+            }
+        }
+        out
+    }
+
+
+    /*****************************************************************************
+     * Responses.
+     *****************************************************************************/
+
+    /**
+     * A whole response's events.
+     */
+    fn response(ctx: obj, text: str) -> list {
+        const json = <Ai>.parse_json(text);
+        if (json == null) return [{'type': 'error', 'error': <Ai>.failure('server', `the response wasn't JSON: ${text}`, true)}];
+        if (json.get('error') != null) return [{'type': 'error', 'error': self.error_of(200, json.get('error'))}];
+        const events = [{'type': 'start', 'id': json.get('responseId'), 'model': json.get('modelVersion') ?? ctx.model}];
+        const state = map();
+        for (const event in self.chunk(state, json)) events.push_back(event);
+        if (json.get('usageMetadata') != null) events.push_back({'type': 'usage', 'usage': self.usage(json.get('usageMetadata'))});
+        events.push_back({'type': 'stop', 'stop': self.stop_reason(state.get('finish'), state.get('calls') == true)});
+        events
+    }
+
+    /**
+     * A streamed chunk's events (`sse` is null once the body ended): each chunk is a response with the parts that
+     * arrived. `ctx.state` keeps whether it started, the finish reason, whether there were calls, and the usage.
+     */
+    fn event(ctx: obj, sse: unknown) -> list {
+        const state = ctx.state;
+        if (state.get('stopped') == true) return [];
+        if (sse == null) {
+            state.insert('stopped', true);
+            if (state.get('finish') == null) return [{'type': 'error', 'error': <Ai>.failure('network', 'the stream ended before the model finished', true)}];
+            const events = [];
+            if (state.get('usage') != null) events.push_back({'type': 'usage', 'usage': state.get('usage')});
+            events.push_back({'type': 'stop', 'stop': self.stop_reason(state.get('finish'), state.get('calls') == true)});
+            return events;
+        }
+        const json = <Ai>.parse_json(sse.get('data'));
+        if (json == null) return [];
+        if (json.get('error') != null) {
+            state.insert('stopped', true);
+            return [{'type': 'error', 'error': self.error_of(200, json.get('error'))}];
+        }
+        const events = [];
+        if (state.get('started') != true) {
+            state.insert('started', true);
+            events.push_back({'type': 'start', 'id': json.get('responseId'), 'model': json.get('modelVersion') ?? ctx.model});
+        }
+        for (const event in self.chunk(state, json)) events.push_back(event);
+        if (json.get('usageMetadata') != null) state.insert('usage', self.usage(json.get('usageMetadata')));
+        events
+    }
+
+    /**
+     * A response's (or chunk's) first candidate as events: text, thinking, and whole function calls. Notes its
+     * finish reason, and whether it called functions, in `state`.
+     */
+    fn chunk(state: map, json: map) -> list {
+        const events = [];
+        const candidates = json.get('candidates') ?? [];
+        if (candidates.len() < 1) {
+            const blocked = json.get('promptFeedback')?.get('blockReason');
+            if (blocked != null) state.insert('finish', 'SAFETY');
+            return events;
+        }
+        const candidate = candidates[0];
+        for (const part in candidate.get('content')?.get('parts') ?? []) {
+            if (part.get('functionCall') != null) {
+                const call = part.get('functionCall');
+                state.insert('calls', true);
+                const count = (state.get('count') ?? 0) + 1;
+                state.insert('count', count);
+                const event = {'type': 'tool_call', 'id': call.get('id') ?? `call_${count}_${nanoid(8)}`, 'name': call.get('name'), 'args': typeof call.get('args') == 'map' ? call.get('args') : map()};
+                if (part.get('thoughtSignature') != null) event.insert('item_id', part.get('thoughtSignature'));
+                events.push_back(event);
+            } else if (typeof part.get('text') == 'str') {
+                if (part.get('text') == '') continue;
+                events.push_back({'type': part.get('thought') == true ? 'thinking' : 'text', 'text': part.get('text')});
+            } else if (part.get('thoughtSignature') == null || part.len() > 1) {
+                events.push_back({'type': 'part', 'part': {'type': 'native', 'format': 'gemini', 'data': part}});
+            }
+        }
+        if (candidate.get('finishReason') != null) state.insert('finish', candidate.get('finishReason'));
+        events
+    }
+
+    /**
+     * Gemini usage as common usage: `promptTokenCount` includes cached tokens, and thoughts are output (billed so).
+     */
+    fn usage(usage: map) -> map {
+        const cached = usage.get('cachedContentTokenCount') ?? 0;
+        const thoughts = usage.get('thoughtsTokenCount') ?? 0;
+        {
+            'input': (usage.get('promptTokenCount') ?? 0) - cached,
+            'output': (usage.get('candidatesTokenCount') ?? 0) + thoughts,
+            'cache_read': cached,
+            'cache_write': 0,
+            'reasoning': thoughts,
+        }
+    }
+
+    /**
+     * A finish reason as a common stop: end (or tool_use when it called functions), max_tokens, or filter; any
+     * other passes through, lower case.
+     */
+    fn stop_reason(reason: unknown, calls: bool) -> str {
+        if (reason == null || reason == 'STOP' || reason == 'FINISH_REASON_UNSPECIFIED') return calls ? 'tool_use' : 'end';
+        if (reason == 'MAX_TOKENS') return 'max_tokens';
+        if (['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY'].contains(reason)) return 'filter';
+        reason.lower()
+    }
+
+    /**
+     * Images count by Gemini's rule: 258 tokens for each 768-pixel tile (an image up to 384 pixels is one), with up to
+     * 16 tiles when its size isn't known.
+     */
+    fn count_rules(ctx: obj) -> map {
+        {'image': {'kind': 'tile', 'base': 0, 'per_tile': 258, 'tile': 768, 'fit': 3072, 'short': 3072}}
+    }
+
+
+    /*****************************************************************************
+     * The native format: a Gemini request in, and the answer out as the API gives it (Ex. a router in front of
+     * Google's Gen AI SDK). The model and whether it streams are in the URL, not the body: give them in the body as
+     * `model` and `stream` (the router reads them from the path).
+     *****************************************************************************/
+
+    /**
+     * A generateContent request body (a map) as a common request (a map). Fields it doesn't map go in `options`,
+     * sent as they are; so do tools it would lose something from (Ex. Google Search), and parts it doesn't map are
+     * native parts.
+     */
+    fn decode(body: map) -> map {
+        const out = {'model': body.get('model'), 'messages': [], 'options': map(), 'stream': body.get('stream') == true};
+        const options = out.get('options');
+        for (const (key, value) in body) {
+            if (!['model', 'stream', 'contents', 'systemInstruction', 'tools', 'toolConfig', 'generationConfig'].contains(key)) options.insert(key, value);
+        }
+        const system = body.get('systemInstruction');
+        if (system != null) out.insert('system', (system.get('parts') ?? []).map((part: map): str => part.get('text') ?? '').join('\n\n'));
+        const config = body.get('generationConfig');
+        if (config != null) {
+            const rest = map();
+            for (const (key, value) in config) {
+                if (key == 'maxOutputTokens') out.insert('max_tokens', value);
+                else if (key == 'temperature') out.insert('temperature', value);
+                else if (key == 'topP') out.insert('top_p', value);
+                else if (key == 'stopSequences') out.insert('stop', value);
+                else rest.insert(key, value);
+            }
+            if (rest.len() > 0) options.insert('generationConfig', rest);
+        }
+
+        let count = 0;
+        const calls = map(); // a function's name to its last call's id, so a response finds its call
+        for (const content in body.get('contents') ?? []) {
+            const role = content.get('role') == 'model' ? 'assistant' : 'user';
+            const parts = [];
+            const results = [];
+            for (const part in content.get('parts') ?? []) {
+                if (part.get('text') != null && part.get('thought') != true && part.len() == 1) parts.push_back({'type': 'text', 'text': part.get('text')});
+                else if (part.get('inlineData') != null && part.len() == 1) {
+                    parts.push_back({'type': 'image', 'media': part.get('inlineData').get('mimeType'), 'data': part.get('inlineData').get('data')});
+                } else if (part.get('functionCall') != null) {
+                    count += 1;
+                    const id = part.get('functionCall').get('id') ?? `call_${count}`;
+                    calls.insert(part.get('functionCall').get('name'), id);
+                    const call = {'type': 'tool_call', 'id': id, 'name': part.get('functionCall').get('name'), 'args': part.get('functionCall').get('args') ?? map()};
+                    if (part.get('thoughtSignature') != null) call.insert('item_id', part.get('thoughtSignature'));
+                    parts.push_back(call);
+                } else if (part.get('functionResponse') != null) {
+                    const answer = part.get('functionResponse');
+                    const response = answer.get('response') ?? map();
+                    const error = response.get('error') != null && response.len() == 1;
+                    const value = error ? response.get('error') : response.get('result') ?? response;
+                    results.push_back({'type': 'tool_result', 'id': answer.get('id') ?? calls.get(answer.get('name')), 'name': answer.get('name'), 'content': typeof value == 'str' ? value : <Ai>.json(value), 'error': error});
+                } else parts.push_back({'type': 'native', 'format': 'gemini', 'data': part});
+            }
+            if (results.len() > 0) out.get('messages').push_back({'role': 'tool', 'content': results});
+            if (parts.len() > 0) out.get('messages').push_back({'role': role, 'content': parts});
+        }
+
+        const tools = body.get('tools');
+        if (tools != null) {
+            let plain = true;
+            const mapped = [];
+            for (const tool in tools) {
+                if (tool.len() != 1 || tool.get('functionDeclarations') == null) plain = false;
+                for (const declaration in tool.get('functionDeclarations') ?? []) {
+                    for (const (key, value) in declaration) {
+                        if (key != 'name' && key != 'description' && key != 'parameters') plain = false;
+                    }
+                    mapped.push_back({'name': declaration.get('name'), 'description': declaration.get('description') ?? '', 'schema': declaration.get('parameters')});
+                }
+            }
+            const calling = body.get('toolConfig')?.get('functionCallingConfig');
+            if (plain) {
+                out.insert('tools', mapped);
+                const mode = calling?.get('mode');
+                const allowed = calling?.get('allowedFunctionNames') ?? [];
+                if (mode == 'NONE') out.insert('tool_choice', 'none');
+                else if (mode == 'ANY') out.insert('tool_choice', allowed.len() == 1 ? allowed[0] : 'required');
+                else if (mode == 'AUTO') out.insert('tool_choice', 'auto');
+            } else {
+                options.insert('tools', tools);
+                if (body.get('toolConfig') != null) options.insert('toolConfig', body.get('toolConfig'));
+            }
+        } else if (body.get('toolConfig') != null) options.insert('toolConfig', body.get('toolConfig'));
+        out
+    }
+
+    /**
+     * A token count as `countTokens` answers.
+     */
+    fn encode_count(tokens: int) -> str {
+        <Ai>.json({'totalTokens': tokens})
+    }
+
+    /**
+     * A whole response as a GenerateContentResponse (JSON).
+     */
+    fn encode(response: obj) -> str {
+        const parts = [];
+        for (const part in response.message?.content ?? []) {
+            const type = typeof part == 'str' ? 'text' : part.get('type');
+            if (type == 'text') parts.push_back({'text': typeof part == 'str' ? part : part.get('text')});
+            else if (type == 'thinking') parts.push_back({'text': part.get('text') ?? '', 'thought': true});
+            else if (type == 'tool_call') parts.push_back(self.call_part(part.get('name'), part.get('args'), part.get('item_id')));
+            else if (type == 'native' && part.get('format') == 'gemini') parts.push_back(<Ai>.plain(part.get('data')));
+        }
+        <Ai>.json(self.response_object(response.id, response.model, parts, response.stop, response.usage))
+    }
+
+    /**
+     * A call's event as Gemini's streamed chunks (server-sent events with `data` only). The call's `state` keeps the
+     * id and model.
+     */
+    fn encode_event(state: map, event: map) -> list {
+        const type = event.get('type');
+        if (type == 'start') {
+            state.insert('id', event.get('id') ?? nanoid(16));
+            state.insert('model', event.get('model'));
+            return [];
+        }
+        if (type == 'usage') {
+            state.insert('usage', event.get('usage'));
+            return [];
+        }
+        let parts = null;
+        if (type == 'text') parts = [{'text': event.get('text')}];
+        else if (type == 'thinking') parts = [{'text': event.get('text'), 'thought': true}];
+        else if (type == 'tool_call') parts = [self.call_part(event.get('name'), event.get('args'), event.get('item_id'))];
+        else if (type == 'part' && event.get('part')?.get('format') == 'gemini') parts = [<Ai>.plain(event.get('part').get('data'))];
+        if (parts != null) return [{'event': null, 'data': <Ai>.json(self.response_object(state.get('id'), state.get('model'), parts, null, null))}];
+        if (type == 'stop') return [{'event': null, 'data': <Ai>.json(self.response_object(state.get('id'), state.get('model'), [], event.get('stop'), state.get('usage')))}];
+        if (type == 'error') {
+            const (status, body) = self.encode_error(event.get('error'));
+            return [{'event': null, 'data': body}];
+        }
+        []
+    }
+
+    /**
+     * A function call part, with its thought signature when it has one.
+     */
+    fn call_part(name: str, args: unknown, signature: unknown) -> map {
+        const part = {'functionCall': {'name': name, 'args': <Ai>.plain(args ?? map())}};
+        if (signature != null) part.insert('thoughtSignature', signature);
+        part
+    }
+
+    /**
+     * A GenerateContentResponse: one candidate with these parts, its finish reason once it stopped, and usage.
+     */
+    fn response_object(id: unknown, model: unknown, parts: list, stop: unknown, usage: unknown) -> map {
+        const candidate = {'content': {'role': 'model', 'parts': parts}, 'index': 0};
+        if (stop != null) candidate.insert('finishReason', stop == 'max_tokens' ? 'MAX_TOKENS' : stop == 'filter' ? 'SAFETY' : 'STOP');
+        const object = {'candidates': [candidate], 'responseId': id ?? nanoid(16), 'modelVersion': model ?? ''};
+        if (usage != null) {
+            const cached = usage.get('cache_read') ?? 0;
+            const reasoning = usage.get('reasoning') ?? 0;
+            const prompt = (usage.get('input') ?? 0) + cached + (usage.get('cache_write') ?? 0);
+            const output = usage.get('output') ?? 0;
+            object.insert('usageMetadata', {'promptTokenCount': prompt, 'candidatesTokenCount': output - reasoning, 'thoughtsTokenCount': reasoning, 'cachedContentTokenCount': cached, 'totalTokenCount': prompt + output});
+        }
+        object
+    }
+
+
+    /*****************************************************************************
+     * Errors.
+     *****************************************************************************/
+
+    /**
+     * An error response as a common error.
+     */
+    fn error(status: int, text: str) -> map {
+        const body = <Ai>.parse_json(text);
+        const detail = typeof body == 'list' && body.len() > 0 ? body[0].get('error') : body?.get('error'); // a stream's error can be a list
+        if (detail == null) return <Ai>.status_failure(status, text);
+        self.error_of(status, detail)
+    }
+
+    /**
+     * A common error from the API's `error` (code, message, status).
+     */
+    fn error_of(status: int, detail: map) -> map {
+        const kind = detail.get('status') ?? '';
+        let message = detail.get('message') ?? kind;
+        if (message == '') message = `HTTP ${status}`;
+        if (kind == 'RESOURCE_EXHAUSTED') return message.lower().contains('quota') && !message.lower().contains('per minute') ? <Ai>.failure('quota', message) : <Ai>.failure('rate_limit', message, true);
+        if (kind == 'UNAUTHENTICATED' || kind == 'PERMISSION_DENIED') return <Ai>.failure('auth', message);
+        if (kind == 'INVALID_ARGUMENT' || kind == 'FAILED_PRECONDITION' || kind == 'NOT_FOUND') {
+            return message.lower().contains('token count') || message.lower().contains('too long') ? <Ai>.failure('too_long', message) : <Ai>.failure('bad_request', message);
+        }
+        if (kind == 'UNAVAILABLE') return <Ai>.failure('overloaded', message, true);
+        if (kind == 'DEADLINE_EXCEEDED') return <Ai>.failure('network', message, true);
+        if (kind == 'INTERNAL') return <Ai>.failure('server', message, true);
+        <Ai>.status_failure(status == 200 ? (detail.get('code') ?? 500) : status, message)
+    }
+
+    /**
+     * An error map as the API answers it: the HTTP status and the JSON body (Google's error, with its status name),
+     * so the SDK raises its usual error. A refusal by a hook (`denied`) is a 403.
+     */
+    fn encode_error(error: map) -> (int, str) {
+        const kind = error.get('kind');
+        const names = {'bad_request': 'INVALID_ARGUMENT', 'too_long': 'INVALID_ARGUMENT', 'auth': 'UNAUTHENTICATED', 'denied': 'PERMISSION_DENIED', 'quota': 'PERMISSION_DENIED', 'rate_limit': 'RESOURCE_EXHAUSTED', 'overloaded': 'UNAVAILABLE', 'timeout': 'DEADLINE_EXCEEDED'};
+        const status = <Ai>.error_status(kind);
+        (status, <Ai>.json({'error': {'code': status, 'message': error.get('message') ?? kind ?? 'error', 'status': names.get(kind) ?? 'INTERNAL'}}))
+    }
+}

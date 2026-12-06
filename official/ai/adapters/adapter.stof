@@ -27,7 +27,9 @@
  */
 AiAdapter: {
     /**
-     * The HTTP request for a call: a map with `url`, `method`, `headers`, `body` (JSON text), and `bearer`.
+     * The HTTP request for a call: a map with `url`, `method`, `headers`, `body` (JSON text), and `bearer`, and when
+     * the provider needs them, `sign` (Http's request signing, Ex. AWS's) and `stream` (how a streamed body is framed
+     * for `Http::next`: 'sse' by default, or 'aws').
      */
     fn request(ctx: obj, stream: bool) -> map {
         throw(`${typename self} has no request(): an adapter sends calls with request(), or answers them with send()`);
@@ -56,10 +58,28 @@ AiAdapter: {
     }
 
     /**
-     * The request's input tokens, or null when this adapter can't count them (Ai then estimates).
+     * The request's input tokens from somewhere else (Ex. a provider's counting endpoint), or null to have Ai count
+     * them by `count_rules` (the default).
      */
     async fn count(ctx: obj) -> unknown {
         null
+    }
+
+    /**
+     * A token count as its API's counting endpoint answers (for `forward_count`): `{"input_tokens": n}` by default.
+     */
+    fn encode_count(tokens: int) -> str {
+        <Ai>.json({'input_tokens': tokens})
+    }
+
+    /**
+     * How this adapter's models count tokens when Ai counts them, before an Ai's own `count_rules(..)` for a model:
+     * a map with `vocabulary`, `scale`, `message`, `request`, and `image` (see `Ai.count_rules`). By default, images
+     * count as OpenAI's newest models count them (32-pixel patches, times 1.2), which is the most of the rules Stof
+     * knows: when unsure, a count is high rather than low.
+     */
+    fn count_rules(ctx: obj) -> map {
+        {'image': {'kind': 'patch', 'size': 32, 'max_patches': 30000, 'max_edge': 65535, 'multiplier': 1.2}}
     }
 
     /**

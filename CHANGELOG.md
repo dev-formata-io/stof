@@ -1,15 +1,63 @@
 # Changelog
 
-## Unreleased
+## 0.14.2
+
+Token counting, forwarding, and more providers. `Bpe` counts tokens natively and `ai.count` counts a request locally;
+`ai.forward` takes a provider's own requests and answers in its format, streamed too (one host call at a time, with
+`doc.iterate`); Gemini, Bedrock, Vertex AI, and Azure OpenAI work out of the box, with signed requests; and the
+built-in AI package is about a tenth the size.
 
 ### New
 
 - **Copy a document in Python: `doc.clone()`** (and `copy.copy(doc)`, `copy.deepcopy(doc)`), like `clone()` in
   JavaScript: a copy that's its own (a change to one never shows in the other), sealed the same, with the same limits,
   network access, keys, library functions, and AI providers.
+- **`Bpe`: count tokens with a vocabulary, natively.** `Bpe::from_blob(vocab)` loads a tiktoken file as `Data<Bpe>`, and
+  `count`, `encode`, and `decode` match OpenAI's tiktoken exactly (checked on `o200k_base`, `cl100k_base`, and
+  `r50k_base`). `Bpe::estimate(text)` estimates with no vocabulary at all, within a few percent of `o200k_base` on code
+  and prose. Stof ships no vocabularies (load the one you need, Ex. from the Limitr repo). The `bpe` feature is in the
+  CLI, JavaScript, and Python builds (`full` and `js`); Rust users opt in.
+- **`ai.count` counts locally: no network, no key.** Text counts exactly with a loaded vocabulary
+  (`ai.vocabulary(name, blob)`) and is estimated otherwise. Images count by their model's rule, from the size in their
+  header (PNG, JPEG, GIF, WebP) or the part's `width` and `height`; an image with only a URL counts as the most it can
+  be. `ai.count_rules(models, rules)` sets a model's vocabulary, image rule, and framing over its adapter's, and
+  `ai.count(request, detail = true)` gives the parts and whether the count is exact. `anthropic` counts locally now
+  too; the provider's `count: 'api'` uses the counting endpoint as before.
+- **`ai.forward`: a provider's own requests in, its own answers out.** `ai.forward(format, body, ...)` takes a request
+  as the Anthropic Messages, OpenAI Responses, or Chat Completions API gets it (Ex. from that provider's SDK), runs it
+  with the hooks like any call, and answers in that format: the JSON, the streamed events (`ai.forward_next(call)`),
+  or the error the SDK expects (a hook's refusal is a 403, which SDKs don't retry). Each adapter has `decode`,
+  `encode`, `encode_event`, and `encode_error`, and keeps what it doesn't map (fields, blocks, server tools) as it is.
+  When the provider speaks the request's format and the hooks changed nothing but the model, the request and the
+  answer pass through as they are.
+- **More providers, out of the box.** `gemini` (Google's Gemini API, on AI Studio or Vertex AI, with thought
+  signatures, and `forward` from Google's Gen AI SDK), `bedrock` (Amazon Bedrock's Converse API, signed, streamed),
+  `vertex` (Claude on Vertex AI), and `azure` (Azure OpenAI). `gemini` and `bedrock` set themselves up like
+  `anthropic` and `openai`. `ai.forward_count` answers a provider's token counting request locally, and `forward`'s
+  results carry the answer's `headers` (`content-type`, and `retry-after` for an error that has one).
+- **Signed requests: `Http::fetch` and `Http::stream` take `sign`.** `{'aws': Http::secret('aws'), 'region': ..,
+  'service': ..}` signs a request with AWS Signature Version 4, with the host's key, which the document never reads.
+  `Http::next(resp, 'aws')` reads AWS event streams (Ex. Bedrock's). Native and JavaScript hosts share the code.
+- **Streams outlive a call that returns.** A host call that returns leaves the streams it opened (`Http::stream`, and a
+  host's AI provider calls in JavaScript) open for later calls to read, until they're read to the end or closed: Ex.
+  `ai.forward`, then `ai.forward_next` with `doc.iterate`, as a router writes the answer to its response. A call that
+  fails or is stopped still closes its own. Before, every stream closed with the call that opened it.
+- **`Std::sha256(data, key)`: HMAC-SHA256 with a key** (Ex. to check a webhook's signature).
+- **`doc.iterate(path, args, close)` in JavaScript and Python.** Calls a function until it returns null, giving each
+  value as it comes: an async iterator in JavaScript, an iterator (and context manager) in Python. Stopping early calls
+  `close` with the same arguments (Ex. `doc.iterate('ai.forward_next', [call], close='ai.forward_close')`).
+- **`bstz`: bstf, compressed.** `blobify('bstz', obj)` is a bstf in a deflate zip, about a tenth the size for a
+  package. Importing reads either one under either name. The built-in AI package is bstz now: 118 KB, about a tenth
+  its bstf size (157 KB as base64 in the JavaScript SDK). The `ai` feature needs `pkg` (its zip support).
 
 ### Fixes
 
+- **`(expr)[index]` indexes.** An index after a parenthesized expression (Ex. `(await Http::next(resp, 'sse'))['data']`)
+  was dropped, silently giving the whole value. It chains like a name now: `[index]`, `.field`, `.method()`, and
+  `?.field`, any number of times.
+- **The time limit stops busy loops running side by side.** With two or more processes running (Ex. tests, or async
+  blocks), each turn was shorter than the interval between clock reads, and the count started over every turn, so a
+  busy loop in one of them never hit the time limit and ran forever. The count is kept on the process now.
 - **A written intent runs about 5 times faster.** Each call worked out the intent's whole spec and described every
   attribute (examples included) just to find what was written, which was most of the call: about 0.5 ms in
   JavaScript, against about 14 µs for a plain function. Now a call checks that the intent's text and attributes are the
