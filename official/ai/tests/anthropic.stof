@@ -549,7 +549,7 @@ Ai AnthropicTests: {
         using decoded = <Ai>.owned(<Ai>.adapters.anthropic.decode(body));
         assert_eq(<Ai>.parse_json(counted.get('body')), {'input_tokens': <Ai>.estimate(decoded)}, 'counted here, as the counting endpoint answers');
         assert_eq(<Ai>.parse_json((await ai.forward_count('openai', {'model': 'gpt-5.4', 'input': 'hello world'}, provider = 'fwc')).get('body')).get('object'), 'response.input_tokens');
-        assert_eq(<Ai>.parse_json((await ai.forward_count('gemini', {'model': 'gemini-2.5-flash', 'contents': [{'role': 'user', 'parts': [{'text': 'hello world'}]}]}, provider = 'fwc')).get('body')), {'totalTokens': 2});
+        assert_eq(<Ai>.parse_json((await ai.forward_count('gemini', {'model': 'gemini-2.5-flash', 'contents': [{'role': 'user', 'parts': [{'text': 'hello world'}]}]}, provider = 'fwc')).get('body')), {'totalTokens': <Ai>.estimate_text(['hello world'])}); // Bpe::estimate with the bpe feature
 
         const error = <Ai>.forward_error(<Ai>.adapters.anthropic, {'kind': 'denied', 'message': 'out of credits', 'retry_after': 3600});
         assert_eq(error.get('headers').get('retry-after'), '3600', 'a hook that knows when the customer can try again says so');
