@@ -25,6 +25,7 @@ export const stof_docid: (a: number) => [number, number];
 export const stof_exit: (a: number, b: number, c: number) => number;
 export const stof_fail: (a: number, b: number, c: number, d: number) => void;
 export const stof_get: (a: number, b: number, c: number, d: any) => [number, number, number];
+export const stof_idle: (a: number, b: number) => number;
 export const stof_js_library_function: (a: number, b: number) => [number, number];
 export const stof_keepSource: (a: number, b: number) => [number, number];
 export const stof_new: () => number;

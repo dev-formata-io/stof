@@ -23,7 +23,7 @@ use js_sys::Uint8Array;
 use nanoid::nanoid;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wasm_bindgen::prelude::*;
-use crate::{js::{func::StofFunc, value::to_graph_value}, model::{Graph, NodeRef, Profile, http::sse::SseState, import::parse_json_object_value, seal::SealOptions}, runtime::{CallToken, JsTask, Runtime, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
+use crate::{js::{func::StofFunc, value::to_graph_value}, model::{Graph, NodeRef, Profile, http::sse::SseState, import::parse_json_object_value, seal::SealOptions}, runtime::{CallToken, HostTask, Runtime, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
 
 
 // Workaround for Wasm-Pack Error
@@ -194,7 +194,7 @@ impl Drop for Stof {
 /// A call in progress (see `Stof::step`): the host runs it one step at a time, so a trap in the engine ends the
 /// call with an error the host can catch.
 pub struct StofTask {
-    task: JsTask,
+    task: HostTask,
     /// Its id, when it was started with one (exit(id) stops it).
     id: Option<String>,
 }
@@ -226,7 +226,7 @@ impl Stof {
 
     /// A task, registered under its id (if any) with a token `exit` can stop it with, and given its own time limit (if
     /// any: undefined for the document's, null for none, or milliseconds).
-    fn with_id(&self, mut task: JsTask, id: Option<String>, timeout: JsValue) -> Result<StofTask, String> {
+    fn with_id(&self, mut task: HostTask, id: Option<String>, timeout: JsValue) -> Result<StofTask, String> {
         let token = if timeout.is_undefined() {
             CallToken::default()
         } else if timeout.is_null() {
@@ -360,7 +360,7 @@ impl Stof {
             }
         }
         let mut graph = self.graph_mut()?;
-        Ok(StofTask { task: JsTask::run(&mut *graph, &Some(attrs), true), id: None })
+        Ok(StofTask { task: HostTask::run(&mut *graph, &Some(attrs), true), id: None })
     }
 
     /// Synchronous run functions with the given attribute(s) in this document.
@@ -403,7 +403,7 @@ impl Stof {
     pub fn start_call(&self, path: &str, args: JsValue, id: Option<String>, timeout: JsValue) -> Result<StofTask, String> {
         let mut graph = self.graph_mut()?;
         let arguments = call_arguments(args, &graph);
-        let task = JsTask::call(&mut *graph, path, arguments);
+        let task = HostTask::call(&mut *graph, path, arguments);
         drop(graph);
         self.with_id(task, id, timeout)
     }
@@ -440,7 +440,7 @@ impl Stof {
         let mut graph = self.graph_mut()?;
         let arguments = call_arguments(args, &graph);
         let context = context_node(node, &graph)?;
-        JsTask::call_source(&mut *graph, src, context, arguments)
+        HostTask::call_source(&mut *graph, src, context, arguments)
             .map(|task| StofTask { task, id: None })
             .map_err(|err| err.to_string())
     }
@@ -461,6 +461,12 @@ impl Stof {
                 0
             },
         }
+    }
+
+    /// Whether a task is only waiting (its processes are asleep: Ex. on the network, a timer, or a host promise), so the
+    /// host can let other calls on the document run until it wakes.
+    pub fn idle(&self, task: &StofTask) -> bool {
+        task.task.idle()
     }
 
     /// End a task with this error (Ex. the host's call gate failed): `result` or `report` returns it.

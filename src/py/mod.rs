@@ -21,17 +21,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::ops::{Deref, DerefMut};
 use pyo3::{PyTraverseError, PyVisit, exceptions::{PyRuntimeError, PyValueError}, prelude::*, types::PyDict};
 use rustc_hash::{FxHashMap, FxHashSet};
-use crate::{model::{Graph, Profile}, py::{func::{PyFuncs, set_py_lib_func}, value::{py_any_to_val, val_to_py}}, runtime::{CallToken, Runtime, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
+use crate::{model::{Graph, Profile}, py::{func::{PyFuncs, set_py_lib_func}, value::{py_any_to_val, val_to_py}}, runtime::{HostTask, CallToken, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
 
 
 #[pyclass(frozen)]
-/// A Stof document. Safe to share across threads: calls run one at a time (a call from another thread waits its
-/// turn), and a running call releases the GIL, so other Python threads go on meanwhile.
+/// A Stof document. Safe to share across threads: a running call releases the GIL, so other Python threads go on, and
+/// it lets go of the document while it waits (Ex. on the network or a timer), so calls from other threads run
+/// meanwhile. Between waits a call has the document to itself.
 pub struct Doc {
     inner: Mutex<DocInner>,
     /// The thread running a call on this document (0 when none): a call back into it from that thread (Ex. from a
     /// library function the call ran) is an error instead of a deadlock.
     owner: AtomicU64,
+    /// How many threads are waiting for the document (see lock): a call letting go of it waits for one to take it, so
+    /// the waiting threads get their turn instead of the call taking it straight back.
+    waiting: AtomicU64,
     /// The calls running with an id (call(.., id=...)), so exit(id) can stop one from another thread. Outside the
     /// document's lock, which the running call holds.
     calls: Mutex<FxHashMap<String, CallToken>>,
@@ -65,7 +69,7 @@ struct DocInner {
 impl Doc {
     /// A document for this graph.
     fn with_graph(graph: Graph) -> Self {
-        Self { inner: Mutex::new(DocInner { graph }), owner: AtomicU64::new(0), calls: Default::default(), ai_host: Mutex::new(None), py_funcs: Default::default() }
+        Self { inner: Mutex::new(DocInner { graph }), owner: AtomicU64::new(0), waiting: AtomicU64::new(0), calls: Default::default(), ai_host: Mutex::new(None), py_funcs: Default::default() }
     }
 }
 
@@ -123,6 +127,34 @@ impl Doc {
         self.py_funcs.lock().map_err(|_| PyRuntimeError::new_err("the document's library functions are unavailable"))
     }
 
+    /// Run a call (`HostTask`) to its end, without the GIL, letting go of the document while it only waits (Ex. on the
+    /// network or a timer): other threads' calls on the document run meanwhile. Between waits it keeps the document, so
+    /// what a call does between them is whole (a busy call isn't cut in, Ex. in the middle of `self.count += 1`).
+    fn drive<'a>(&'a self, py: Python<'_>, mut doc: DocGuard<'a>, task: &mut HostTask) -> PyResult<DocGuard<'a>> {
+        loop {
+            let graph = &mut doc.graph;
+            let more = py.detach(|| {
+                loop {
+                    if task.step(graph) == 0 { return false; }
+                    if task.idle() { return true; }
+                }
+            });
+            if !more { return Ok(doc); }
+            drop(doc);
+            py.detach(|| {
+                // another thread waiting gets its turn: wait for it to take the document (bounded, in case it gave up)
+                let start = std::time::Instant::now();
+                while self.waiting.load(Ordering::Acquire) > 0 && self.owner.load(Ordering::Acquire) == 0
+                    && start.elapsed() < std::time::Duration::from_millis(50) {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+                // then check again soon (a woken process runs at its next step)
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            });
+            doc = self.lock(py)?;
+        }
+    }
+
     /// Lock the document for a method. Another thread's call is waited for without the GIL (so the running call can
     /// take it back for a library function); a call back into the document from the thread already running one fails.
     fn lock<'a>(&'a self, py: Python<'_>) -> PyResult<DocGuard<'a>> {
@@ -130,10 +162,12 @@ impl Doc {
         if self.owner.load(Ordering::Acquire) == me {
             return Err(PyRuntimeError::new_err("Already borrowed: this document is running a call on this thread (a library function can't call back into the document that called it)"));
         }
+        let mut counted = false;
         loop {
             match self.inner.try_lock() {
                 Ok(guard) => {
                     self.owner.store(me, Ordering::Release);
+                    if counted { self.waiting.fetch_sub(1, Ordering::AcqRel); }
                     return Ok(DocGuard { guard, owner: &self.owner });
                 },
                 Err(TryLockError::Poisoned(poisoned)) => {
@@ -143,6 +177,7 @@ impl Doc {
                 },
                 Err(TryLockError::WouldBlock) => {
                     // wait for the running call without the GIL, then try again
+                    if !counted { counted = true; self.waiting.fetch_add(1, Ordering::AcqRel); }
                     py.detach(|| { drop(self.inner.lock()); });
                 },
             }
@@ -294,23 +329,26 @@ impl Doc {
                 attrs.insert("main".into());
             }
         }
-        // without the GIL while it runs: other Python threads go on (a library function takes it back while it runs)
-        let graph = &mut doc.graph;
-        let res = py.detach(move || Runtime::run_attribute_functions(graph, None, &Some(attrs), true));
+        // without the GIL while it runs: other Python threads go on (a library function takes it back while it runs),
+        // and without the document while it waits (see drive)
+        let mut task = HostTask::run(&mut doc.graph, &Some(attrs), true);
+        let doc = self.drive(py, doc, &mut task)?;
+        let res = task.report(&doc.graph);
         match res {
             Ok(res) => Ok(res),
             Err(err) => Err(PyValueError::new_err(err)),
         }
     }
 
-    #[pyo3(signature = (path, args = None, close = None))]
+    #[pyo3(signature = (path, args = None, close = None, timeout = None))]
     /// Call a function again and again, giving each value it returns as it comes, until it returns None: a call's
     /// output as it arrives (Ex. `ai.forward_next`, server-sent event text to write as it is). Stopping early (`close()`
     /// on the iterator, leaving a `with` block, or the iterator being dropped) calls the function `close` with the same
-    /// arguments, when given, so what the call holds is freed (Ex. 'ai.forward_close').
+    /// arguments, when given, so what the call holds is freed (Ex. 'ai.forward_close'). A `timeout` (seconds, math.inf
+    /// for none) is each call's time limit in place of set_max_execution_time's (Ex. for a model that pauses to think).
     /// Ex. `for chunk in doc.iterate('ai.forward_next', [call], close='ai.forward_close'): write(chunk)`
-    pub fn iterate(slf: &Bound<'_, Self>, path: String, args: Option<Py<PyAny>>, close: Option<String>) -> DocIter {
-        DocIter { doc: slf.clone().unbind(), path, args, close, done: false }
+    pub fn iterate(slf: &Bound<'_, Self>, path: String, args: Option<Py<PyAny>>, close: Option<String>, timeout: Option<f64>) -> DocIter {
+        DocIter { doc: slf.clone().unbind(), path, args, close, timeout, done: false }
     }
 
     #[pyo3(signature = (path, args = None, id = None, timeout = None))]
@@ -335,9 +373,12 @@ impl Doc {
             }
         }
         // without the GIL while it runs: other Python threads go on (Ex. a server answering this call's Http::fetch, or
-        // a thread receiving on a socket); a library function takes it back while it runs
-        let graph = &mut doc.graph;
-        let res = py.detach(move || Runtime::call_stoppable(graph, path, arguments, stop));
+        // a thread receiving on a socket); a library function takes it back while it runs. And without the document
+        // while it waits (see drive), so other threads' calls on it go on too.
+        let mut task = HostTask::call(&mut doc.graph, path, arguments);
+        if let Some(stop) = stop { task.set_stop(stop); }
+        let mut doc = self.drive(py, doc, &mut task)?;
+        let res = task.result(&mut doc.graph);
         match res {
             Ok(res) => Ok(val_to_py(py, res)),
             Err(err) => Err(PyValueError::new_err(err.to_string()))
@@ -400,9 +441,11 @@ impl Doc {
             },
             _ => return Err(PyValueError::new_err("node must be an object path or ID")),
         };
-        // without the GIL while it runs (see call)
-        let graph = &mut doc.graph;
-        let res = py.detach(move || Runtime::call_source_stoppable(graph, src, context, arguments, stop));
+        // without the GIL while it runs, and without the document while it waits (see call)
+        let mut task = HostTask::call_source(&mut doc.graph, src, context, arguments).map_err(|err| PyValueError::new_err(err.to_string()))?;
+        if let Some(stop) = stop { task.set_stop(stop); }
+        let mut doc = self.drive(py, doc, &mut task)?;
+        let res = task.result(&mut doc.graph);
         match res {
             Ok(res) => Ok(val_to_py(py, res)),
             Err(err) => Err(PyValueError::new_err(err.to_string()))
@@ -919,6 +962,7 @@ pub struct DocIter {
     path: String,
     args: Option<Py<PyAny>>,
     close: Option<String>,
+    timeout: Option<f64>,
     done: bool,
 }
 
@@ -929,7 +973,7 @@ impl DocIter {
         self.done = true;
         if let Some(close) = self.close.clone() {
             let args = self.args.as_ref().map(|args| args.bind(py).clone());
-            self.doc.get().call(py, &close, args.as_ref(), None, None)?;
+            self.doc.get().call(py, &close, args.as_ref(), None, self.timeout)?;
         }
         Ok(())
     }
@@ -944,7 +988,7 @@ impl DocIter {
     fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         if self.done { return Ok(None); }
         let args = self.args.as_ref().map(|args| args.bind(py).clone());
-        let value = match self.doc.get().call(py, &self.path, args.as_ref(), None, None) {
+        let value = match self.doc.get().call(py, &self.path, args.as_ref(), None, self.timeout) {
             Ok(value) => value,
             Err(error) => {
                 let _ = self.finish(py); // an error ends it: free what the call holds

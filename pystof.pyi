@@ -23,8 +23,9 @@ Message = Union[str, bytes]
 
 class Doc:
     """
-    A Stof document. Safe to share across threads: calls run one at a time (a call from another thread waits its
-    turn), and a running call releases the GIL, so other Python threads go on meanwhile.
+    A Stof document. Safe to share across threads: a running call releases the GIL, so other Python threads go on,
+    and it lets go of the document while it waits (Ex. on the network or a timer), so calls from other threads run
+    meanwhile. Between waits a call has the document to itself.
     """
 
     def __init__(self) -> None:
@@ -57,12 +58,13 @@ class Doc:
 
     # Running
 
-    def iterate(self, path: str, args: Any = None, close: Optional[str] = None) -> "DocIter":
+    def iterate(self, path: str, args: Any = None, close: Optional[str] = None, timeout: Optional[float] = None) -> "DocIter":
         """
         Call a function again and again, giving each value it returns as it comes, until it returns None: a call's
         output as it arrives (Ex. `ai.forward_next`, server-sent event text to write as it is). Stopping early
         (`close()`, leaving a `with` block, or dropping the iterator) calls `close` with the same arguments, when given
-        (Ex. 'ai.forward_close').
+        (Ex. 'ai.forward_close'). A `timeout` (seconds, math.inf for none) is each call's time limit in place of
+        set_max_execution_time's (Ex. for a model that pauses to think).
         Ex. `for chunk in doc.iterate('ai.forward_next', [call], close='ai.forward_close'): write(chunk)`
         """
         ...

@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.14.3
+
+Calls on one document share it well. A Python call lets go of its document while it waits on the network or a timer,
+so one slow model call no longer holds up every other thread, and a JavaScript call is whole between its waits, so
+concurrent calls can't cut into each other. Forwarding is finished for routers: a model with a '/' goes to the provider
+it's given, a stream's last frames finish its call, a hook can refuse with a `retry_after`, and usage carries a
+provider's reported cost and OpenAI's 12-hour cache writes. Template strings nest, and a sealed document's imported
+children can be read by name.
+
+### New
+
+- **`doc.iterate` takes a time limit for each step:** `{ timeout }` in JavaScript (ms) and `timeout=` in Python
+  (seconds), like `procCall` and `call`, so reading a model that pauses to think isn't cut off by the document's limit.
+- **A hook can refuse with a map:** a before hook that returns `{message, retry_after}` refuses the call with that
+  message, and `retry_after` (seconds) is on the `denied` error, so `ai.forward` answers with a `retry-after` header.
+- **A provider's reported cost is in the usage:** `openai_chat` keeps a call's `cost` (USD) when the provider sends
+  one (Ex. OpenRouter), so an app can price calls to models it doesn't list.
+- **OpenAI's 12-hour cache writes are counted apart:** `openai` adds `cache_write_12h` to the usage (from
+  `cache_write_tokens_details.ttl_12h_tokens`), the part of `cache_write` kept for 12 hours, which costs twice a
+  30-minute write.
+- **Count rules can mark a vocabulary as a stand-in:** `exact: false` counts with the vocabulary and reports an
+  estimate. The `openai` adapter counts exactly with `o200k_base` only for the models it's published for (GPT-4o
+  through GPT-5, the o-series, GPT OSS), and estimates with it for the rest (Ex. GPT-6).
+
+### Fixes
+
+- **A Python call lets go of its document while it waits.** A call waiting on the network or a timer (Ex. a model's
+  stream, `sleep`) held the document, so every other thread's call on it waited too (one slow model call held up a
+  whole server). Now other calls run meanwhile, and the waiting call sees what they changed when it goes on. Between
+  waits a call still has the document to itself.
+- **A JavaScript call is whole between its waits.** Calls on one document took turns at every step, so two at once
+  could cut into each other (Ex. in the middle of `self.count += 1`, losing counts). Now a call holds its document
+  except while it waits (on the network, a timer, or a host promise), as in Python. Calls on other documents still
+  take turns step by step.
+- **`ai.forward` sends a model with a '/' in its name to the provider it's given** (Ex. Groq's
+  'openai/gpt-oss-120b' went to a provider named 'openai').
+- **A forwarded stream's last frames finish the call.** The events that came with the frames `ai.forward_next` gives
+  are taken before it gives them, so a client that stops at the last frame it knows (OpenAI's Python SDK stops at
+  `[DONE]`) has a call that's done, with its after hooks run, not one it cancels.
+- **A sealed object's imported children can be read by name.** After a bstf round trip an imported child has no field
+  until a lookup makes one, and the seal refused that (`can't add`); a field for a child that's already there adds
+  nothing, so it's allowed now. A field that's new is still refused.
+- **Template strings can hold template strings:** an expression in `` `${..}` `` can have its own strings, braces, and
+  templates (`` `a ${`b ${c}`}` ``).
+
 ## 0.14.2
 
 Token counting, forwarding, and more providers. `Bpe` counts tokens natively and `ai.count` counts a request locally;

@@ -15,7 +15,7 @@
 //
 
 use std::sync::Arc;
-use nom::{branch::alt, bytes::complete::{escaped_transform, tag, take_until}, character::complete::{char, none_of}, combinator::{map, opt, value}, multi::{fold_many0, separated_list1}, sequence::{delimited, preceded}, IResult, Parser};
+use nom::{branch::alt, bytes::complete::{tag, take_until}, character::complete::char, combinator::{map, opt}, error::ParseError, multi::{fold_many0, separated_list1}, sequence::{delimited, preceded}, IResult, Parser};
 use crate::{model::libraries::stof_std::StdIns, parser::{doc::StofParseError, expr::{expr, graph::chained_var_func}, string::{triple_string, unknown_escape}, whitespace::whitespace}, runtime::{instruction::Instruction, instructions::{block::Block, Base, BINARY_ADD}, Val}};
 
 
@@ -92,21 +92,84 @@ fn literal(text: &str) -> Arc<dyn Instruction> {
 
 /// Inner formatted string (to run additional parser on after)
 fn inner_formatted(input: &str) -> IResult<&str, String, StofParseError> {
-    let normal = none_of("`\\"); // everything but backslash or double quote
-    let inner = escaped_transform(normal, '\\', alt((
-        value("\\", tag("\\")),
-        value("`", tag("`")),
-        value("\n", tag("n")),
-        value("\r", tag("r")),
-        value("\t", tag("t")),
-        value(ESCAPED_DOLLAR_STR, tag("$")), // "\${" is a literal "${"
-        unknown_escape,
-    )));
-    delimited(char('`'), map(opt(inner), |opt| opt.unwrap_or_default()), char('`')).parse(input)
+    let (rest, _) = char('`').parse(input)?;
+    let mut out = String::new();
+    let mut at = 0;
+    let bytes = rest.as_bytes();
+    while at < rest.len() {
+        let c = rest[at..].chars().next().unwrap();
+        match c {
+            '`' => return Ok((&rest[at + 1..], out)),
+            '\\' => {
+                // escapes apply to the text, not to the expressions in it
+                let next = &rest[at + 1..];
+                let Some(e) = next.chars().next() else { break; };
+                match e {
+                    '\\' => out.push('\\'),
+                    '`' => out.push('`'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '$' => out.push(ESCAPED_DOLLAR),
+                    _ => { unknown_escape(next)?; }
+                }
+                at += 1 + e.len_utf8();
+            },
+            '$' if bytes.get(at + 1) == Some(&b'{') => {
+                // an expression: copied as it's written (its own strings, braces, and template strings included)
+                let end = expression_end(&rest[at + 2..]).ok_or_else(|| nom::Err::Error(StofParseError::from_error_kind(&rest[at..], nom::error::ErrorKind::Char)))?;
+                out.push_str(&rest[at..at + 2 + end + 1]);
+                at += 2 + end + 1;
+            },
+            _ => {
+                out.push(c);
+                at += c.len_utf8();
+            },
+        }
+    }
+    Err(nom::Err::Error(StofParseError::from_error_kind(input, nom::error::ErrorKind::Char)))
 }
 
 
-/// Parse inner string into chars and expressions that will be added together.
+/// Where the `}` that closes an expression in a template string is (the byte index in `input`, which starts just after
+/// its `${`), skipping braces and quotes in strings and nested template strings; None when it isn't closed.
+fn expression_end(input: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut chars = input.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                if depth == 0 { return Some(i); }
+                depth -= 1;
+            },
+            '\'' | '"' => {
+                // a string: to its closing quote, past escapes
+                loop {
+                    match chars.next() {
+                        None => return None,
+                        Some((_, '\\')) => { chars.next(); },
+                        Some((_, q)) if q == c => break,
+                        _ => {},
+                    }
+                }
+            },
+            '`' => {
+                // a template string in the expression: parsed the same way, to its end
+                let (rest, _) = inner_formatted(&input[i..]).ok()?;
+                let skip = input.len() - rest.len();
+                while let Some((j, _)) = chars.clone().next() {
+                    if j >= skip { break; }
+                    chars.next();
+                }
+            },
+            _ => {},
+        }
+    }
+    None
+}
+
+
 fn parse_inner(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofParseError> {
     let (input, mut res) = fold_many0(alt((
             parse_inner_expr,

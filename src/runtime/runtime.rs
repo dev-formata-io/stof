@@ -14,7 +14,7 @@
 // limitations under the License.
 //
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::sync::Arc;
 use web_time::{SystemTime, UNIX_EPOCH};
 use colored::Colorize;
 use imbl::Vector;
@@ -73,8 +73,8 @@ pub struct Runtime {
     sleeping: FxHashMap<SId, Process>,
     wakers: Vec<Waker>,
 
-    pub done_callback: Option<Box<dyn FnMut(&Graph, &Process)->bool>>,
-    pub err_callback: Option<Box<dyn FnMut(&Graph, &Process)->bool>>,
+    pub done_callback: Option<Box<dyn FnMut(&Graph, &Process)->bool + Send>>,
+    pub err_callback: Option<Box<dyn FnMut(&Graph, &Process)->bool + Send>>,
 
     /// This runtime's token: every process it runs holds it (`ProcEnv::alive`), so what they leave in the graph is
     /// known to be abandoned once the runtime is dropped.
@@ -746,7 +746,7 @@ impl Runtime {
         res
     }
 
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "py"))]
     /// End every unfinished process with this error (Ex. the host's call gate failed), so each call returns it.
     fn fail_all(&mut self, error: Error) {
         let mut unfinished: Vec<Process> = self.running.drain(..).collect();
@@ -764,7 +764,7 @@ impl Runtime {
         Self::async_run_functions(graph, context, Func::all_functions(graph, attributes), throw).await
     }
 
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "py"))]
     /// A process for each function (only those under the context path, when given).
     fn push_function_procs(&mut self, graph: &mut Graph, context: &Option<String>, functions: Vec<DataRef>) {
         for func_ref in functions {
@@ -806,7 +806,7 @@ impl Runtime {
         }
     }
 
-    #[cfg(feature = "js")]
+    #[cfg(any(feature = "js", feature = "py"))]
     /// What #[main] (or other attribute) functions returned or failed with, after they've run.
     fn run_report(&self, graph: &Graph, throw: bool) -> Result<String, String> {
         let mut output = String::from("");
@@ -1129,7 +1129,7 @@ impl Runtime {
         // the function each test's process starts with (errors before the call starts have no call stack). Shared
         // with the callbacks below: only these processes are tests. A process a test starts (Ex. an async block
         // that throws, for the test to catch) isn't, so its ending says nothing about the test.
-        let entry_funcs: Rc<RefCell<FxHashMap<SId, DataRef>>> = Default::default();
+        let entry_funcs: Arc<std::sync::Mutex<FxHashMap<SId, DataRef>>> = Default::default(); // shared with the (Send) callbacks
         // leak mode: processes are pushed and run one at a time below
         let mut queued: Vec<(Process, DataRef)> = Vec::new();
 
@@ -1157,7 +1157,7 @@ impl Runtime {
                                 queued.push((proc, func_ref.clone()));
                             } else {
                                 let pid = rt.push_running_proc(proc, graph);
-                                entry_funcs.borrow_mut().insert(pid, func_ref.clone());
+                                entry_funcs.lock().unwrap().insert(pid, func_ref.clone());
                             }
                             break;
                         }
@@ -1180,7 +1180,7 @@ impl Runtime {
                     queued.push((proc, func_ref.clone()));
                 } else {
                     let pid = rt.push_running_proc(proc, graph);
-                    entry_funcs.borrow_mut().insert(pid, func_ref.clone());
+                    entry_funcs.lock().unwrap().insert(pid, func_ref.clone());
                 }
             }
         }
@@ -1189,7 +1189,7 @@ impl Runtime {
         let callback_entries = entry_funcs.clone();
         rt.done_callback = Some(Box::new(move |graph, success| {
             // if this is a test and executed something, print out a success message
-            if callback_entries.borrow().contains_key(&success.env.pid) && success.env.call_stack.len() < 1 && success.instructions.entry.is_some() {
+            if callback_entries.lock().unwrap().contains_key(&success.env.pid) && success.env.call_stack.len() < 1 && success.instructions.entry.is_some() {
                 let func = success.instructions.entry.clone().unwrap(); // is_some above
                 if let Some(func) = func.as_dyn_any().downcast_ref::<Base>() {
                     match func {
@@ -1226,7 +1226,7 @@ impl Runtime {
         let callback_entries = entry_funcs.clone();
         rt.err_callback = Some(Box::new(move |graph, errored| {
             // if this is a test, print out an error message
-            let Some(entry) = callback_entries.borrow().get(&errored.env.pid).cloned() else { return true };
+            let Some(entry) = callback_entries.lock().unwrap().get(&errored.env.pid).cloned() else { return true };
             let func_ref = errored.env.call_stack.first().cloned().or(Some(entry));
             if let Some(func_ref) = &func_ref {
                 if let Some(name) = func_ref.data_name(graph) {
@@ -1262,7 +1262,7 @@ impl Runtime {
             for (proc, func_ref) in queued {
                 let before: FxHashSet<NodeRef> = graph.nodes.keys().cloned().collect();
                 let pid = rt.push_running_proc(proc, graph);
-                entry_funcs.borrow_mut().insert(pid, func_ref.clone());
+                entry_funcs.lock().unwrap().insert(pid, func_ref.clone());
                 rt.run_to_complete(graph);
                 let objects = Self::leaked_objects(graph, &before);
                 if !objects.is_empty() { leaked.push((func_ref, objects)); }
@@ -1286,9 +1286,9 @@ impl Runtime {
                     if let Some(_err) = &failure.error {
                         err_str = failure.error_report(graph);
                     }
-                } else if failure.error.is_some() && entry_funcs.borrow().contains_key(&failure.env.pid) {
+                } else if failure.error.is_some() && entry_funcs.lock().unwrap().contains_key(&failure.env.pid) {
                     // failed before the call started (Ex. a missing required argument)
-                    func_ref = entry_funcs.borrow()[&failure.env.pid].clone();
+                    func_ref = entry_funcs.lock().unwrap()[&failure.env.pid].clone();
                     err_str = failure.error_report(graph);
                 } else if failure.env.call_stack.len() < 1 && failure.instructions.entry.is_some() {
                     let func = failure.instructions.entry.clone().unwrap(); // is_some above
@@ -1325,7 +1325,7 @@ impl Runtime {
         }
         // Leaks (leak mode): a leaking test fails, unless it already failed
         let errored_funcs: FxHashSet<DataRef> = rt.errored.iter()
-            .filter_map(|(pid, failure)| failure.env.call_stack.first().cloned().or_else(|| entry_funcs.borrow().get(pid).cloned()))
+            .filter_map(|(pid, failure)| failure.env.call_stack.first().cloned().or_else(|| entry_funcs.lock().unwrap().get(pid).cloned()))
             .collect();
         let mut leak_failures = 0;
         if !leaked.is_empty() {
@@ -1356,7 +1356,7 @@ impl Runtime {
         }
 
         // a test whose process never finished (Ex. it waits on something that can't happen) didn't pass
-        let entry_funcs = entry_funcs.borrow();
+        let entry_funcs = entry_funcs.lock().unwrap();
         let mut unfinished: Vec<&DataRef> = entry_funcs.iter()
             .filter(|(pid, _)| !rt.done.contains_key(*pid) && !rt.errored.contains_key(*pid))
             .map(|(_, func_ref)| func_ref)
@@ -1584,28 +1584,30 @@ impl Runtime {
     }
 }
 
-#[cfg(feature = "js")]
-/// A call that a JavaScript host runs one step at a time (`StofDoc.call`, `callSource`, and `run` in doc.ts).
+#[cfg(any(feature = "js", feature = "py"))]
+/// A call that a host runs one step at a time, letting go of the document between steps (`StofDoc.call`,
+/// `callSource`, and `run` in doc.ts; `Doc.call`, `call_source`, and `run` in Python).
 ///
-/// Each step is a synchronous call into WebAssembly, so if the engine ever traps (Ex. runs out of memory), the
-/// host's `try` catches it and the call fails, instead of the trap escaping from a promise callback that nothing
-/// can catch (which ended the Node.js process). Between steps the host awaits its call gate, and every 20 ms it
-/// yields to the event loop (setTimeout 0), so host promises and timers run, as before.
-pub struct JsTask {
+/// In JavaScript, each step is a synchronous call into WebAssembly, so if the engine ever traps (Ex. runs out of
+/// memory), the host's `try` catches it and the call fails, instead of the trap escaping from a promise callback that
+/// nothing can catch (which ended the Node.js process). Between steps the host awaits its call gate, and every 20 ms
+/// it yields to the event loop (setTimeout 0), so host promises and timers run. In Python, the document's lock is let
+/// go while the call waits (Ex. on the network: `idle`), so other threads' calls run meanwhile.
+pub struct HostTask {
     runtime: Runtime,
-    kind: JsTaskKind,
+    kind: HostTaskKind,
     last_yield: web_time::Instant,
 }
-#[cfg(feature = "js")]
-enum JsTaskKind {
+#[cfg(any(feature = "js", feature = "py"))]
+enum HostTaskKind {
     /// One process, whose result is the call's result (and the source to remove after, for `callSource`).
     Eval(SId, Option<SourceCall>),
     /// Functions run by attribute (Ex. #[main]), reported together.
     Run(bool),
     Finished,
 }
-#[cfg(feature = "js")]
-impl JsTask {
+#[cfg(any(feature = "js", feature = "py"))]
+impl HostTask {
     /// How often a step asks the host to yield to the event loop.
     const YIELD_INTERVAL: web_time::Duration = web_time::Duration::from_millis(20);
 
@@ -1615,7 +1617,7 @@ impl JsTask {
         let proc = Process::from(instruction);
         let pid = proc.env.pid.clone();
         runtime.push_running_proc(proc, graph);
-        Self { runtime, kind: JsTaskKind::Eval(pid, source), last_yield: web_time::Instant::now() }
+        Self { runtime, kind: HostTaskKind::Eval(pid, source), last_yield: web_time::Instant::now() }
     }
 
     /// Call a function by path.
@@ -1648,7 +1650,7 @@ impl JsTask {
         runtime.slice = Some(Self::YIELD_INTERVAL);
         let functions = Func::all_functions(graph, attributes);
         runtime.push_function_procs(graph, &None, functions);
-        Self { runtime, kind: JsTaskKind::Run(throw), last_yield: web_time::Instant::now() }
+        Self { runtime, kind: HostTaskKind::Run(throw), last_yield: web_time::Instant::now() }
     }
 
     /// Stop this call from outside with this token (`Stof::exit`).
@@ -1666,6 +1668,12 @@ impl JsTask {
         1
     }
 
+    /// Whether the call is only waiting (its processes are asleep: Ex. on the network or a timer), so the host can let
+    /// go of the document until one wakes.
+    pub fn idle(&self) -> bool {
+        self.runtime.running.is_empty() && !self.runtime.sleeping.is_empty()
+    }
+
     /// End the call with this error (Ex. the host's call gate failed).
     pub fn fail(&mut self, message: String) {
         self.runtime.fail_all(Error::Custom(message.into()));
@@ -1673,8 +1681,9 @@ impl JsTask {
 
     /// The call's result (`call` and `call_source`), once `step` returns 0.
     pub fn result(&mut self, graph: &mut Graph) -> Result<Val, Error> {
-        match std::mem::replace(&mut self.kind, JsTaskKind::Finished) {
-            JsTaskKind::Eval(pid, source) => {
+        match std::mem::replace(&mut self.kind, HostTaskKind::Finished) {
+            HostTaskKind::Eval(pid, source) => {
+                self.runtime.release_streams(graph, &pid); // what it opened outlives it (see release_streams)
                 let result = if let Some(proc) = self.runtime.done.remove(&pid) {
                     Ok(proc.result.map(|res| res.get()).unwrap_or(Val::Void))
                 } else if let Some(proc) = self.runtime.errored.remove(&pid) {
@@ -1694,8 +1703,8 @@ impl JsTask {
 
     /// The report of the functions run (`run`), once `step` returns 0.
     pub fn report(&mut self, graph: &Graph) -> Result<String, String> {
-        match std::mem::replace(&mut self.kind, JsTaskKind::Finished) {
-            JsTaskKind::Run(throw) => self.runtime.run_report(graph, throw),
+        match std::mem::replace(&mut self.kind, HostTaskKind::Finished) {
+            HostTaskKind::Run(throw) => self.runtime.run_report(graph, throw),
             _ => Err("this call has no report (or it was already taken)".into()),
         }
     }

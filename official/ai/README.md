@@ -262,13 +262,13 @@ Content parts (maps or objects, by `type`):
 | `message` | The answer as an assistant message (`role`, `content` parts), to add to the conversation |
 | `tool_calls` | The `tool_call` parts (the same objects as in `message.content`) |
 | `stop` | Why the model stopped: `'end'`, `'max_tokens'`, `'tool_use'`, `'filter'`, or what the provider said |
-| `usage` | `input`, `output`, `cache_read`, `cache_write`, and `reasoning` tokens |
+| `usage` | `input`, `output`, `cache_read`, `cache_write`, and `reasoning` tokens, and `cost` (USD) when the provider reports it (Ex. OpenRouter) |
 | `id`, `model`, `provider` | As the provider reported them, and the provider's name |
 
 `usage.input` is the input that wasn't read from a cache, so the whole input is
 `input + cache_read + cache_write`, and each count can be priced on its own. `reasoning` is the part of `output`
-that was reasoning. An adapter can add counts (`anthropic` adds `cache_write_1h`, the part of `cache_write` cached for an
-hour, which is priced apart).
+that was reasoning. An adapter can add counts, priced apart: `anthropic` adds `cache_write_1h` (the part of
+`cache_write` cached for an hour) and `openai` adds `cache_write_12h` (the part cached for 12 hours).
 
 To continue a conversation, add the answer's message and the next user message, and call again:
 
@@ -726,7 +726,7 @@ functions are collected once per call (once per run for an agent).
 
 | Hook | Signature | Runs | Can |
 |---|---|---|---|
-| `#[ai-before]` | `fn (ctx: obj) -> unknown` | before each model call | change `ctx.request` (`model`, `max_tokens`, `tools`, `messages`, ...); return anything but null to refuse the call |
+| `#[ai-before]` | `fn (ctx: obj) -> unknown` | before each model call | change `ctx.request` (`model`, `max_tokens`, `tools`, `messages`, ...); return anything but null to refuse the call: a reason, or a map with its `message` and `retry_after` (seconds) |
 | `#[ai-after]` | `fn (ctx: obj)` | after a call finished | read `ctx.response` and its `usage`; change the response |
 | `#[ai-error]` | `fn (ctx: obj)` | when a call fails, is refused, or is closed | read `ctx.error`; release what a before hook held |
 | `#[ai-event]` | `fn (ctx: obj, event: map)` | for each event (the call streams when these exist) | forward events to a host or a UI; set `ctx.run.cancel` |
@@ -822,12 +822,15 @@ Anthropic SDK sends) and answers in that format, with the hooks run as for any c
 app's SDK does. `format` names the adapter that reads and writes it (`'anthropic'`, `'openai'` for the Responses API,
 `'openai_chat'` for Chat Completions, or `'gemini'`, whose model and streaming are in its URL: give them in the body
 as `model` and `stream`), `body` is the request (JSON
-text or a map), the model is the body's on the provider named `provider` (`format` by default), and `meta` is what the
+text or a map), the model is the body's on the provider named `provider` (even when its name has a '/', Ex. Groq's
+'openai/gpt-oss-120b'; without one, the provider its name has before a '/', else `format`), and `meta` is what the
 hooks should know (Ex. the customer, from a header). It returns `status` and `body` (the answer, or an error as the API
 gives it: a hook's refusal is a 403, so an SDK raises its permission error and doesn't retry), or `stream` when the
 body asked to stream: read it with `await ai.forward_next(call)`, which gives server-sent event text to write as it
-is, and null once it's over (`ai.forward_close(call)` stops it early, Ex. when the client goes away). From a host,
-`doc.iterate` reads it as it arrives, and stopping early closes it:
+is, and null once it's over (`ai.forward_close(call)` stops it early, Ex. when the client goes away). The events that
+came with the frames it gives (Ex. the usage and the stop with a `[DONE]`) are taken first, so a client that stops at
+the last frame it knows has a call that's done, not one it cancels. From a host, `doc.iterate` reads it as it
+arrives, and stopping early closes it (its `timeout` is each step's time limit, for a model that pauses to think):
 
 ```typescript
 const answer = await doc.call('ai.forward', 'anthropic', body, null, null, { customer: 'cus_42' });
@@ -859,7 +862,9 @@ decide before.
 - **Text** counts exactly when the model's vocabulary is loaded, and is estimated otherwise (`Bpe::estimate`: within a
   few percent of OpenAI's `o200k_base` on code and prose). Stof ships no vocabularies; load one by name with
   `ai.vocabulary(name, blob)` (a tiktoken file, Ex. from the Limitr repo) and free it with `forget_vocabulary(name)`.
-  The `openai` adapter uses 'o200k_base' when it's loaded. Claude's vocabulary isn't public, so Claude is estimated.
+  The `openai` adapter uses 'o200k_base' when it's loaded: exactly for the models it's published for (GPT-4o, GPT-4.1,
+  GPT-4.5, GPT-5, the o-series, and GPT OSS), and as an estimate for the rest (Ex. GPT-6, whose vocabulary isn't
+  published). Claude's vocabulary isn't public, so Claude is estimated.
 - **Images** count by their model's rule, from their size: read from the header of a part's `data` (PNG, JPEG, GIF,
   or WebP), or its `width` and `height`. An image with only a `url` counts as the most an image can be under the rule
   (`exact` is false), so a gate errs high rather than low.
@@ -874,7 +879,8 @@ ai.count_rules(['gpt-4o*', 'openai/gpt-4.1'], {
 ai.count_rules(['anthropic/claude-haiku*'], {'image': {'kind': 'patch', 'size': 28, 'max_edge': 1568, 'max_patches': 1568}});
 ```
 
-A rule map can have `vocabulary`, `scale` (estimates are multiplied by it), `message` and `request` (the tokens each
+A rule map can have `vocabulary`, `exact` (false for a vocabulary that's close to the model's but not its own: it
+counts, and the count is an estimate), `scale` (estimates are multiplied by it), `message` and `request` (the tokens each
 message and the request add), and `image`. Later rules win where they overlap; a model name ending in '*' matches
 every model it starts. Image rules, by `kind`:
 

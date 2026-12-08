@@ -106,6 +106,28 @@ await check('many documents, many concurrent calls', async () => {
     assert(results.every((r, k) => r === Math.floor(k / 2) * (k % 2 ? 10 : 1000)), JSON.stringify(results));
 });
 
+await check('one document, concurrent calls: a call is whole between its waits', async () => {
+    const doc = await StofDoc.new('count: 0\nfn slow() -> int { for (const i in 50000) { self.count += 1; } self.count }');
+    const results = await Promise.all([1, 2, 3, 4].map(() => doc.call('slow')));
+    assert(JSON.stringify(results.sort((a, b) => a - b)) === JSON.stringify([50000, 100000, 150000, 200000]), JSON.stringify(results));
+});
+await check('one document, concurrent calls: others run while one waits, and it sees what they changed', async () => {
+    const doc = await StofDoc.new('flag: false\nfn nap() -> bool { sleep(300ms); self.flag }\nfn add(a: int, b: int) -> int { a + b }\n' +
+        'fn later() -> bool { await App.later(); self.flag }');
+    doc.lib('App', 'later', () => new Promise((resolve) => setTimeout(resolve, 300)), true);
+    for (const name of ['nap', 'later']) {
+        doc.set('flag', false);
+        let done = false;
+        const waiting = doc.call(name).then((value) => { done = true; return value; });
+        await new Promise((r) => setTimeout(r, 50)); // it's waiting now
+        const start = Date.now();
+        assert(await doc.call('add', 1, 2) === 3, 'add');
+        await doc.call('add', 0, 0); doc.set('flag', true);
+        assert(Date.now() - start < 150 && !done, `${name}: the other calls waited for it (${Date.now() - start} ms)`);
+        assert(await waiting === true, `${name}: it sees the change`);
+    }
+});
+
 // memory limit
 await check('memory limit: a runaway async call fails, the document still works', async () => {
     const doc = await StofDoc.new(doubling + '\nfn ok() -> int { 42 }');
@@ -624,6 +646,18 @@ await check('ai: doc.procCall takes its own time limit in place of the document\
     assert(await doc.procCall('add', [1, 2], { timeout: 50 }).result === 3, 'in time');
     let bad = ''; try { await doc.procCall('add', [1, 2], { timeout: -1 }).result; } catch (e) { bad = String(e?.message ?? e); }
     assert(bad.includes('timeout must be'), bad);
+});
+await check('ai: doc.iterate takes a time limit for each step', async () => {
+    const doc = await StofDoc.new(`left: 2
+        fn reset() { self.left = 2; }
+        fn chunk() -> unknown { sleep(150ms); self.left -= 1; self.left >= 0 ? self.left : null }`);
+    doc.quiet(true);
+    doc.setMaxExecutionTime(50);
+    const all = async (options) => { const out = []; for await (const value of doc.iterate('chunk', [], options)) out.push(value); return out; };
+    assert(await all().then(() => false, () => true), 'the document limit ends a slow step');
+    doc.setMaxExecutionTime(null); await doc.call('reset'); doc.setMaxExecutionTime(50);
+    const values = await all({ timeout: 10_000 });
+    assert(values.join() === '1,0', `each step had its own limit: ${values}`);
 });
 await check('ai: request timeouts and idle keep their units (500ms is half a second)', async () => {
     const doc = await StofDoc.new(`fn f() -> str { try { await Http::fetch('${streamUrl}/slow', timeout = 300ms); 'waited' } catch (e, message) { 'timed out' } }`);

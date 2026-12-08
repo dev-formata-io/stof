@@ -314,12 +314,18 @@ OpenAIResponsesAdapter: {
     }
 
     /**
-     * Text counts exactly with the 'o200k_base' vocabulary when it's loaded (`ai.vocabulary('o200k_base', ..)`), the
-     * vocabulary of OpenAI's current models; images as the default (`AiAdapter.count_rules`).
+     * Text counts with the 'o200k_base' vocabulary when it's loaded (`ai.vocabulary('o200k_base', ..)`): exactly for
+     * the models it's published for (GPT-4o, GPT-4.1, GPT-4.5, GPT-5, the o-series, and GPT OSS), and as an estimate
+     * for others (Ex. GPT-6, whose vocabulary isn't published); images as the default (`AiAdapter.count_rules`).
      */
     fn count_rules(ctx: obj) -> map {
         const rules = self.count_rules<AiAdapter>(ctx);
         rules.insert('vocabulary', 'o200k_base');
+        let published = false;
+        for (const start in ['gpt-4o', 'chatgpt-4o', 'gpt-4.1', 'gpt-4.5', 'gpt-5', 'o1', 'o3', 'o4', 'gpt-oss']) {
+            if (ctx.model.starts_with(start)) published = true;
+        }
+        if (!published) rules.insert('exact', false);
         rules
     }
 
@@ -333,13 +339,17 @@ OpenAIResponsesAdapter: {
         const written = details?.get('cache_write_tokens') ?? 0;
         let input = (usage.get('input_tokens') ?? 0) - cached - written;
         if (input < 0) input = 0;
-        {
+        const out = {
             'input': input,
             'output': usage.get('output_tokens') ?? 0,
             'cache_read': cached,
             'cache_write': written,
             'reasoning': usage.get('output_tokens_details')?.get('reasoning_tokens') ?? 0,
-        }
+        };
+        // the part of cache_write kept for 12 hours (`prompt_cache_options.ttl`), priced apart from 30-minute writes
+        const long = details?.get('cache_write_tokens_details')?.get('ttl_12h_tokens') ?? 0;
+        if (long > 0) out.insert('cache_write_12h', long);
+        out
     }
 
     /**

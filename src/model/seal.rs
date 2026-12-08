@@ -807,6 +807,7 @@ impl Graph {
             return self.refuse(format!("'{name}' is sealed and can't be replaced"));
         }
         let Some(fields) = self.seals.nodes.get(node).copied() else { return true };
+        if self.names_its_child(node, name, data) { return true; }
         if let Some(existing) = node.node(self).and_then(|n| n.data.get(name)).cloned() {
             if existing != data.id && self.sealed_data(node, &existing) {
                 return self.refuse(format!("'{name}' is sealed and can't be replaced"));
@@ -819,6 +820,20 @@ impl Graph {
             return self.refuse(format!("can't add '{name}' to a sealed object"));
         }
         true
+    }
+
+    /// Is this the field a lookup makes for a child object that has none yet (Ex. one an import made, after a bstf
+    /// round trip), in place of no data or of a field whose object is gone? It adds nothing: the child is already
+    /// there, sealed with its parent.
+    fn names_its_child(&self, node: &NodeRef, name: &str, data: &crate::model::Data) -> bool {
+        let Some(field) = data.data.as_dyn_any().downcast_ref::<Field>() else { return false; };
+        let Some(obj) = field.value.try_obj() else { return false; };
+        let is_child = obj.node(self).is_some_and(|child| child.parent.as_ref() == Some(node) && child.name.as_ref() == name);
+        if !is_child { return false; }
+        match node.node(self).and_then(|n| n.data.get(name)) {
+            None => true,
+            Some(existing) => self.get_stof_data::<Field>(existing).is_some_and(|old| old.value.dangling_obj(self)),
+        }
     }
 
     /// May this data be removed (from this node, or from every node)? Refuses when not.

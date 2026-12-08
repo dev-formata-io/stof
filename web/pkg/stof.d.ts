@@ -59,6 +59,11 @@ export class Stof {
      */
     get(path: string, start: any): any;
     /**
+     * Whether a task is only waiting (its processes are asleep: Ex. on the network, a timer, or a host promise), so the
+     * host can let other calls on the document run until it wakes.
+     */
+    idle(task: StofTask): boolean;
+    /**
      * Insert a JS function as a library function, available in Stof.
      */
     js_library_function(func: StofFunc): void;
@@ -322,6 +327,7 @@ export interface InitOutput {
     readonly stof_exit: (a: number, b: number, c: number) => number;
     readonly stof_fail: (a: number, b: number, c: number, d: number) => void;
     readonly stof_get: (a: number, b: number, c: number, d: any) => [number, number, number];
+    readonly stof_idle: (a: number, b: number) => number;
     readonly stof_js_library_function: (a: number, b: number) => [number, number];
     readonly stof_keepSource: (a: number, b: number) => [number, number];
     readonly stof_new: () => number;

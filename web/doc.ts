@@ -325,7 +325,7 @@ export interface StofProcOptions {
  * Stof document.
  */
 export class StofDoc {
-    static readonly VERSION = '0.14.2';
+    static readonly VERSION = '0.14.3';
     private static initialized?: Promise<unknown>;
     /** The engine's WebAssembly memory, once initialized (crashedError looks at how full it is). */
     private static memory?: WebAssembly.Memory;
@@ -350,6 +350,11 @@ export class StofDoc {
     private keys = new Map<string, HostKey>();
     /** Streamed bodies open in this document (Http.stream). */
     private streams = new HostStreams();
+    /**
+     * This document's calls take turns at their waits: a call holds it from start to end, except while it only waits
+     * (Ex. on the network, a timer, or a host promise), so what a call does between waits is whole.
+     */
+    private callGate = new WasmMutex();
     /** The call whose step is running (a stream it opens closes when it's over). */
     private activeCall: number | null = null;
     /** Providers this host runs for the AI package (aiProvider), and their calls in progress. */
@@ -407,9 +412,12 @@ export class StofDoc {
 
 
     /**
-     * Run a task to the end, one step at a time: each step holds the call gate (one document runs in the engine at
-     * a time), and every 20 ms a step yields to the event loop so host promises and timers run. A library function
-     * can call back into this document with the async methods (await doc.call(..)): those run between steps.
+     * Run a task to the end, one step at a time. Each step holds the engine's gate (one document runs in the engine at
+     * a time), and every 20 ms a step yields to the event loop so host promises and timers run. The call also holds
+     * this document's gate, except while it only waits (Ex. on the network, a timer, or a host promise): other calls
+     * on the document run then, and nothing cuts into what a call does between waits (Ex. the middle of
+     * `self.count += 1`). A library function can call back into this document with the async methods
+     * (await doc.call(..)): its call runs while this one waits for the function's promise.
      * Each step is a synchronous call into the engine, so a trap fails this call (guardStof) instead of escaping.
      * A call that returns leaves the streams it opened open for later calls (Ex. ai.forward, then ai.forward_next
      * with doc.iterate); those of a call that failed or was stopped (`stopped`) close with it.
@@ -417,29 +425,41 @@ export class StofDoc {
     private async drive<T>(task: StofTask, finish: (task: StofTask) => T, stopped: () => boolean = () => false): Promise<T> {
         const owner = ++StofDoc.callCount;
         let returned = false;
+        let holding = false; // this document's gate
         try {
             for (;;) {
                 try {
+                    if (!holding) { await this.callGate.acquire(); holding = true; }
                     await StofDoc.wasmMutex.acquire();
                 } catch (error) {
                     this.stof.fail(task, `the host's call gate failed to acquire: ${error instanceof Error ? error.message : String(error)}`);
                     break;
                 }
                 let status: number;
+                let idle = false;
                 try {
                     this.activeCall = owner;
                     status = this.stof.step(task);
+                    if (status !== 0) idle = this.stof.idle(task);
                 } finally {
                     this.activeCall = null;
                     StofDoc.wasmMutex.release();
                 }
                 if (status === 0) break;
-                if (status === 2) await yieldToEventLoop();
+                if (idle) {
+                    // only waiting: the document's other calls get a turn, and this one checks again after
+                    holding = false;
+                    this.callGate.release();
+                    await yieldToEventLoop();
+                } else if (status === 2) {
+                    await yieldToEventLoop();
+                }
             }
             const result = finish(task);
             returned = !stopped();
             return result;
         } finally {
+            if (holding) this.callGate.release();
             if (returned) {
                 this.streams.release(owner); // the document's now, for later calls to read
                 this.aiHost?.release(owner); // and its AI providers' calls
@@ -853,14 +873,18 @@ export class StofDoc {
      * Call a Stof function again and again, giving each value it returns as it comes, until it returns null: a call's
      * output as it arrives (Ex. `ai.forward_next`, server-sent event text to write as it is). Stopping early (a
      * `break`, a `return`, or an error) calls `options.close` with the same arguments, when given, so what the call
-     * holds is freed (Ex. 'ai.forward_close').
+     * holds is freed (Ex. 'ai.forward_close'). `options.timeout` (ms, null for none) is each call's time limit in
+     * place of the document's max execution time (Ex. for a model that pauses to think).
      * Ex. for await (const chunk of doc.iterate('ai.forward_next', [call], { close: 'ai.forward_close' })) res.write(chunk);
      */
-    async *iterate(path: string, args: unknown[] = [], options: { close?: string } = {}): AsyncGenerator<unknown, void, undefined> {
+    async *iterate(path: string, args: unknown[] = [], options: { close?: string, timeout?: number | null } = {}): AsyncGenerator<unknown, void, undefined> {
+        const step = (fn: string) => 'timeout' in options
+            ? this.procCall(fn, args, { timeout: options.timeout }).result
+            : this.call(fn, ...args);
         let done = false;
         try {
             while (true) {
-                const value = await this.call(path, ...args);
+                const value = await step(path);
                 if (value === null || value === undefined) {
                     done = true;
                     return;
@@ -868,7 +892,7 @@ export class StofDoc {
                 yield value;
             }
         } finally {
-            if (!done && options.close) await this.call(options.close, ...args);
+            if (!done && options.close) await step(options.close);
         }
     }
 

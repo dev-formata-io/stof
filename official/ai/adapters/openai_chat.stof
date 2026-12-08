@@ -292,13 +292,17 @@ OpenAIChatAdapter: {
     fn usage(usage: unknown) -> map {
         const prompt = usage.get('prompt_tokens') ?? 0;
         const cached = usage.get('prompt_tokens_details')?.get('cached_tokens') ?? 0;
-        {
+        const out = {
             'input': prompt - cached,
             'output': usage.get('completion_tokens') ?? 0,
             'cache_read': cached,
             'cache_write': 0,
             'reasoning': usage.get('completion_tokens_details')?.get('reasoning_tokens') ?? 0,
-        }
+        };
+        // what the call cost, in USD, when the provider says (Ex. OpenRouter's `cost`)
+        const cost = usage.get('cost');
+        if (typeof cost == 'float' || typeof cost == 'int') out.insert('cost', cost as float);
+        out
     }
 
     /**

@@ -448,4 +448,26 @@ Ai OpenAITests: {
         assert(text.starts_with('event: response.created\ndata: '), text);
         assert(text.contains('event: response.completed\n'));
     }
+
+    /// o200k_base counts exactly for the models it's published for, and as an estimate for the rest (Ex. GPT-6).
+    #[test]
+    fn o200k_is_exact_only_where_published() {
+        for (const (model, exact) in [('gpt-5.4', true), ('gpt-4o-mini', true), ('o4-mini', true), ('gpt-6.2-sol', false)]) {
+            using ctx = new { model: model };
+            const rules = <Ai>.adapters.openai.count_rules(ctx);
+            assert_eq(rules.get('vocabulary'), 'o200k_base');
+            assert_eq(rules.get('exact') != false, exact, model);
+        }
+    }
+
+    /// The part of a cache write kept for 12 hours is its own count (it's priced apart from 30-minute writes).
+    #[test]
+    fn twelve_hour_cache_writes_are_counted_apart() {
+        const usage = <Ai>.adapters.openai.usage({'input_tokens': 1000, 'output_tokens': 10, 'input_tokens_details': {
+            'cached_tokens': 100, 'cache_write_tokens': 300, 'cache_write_tokens_details': {'ttl_30m_tokens': 100, 'ttl_12h_tokens': 200}}});
+        assert_eq(usage.get('input'), 600);
+        assert_eq(usage.get('cache_write'), 300);
+        assert_eq(usage.get('cache_write_12h'), 200);
+        assert_null(<Ai>.adapters.openai.usage({'input_tokens': 10, 'output_tokens': 1}).get('cache_write_12h'));
+    }
 }

@@ -259,7 +259,7 @@ Ai: {
         if (adapter == null) throw(<Ai>.failure('bad_request', `no adapter named '${format}'`));
         const parsed = typeof body == 'str' ? <Ai>.parse_json(body) : body;
         if (typeof parsed != 'map') return <Ai>.forward_error(adapter, <Ai>.failure('bad_request', "the request body isn't a JSON object"));
-        const decoded = <Ai>.forwarded(format, adapter, parsed, provider ?? format, meta);
+        const decoded = <Ai>.forwarded(format, adapter, parsed, provider, meta);
         const streamed = decoded.get('stream') == true;
         decoded.remove('stream');
         const request = <Ai>.owned(decoded);
@@ -289,7 +289,7 @@ Ai: {
         if (adapter == null) throw(<Ai>.failure('bad_request', `no adapter named '${format}'`));
         const parsed = typeof body == 'str' ? <Ai>.parse_json(body) : body;
         if (typeof parsed != 'map') return <Ai>.forward_error(adapter, <Ai>.failure('bad_request', "the request body isn't a JSON object"));
-        const decoded = <Ai>.forwarded(format, adapter, parsed, provider ?? format, meta);
+        const decoded = <Ai>.forwarded(format, adapter, parsed, provider, meta);
         decoded.remove('stream');
         try {
             const tokens = await self.count(decoded, handlers);
@@ -334,6 +334,15 @@ Ai: {
         let text = '';
         for (const frame in frames) text += <Ai>.sse_text(frame);
         if (failed) drop(forward.get('request')); // the call is over (and dropped with its request)
+        else {
+            // events already received with these frames (Ex. the usage and the stop from a [DONE] frame) are taken
+            // now, so a client that stops reading at the frames it was given (OpenAI's Python SDK stops at [DONE])
+            // has a call that's done (its after hooks run), not one it cancels; none of this waits on the network
+            while (!call.finished && call.queue?.len() > 0) {
+                const queued = await self.forward_next(call);
+                if (queued != null) text += queued;
+            }
+        }
         text
     }
 
@@ -378,7 +387,8 @@ Ai: {
     /**
      * How some models count tokens, over their adapter's rules (later calls win where they overlap). `models` are
      * names, with or without the provider ('gpt-5.5', 'openai/gpt-5.5'), and a name ending in '*' matches every model
-     * it starts (Ex. 'gpt-5*'). `rules` (a map): `vocabulary` (a name loaded with `vocabulary(..)`), `scale` (estimates
+     * it starts (Ex. 'gpt-5*'). `rules` (a map): `vocabulary` (a name loaded with `vocabulary(..)`), `exact` (false
+     * when the vocabulary is close to the model's but not its own, so its counts are estimates), `scale` (estimates
      * are multiplied by it), `message` and `request` (the tokens each message and the request add), and `image` (how
      * an image counts; see the README).
      */
@@ -773,13 +783,17 @@ Ai: {
 
     #[static]
     /**
-     * A request body in a provider's format as a common request for `forward`: its model on `provider` (unless it
-     * names one), the hooks' `meta`, and the body as it came (to send it as it came when nothing changes).
+     * A request body in a provider's format as a common request for `forward`: its model on `provider` (without one,
+     * on the provider its name has before a '/', else the format's), the hooks' `meta`, and the body as it came (to
+     * send it as it came when nothing changes).
      */
     fn forwarded(format: str, adapter: obj, body: map, provider: str, meta: unknown) -> map {
         const decoded = adapter.decode(body);
         const model = decoded.get('model') ?? '';
-        if (!model.contains('/')) decoded.insert('model', provider + '/' + model);
+        // the provider given is the model's, even when its name has a '/' (Ex. Groq's 'openai/gpt-oss-120b');
+        // without one, a model named 'provider/model' says its own, else it's the format's provider
+        if (provider != null) decoded.insert('model', provider + '/' + model);
+        else if (!model.contains('/')) decoded.insert('model', format + '/' + model);
         if (meta != null) decoded.insert('meta', meta);
         decoded.insert('forwarded', {'format': format, 'body': body}); // to send it as it came when nothing changes
         decoded
@@ -1174,7 +1188,7 @@ Ai: {
             tools = Num::ceil(<Ai>.estimate_text(parts.get('tools')) * scale) as int;
         }
         let images = 0;
-        let exact = vocab != null;
+        let exact = vocab != null && rules.get('exact') != false; // a stand-in vocabulary counts, but estimates
         for (const part in parts.get('images')) {
             const (tokens, known) = <Ai>.image_tokens(part, rules.get('image'));
             images += tokens;
@@ -1320,8 +1334,12 @@ Ai: {
                 return ctx;
             }
             if (refusal != null) {
-                const error = <Ai>.failure('denied', typeof refusal == 'str' ? refusal : 'a hook refused the call');
-                error.insert('reason', refusal);
+                // a reason, or a map with the `message` and when to try again (`retry_after`, seconds)
+                const detail = typeof refusal == 'map' ? refusal : (typeof refusal == 'obj' ? <Ai>.plain(refusal) : null);
+                const message = typeof refusal == 'str' ? refusal : (detail?.get('message') as str ?? 'a hook refused the call');
+                const error = <Ai>.failure('denied', message);
+                error.insert('reason', detail ?? refusal);
+                if (detail?.get('retry_after') != null) error.insert('retry_after', detail.get('retry_after'));
                 await self.fail(ctx, error);
                 return ctx;
             }

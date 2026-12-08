@@ -115,6 +115,9 @@ Ai CountTests: {
         assert_eq(framed.get('framing'), 9, '3 for each message and 3 for the request');
         assert_eq(framed.get('tokens'), 12);
 
+        ai.count_rules(['other'], {'exact': false});
+        assert_eq((await ai.count(request, detail = true)).get('exact'), false, 'a stand-in vocabulary estimates');
+
         assert(ai.forget_vocabulary('tiny'));
         assert_not(ai.forget_vocabulary('tiny'));
         assert_eq((await ai.count(request, detail = true)).get('exact'), false, 'a forgotten vocabulary is estimated');

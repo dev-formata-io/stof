@@ -397,6 +397,17 @@ Ai OpenAIChatTests: {
         assert_eq(<Ai>.parse_json(body).get('error').get('message'), 'out of credits');
     }
 
+    /// A model whose name has a '/' (Ex. Groq's 'openai/gpt-oss-120b') goes to the provider forward is given.
+    #[test]
+    async fn forward_keeps_the_provider_for_a_model_with_a_slash() {
+        using ai = new Ai {};
+        ai.provider('oc-slash', {'adapter': 'mock', 'script': [{'text': 'ok'}]});
+        const body = {'model': 'openai/gpt-oss-120b', 'messages': [{'role': 'user', 'content': 'Hi'}]};
+        const answer = await ai.forward('openai_chat', body, null, 'oc-slash');
+        assert_eq(answer.get('status'), 200, answer.get('body'));
+        assert_eq(ai.providers.get('oc-slash').get('requests').at(0).get('model'), 'openai/gpt-oss-120b');
+    }
+
     #[test]
     fn forward_speaks_chat_completions() {
         using ai = new Ai {};
@@ -412,5 +423,13 @@ Ai OpenAIChatTests: {
         }
         assert(text.starts_with('data: {'), 'chunks have no event names');
         assert(text.ends_with('data: [DONE]\n\n'), text);
+    }
+
+    /// A provider that reports what a call cost (Ex. OpenRouter) has it in the usage, in USD; others don't.
+    #[test]
+    fn a_reported_cost_is_kept() {
+        const adapter = <Ai>.adapters.openai_chat;
+        assert_eq(adapter.usage({'prompt_tokens': 10, 'completion_tokens': 2, 'cost': 0.0012}).get('cost'), 0.0012);
+        assert_null(adapter.usage({'prompt_tokens': 10, 'completion_tokens': 2}).get('cost'));
     }
 }

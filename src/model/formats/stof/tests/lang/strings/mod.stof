@@ -87,6 +87,22 @@ fn format_string_escaped_dollar() {
 
 
 #[test]
+/// An expression in a template string can hold its own strings, braces, and template strings.
+fn template_strings_nest() {
+    const a = 1;
+    const name = 'ada';
+    assert_eq(`x${`y${a}z`}w`, 'xy1zw');
+    assert_eq(`${`${`${a}`}`}`, '1', 'three deep');
+    assert_eq(`[${name + '}'}]`, '[ada}]', 'a brace in a string');
+    assert_eq(`${'`'}`, '`', 'a backtick in a string');
+    assert_eq(`${{'k': a}.get('k')}`, '1', 'a map literal');
+    assert_eq(`${'a\\b'.len()}`, '3', "a string's escapes are its own");
+    assert_eq(`tab\t${`in\tner`}`, 'tab\tin\tner', 'the text around it keeps its escapes');
+    assert_eq(`a ${name.upper()} b ${`c ${a + 1}`}`, 'a ADA b c 2');
+}
+
+
+#[test]
 fn template_string_method_calls() {
     const name = 'ada';
     assert_eq(`hi ${name}`.upper(), 'HI ADA');

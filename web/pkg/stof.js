@@ -185,6 +185,17 @@ export class Stof {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
+     * Whether a task is only waiting (its processes are asleep: Ex. on the network, a timer, or a host promise), so the
+     * host can let other calls on the document run until it wakes.
+     * @param {StofTask} task
+     * @returns {boolean}
+     */
+    idle(task) {
+        _assertClass(task, StofTask);
+        const ret = wasm.stof_idle(this.__wbg_ptr, task.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * Insert a JS function as a library function, available in Stof.
      * @param {StofFunc} func
      */

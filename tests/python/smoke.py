@@ -91,7 +91,7 @@ def library_functions_threads():
     assert sorted(results) == [n * 2 for n in range(8)], results
 
 def shared_across_threads():
-    # one document, many threads, no lock of their own: each call runs whole, one at a time
+    # one document, many threads, no lock of their own: a call that doesn't wait runs whole (nothing cuts in)
     import threading
     doc = Doc()
     doc.parse("count: 0\nfn slow() -> int { for (const i in 20000) { self.count += 1; } self.count }")
@@ -106,6 +106,35 @@ def shared_across_threads():
     for thread in threads: thread.join()
     assert not errors, errors[0]
     assert sorted(results) == [20000 * n for n in range(1, 7)], results
+
+def calls_while_one_waits():
+    # a call that's waiting (a timer, the network) lets go of the document: other threads' calls run meanwhile, and
+    # what they change, the waiting call sees when it wakes
+    import http.server, threading
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(0.4); self.send_response(200); self.end_headers(); self.wfile.write(b'late')
+        def log_message(self, *args): pass
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        doc = Doc(); doc.allow_http_hosts(['127.0.0.1'])
+        doc.parse('flag: false\nfn nap() -> bool { sleep(400ms); self.flag }\nfn add(a: int, b: int) -> int { a + b }\n'
+            'fn fetch() -> str { Http.text(await Http.fetch("http://127.0.0.1:%d/", timeout = 5s)) }' % server.server_address[1])
+        for name, expected in [('nap', True), ('fetch', 'late')]:
+            doc.set('flag', False)
+            results = []
+            waiting = threading.Thread(target=lambda: results.append(doc.call(name))); waiting.start()
+            time.sleep(0.1) # it's waiting now
+            start = time.time()
+            assert doc.call('add', [1, 2]) == 3
+            doc.set('flag', True)
+            assert time.time() - start < 0.2, (name, time.time() - start)
+            assert waiting.is_alive(), name
+            waiting.join()
+            assert results == [expected], (name, results)
+    finally:
+        server.shutdown()
 
 def gil_released():
     # other Python threads run while a call does
@@ -322,6 +351,14 @@ def call_timeouts():
     try: doc.call('nap', timeout=0.05); raise AssertionError('a shorter limit should end it')
     except ValueError: pass
     assert doc.call('add', [1, 2], timeout=0.05) == 3
+    # an iterator's calls take a time limit too (Ex. a model that pauses to think between chunks)
+    doc.parse('left: 2\nfn reset() { self.left = 2; }\nfn chunk() -> unknown { sleep(150ms); self.left -= 1; self.left >= 0 ? self.left : null }')
+    doc.set_max_execution_time(0.05)
+    try: list(doc.iterate('chunk')); raise AssertionError('the document limit ends a slow step')
+    except ValueError: pass
+    doc.set_max_execution_time(None); doc.call('reset'); doc.set_max_execution_time(0.05)
+    assert list(doc.iterate('chunk', timeout=10)) == [1, 0]
+    doc.set_max_execution_time(None)
     try: doc.call('add', [1, 2], timeout=-1); raise AssertionError('a negative timeout is refused')
     except ValueError: pass
 
@@ -717,7 +754,7 @@ def cloned():
     del doc; gc.collect()
     assert twin.call('one') == 1, 'still works once the original is gone'
 
-for name, fn in [('empty document', empty_document), ('calls', calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('values', values), ('memory limit', memory_limit),
+for name, fn in [('empty document', empty_document), ('calls', calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('calls while one waits', calls_while_one_waits), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('values', values), ('memory limit', memory_limit),
                  ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login), ('AI package', ai_package), ('forwarded stream', forwarded_stream), ('collected', collected), ('cloned', cloned)]:
     check(name, fn)
 print(f'{failed} failed' if failed else 'all ok')

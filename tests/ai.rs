@@ -584,6 +584,35 @@ mod over_http {
     }
 
     #[test]
+    /// A client that stops reading a forwarded stream at the last frame it knows (OpenAI's Python SDK stops at [DONE])
+    /// has a call that's done: the events that came with those frames (the usage, the stop) are taken before they're
+    /// handed over, so the after hooks run. One that stops earlier cancels the call.
+    fn forward_finishes_with_the_last_frame() {
+        let (address, _) = serve(vec![Reply::fixture(200, "openai_chat/text.sse"), Reply::fixture(200, "openai_chat/text.sse")]);
+        let mut graph = document(&address);
+        graph.parse_stof_src(r#"
+            endings: {
+                log: []
+                #[ai-after] fn after(ctx: obj) { self.log.push_back('after'); }
+                #[ai-error] fn failed(ctx: obj) { self.log.push_back(ctx.error.get('kind')); }
+            }
+            async fn stops_at(last: str) -> list {
+                const body = {'model': 'gpt-4o', 'stream': true, 'messages': [{'role': 'user', 'content': 'Hi'}]};
+                const answer = await self.ai.forward('openai_chat', body, self.endings, 'openai');
+                let text = await self.ai.forward_next(answer.get('stream'));
+                while (!text.contains(last)) text = await self.ai.forward_next(answer.get('stream'));
+                await self.ai.forward_close(answer.get('stream'));
+                self.endings.log
+            }
+        "#, None, Profile::default()).unwrap();
+        Runtime::call(&mut graph, "stops_at", vec![Val::from("[DONE]")]).unwrap();
+        let log = Runtime::call(&mut graph, "stops_at", vec![Val::from("data: {")]).unwrap();
+        let Val::List(log) = log else { panic!("a list") };
+        let log: Vec<String> = log.iter().map(|val| val.read().to_string()).collect();
+        assert_eq!(log, vec!["after".to_string(), "cancelled".to_string()]);
+    }
+
+    #[test]
     /// A forwarded request a hook changed is sent as the adapter writes it, and answered in the format it came in.
     fn forward_translates_what_hooks_change() {
         let (address, requests) = serve(vec![Reply::fixture(200, "anthropic/tools.json")]);

@@ -298,3 +298,25 @@ fn a_duplicate_keeps_seals_and_settings() {
     assert_eq!(Runtime::call_source(&mut graph, "fn f() -> int { self.cart.items.len() }", None, vec![]).unwrap(), Val::from(1i64), "the original's list didn't grow");
     assert!(Runtime::call(&mut graph, "root.evil.attack", vec![]).is_err(), "what was parsed into the copy isn't in the original");
 }
+
+
+#[test]
+/// A sealed object's child that has no field yet (an import makes these, and a bstf round trip keeps them that way)
+/// can be read by name: the field a lookup makes for it adds nothing. A field that's new is still refused.
+fn sealed_children_without_fields_read_by_name() {
+    let mut graph = Graph::default();
+    graph.parse_stof_src(r#"
+        Mod: {}
+        fn bare() -> str { typeof root.Mod.child }
+        fn deep() -> int { root.Mod.child.x }
+        fn add() { root.Mod.extra = 1; }
+    "#, None, Profile::default()).unwrap();
+    let module = graph.seal_target("Mod").unwrap();
+    let child = graph.insert_node("child", Some(module.clone()), true);
+    graph.parse_stof_src("x: 1", Some(child), Profile::default()).unwrap();
+    graph.seal(&module, true).unwrap();
+    assert_eq!(Runtime::call(&mut graph, "bare", vec![]).unwrap(), Val::from("obj"));
+    assert_eq!(Runtime::call(&mut graph, "bare", vec![]).unwrap(), Val::from("obj"), "again, with its field made");
+    assert_eq!(Runtime::call(&mut graph, "deep", vec![]).unwrap(), Val::from(1i64));
+    assert!(Runtime::call(&mut graph, "add", vec![]).is_err(), "a new field is refused");
+}
