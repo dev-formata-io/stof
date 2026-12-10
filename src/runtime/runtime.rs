@@ -161,6 +161,14 @@ impl Default for Runtime {
     }
 }
 impl Runtime {
+    /// Whether a process has run past its time limit.
+    fn overdue(proc: &Process) -> bool {
+        match (&proc.env.max_execution_time, &proc.env.start_time) {
+            (Some(max), Some(start)) => &start.elapsed() > max,
+            _ => false,
+        }
+    }
+
     /// What this runtime's sleeping processes wait on (see `Waits`).
     pub fn waits(&self) -> Waits {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -329,7 +337,11 @@ impl Runtime {
                     !woken
                 });
                 for id in to_wake {
-                    if let Some(proc) = self.sleeping.remove(&id) {
+                    if let Some(mut proc) = self.sleeping.remove(&id) {
+                        // past its time limit, it fails as it wakes (a late wake, Ex. a coarse timer, doesn't let it finish)
+                        if Self::overdue(&proc) {
+                            proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
+                        }
                         self.running.push(proc);
                     }
                 }
@@ -565,7 +577,11 @@ impl Runtime {
                     !woken
                 });
                 for id in to_wake {
-                    if let Some(proc) = self.sleeping.remove(&id) {
+                    if let Some(mut proc) = self.sleeping.remove(&id) {
+                        // past its time limit, it fails as it wakes (a late wake, Ex. a coarse timer, doesn't let it finish)
+                        if Self::overdue(&proc) {
+                            proc.instructions.push_next(vec![Arc::new(Base::CtrlAwaitError(Box::new(Error::ExecutionTimeout)))]);
+                        }
                         self.running.push(proc);
                     }
                 }
@@ -2064,6 +2080,35 @@ mod stop_tests {
         assert!(graph.test(None, true).is_err());
         assert!(Runtime::call(&mut graph, "both", vec![]).is_err());
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    /// A process that wakes past its time limit fails as it wakes: a host's timer can fire late (Ex. a busy machine),
+    /// and the late wake doesn't let it finish.
+    fn a_late_wake_past_the_time_limit_fails() {
+        let mut graph = Graph::default();
+        graph.parse_stof_src("fn nap() -> int { sleep(100ms); 1 }", None, Profile::default()).unwrap();
+        graph.quiet = true;
+        graph.max_execution_time = Some(Duration::from_millis(50));
+        use std::sync::Arc;
+        use crate::runtime::{Error, instruction::Instruction, instructions::call::FuncCall, proc::Process};
+        let instruction: Arc<dyn Instruction> = Arc::new(FuncCall {
+            as_ref: false, cnull: false, stack: false, func: None, search: Some(graph.host_path("nap", None).into()),
+            args: Default::default(), oself: None, site: Default::default(),
+        });
+        let mut runtime = Runtime::default();
+        let proc = Process::from(instruction);
+        let pid = proc.env.pid.clone();
+        runtime.push_running_proc(proc, &mut graph);
+        while !runtime.running.is_empty() { runtime.run_single_step(&mut graph); } // asleep now
+        assert!(!runtime.sleeping.is_empty());
+
+        // the host steps it late: past its sleep (100 ms) and its limit (50 ms) both
+        std::thread::sleep(Duration::from_millis(200));
+        while runtime.run_single_step(&mut graph) {}
+        assert!(runtime.done.get(&pid).is_none(), "it shouldn't finish");
+        let failed = runtime.errored.get(&pid).expect("it fails");
+        assert!(matches!(failed.error, Some(Error::ExecutionTimeout)), "{:?}", failed.error);
     }
 
     #[test]

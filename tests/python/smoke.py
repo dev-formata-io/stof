@@ -139,7 +139,8 @@ def calls_while_one_waits():
 def waits_wake_on_events():
     # a call that's only waiting sleeps until what it waits on happens, then goes on at once: a response (the
     # network's thread sets it), its wake time (a sleep, its time limit), or a stop. Each bound is well under the
-    # host's safety net (250 ms), so a wait that nothing woke fails here instead of finishing late.
+    # host's safety net (1 s), so a wait that nothing woke fails here instead of finishing late, while a slow machine
+    # (Ex. a CI runner's coarse timers) still passes.
     import http.server, threading
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -156,25 +157,25 @@ def waits_wake_on_events():
             'fn nap() -> int { sleep(30ms); 1 }\nfn long() -> int { sleep(10s); 1 }' % server.server_address[1])
         doc.call('fetch') # warm (connections, the runtime)
         start = time.time(); assert doc.call('fetch') == 'hi'
-        assert time.time() - start < 0.15, ('a response wakes it', time.time() - start)
+        assert time.time() - start < 0.5, ('a response wakes it', time.time() - start)
         start = time.time(); assert doc.call('nap') == 1
-        assert 0.03 <= time.time() - start < 0.12, ('its wake time wakes it', time.time() - start)
+        assert 0.03 <= time.time() - start < 0.5, ('its wake time wakes it', time.time() - start)
         start = time.time()
         try: doc.call('long', timeout=0.05); raise AssertionError('its time limit should end it')
         except ValueError: pass
-        assert time.time() - start < 0.15, ('its time limit wakes it', time.time() - start)
+        assert time.time() - start < 0.5, ('its time limit wakes it', time.time() - start)
         results = []
         waiting = threading.Thread(target=lambda: results.append(doc.call('long', id='nap'))); waiting.start()
         time.sleep(0.05)
         start = time.time(); assert doc.exit('nap'); waiting.join(5)
-        assert not waiting.is_alive() and time.time() - start < 0.1, ('a stop wakes it', time.time() - start)
+        assert not waiting.is_alive() and time.time() - start < 0.5, ('a stop wakes it', time.time() - start)
         assert results == [None], results
         # many calls waiting at once on one document: each goes on when its own response comes
         start = time.time()
         threads = [threading.Thread(target=lambda: [doc.call('fetch') for _ in range(5)]) for _ in range(40)]
         for thread in threads: thread.start()
         for thread in threads: thread.join()
-        assert time.time() - start < 1.5, ('40 calls of 5 requests (50 ms each)', time.time() - start)
+        assert time.time() - start < 3, ('40 calls of 5 requests (50 ms each)', time.time() - start)
     finally:
         server.shutdown()
 

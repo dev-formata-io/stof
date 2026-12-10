@@ -42,6 +42,8 @@ longer share a name in one object, and an inline `using` passed to an async call
   A function replacing a function, or a field a field, is still fine.
 - **Removing or replacing a function with an expression body takes its separator too:** `fn b() -> int 2,` left
   its `,` behind (and the text no longer parsed), and an inline one left no space before the `}` after it.
+- **A call that wakes past its time limit fails:** a process that slept past its limit (Ex. its host's timer fired
+  late on a busy machine) went on and could finish. It now fails as it wakes, the same as one checked while asleep.
 - **Reading the body of a request that failed says why:** `Http.text`, `Http.blob`, `Http.size`, and `Http.parse` on
   a response with no body (a failed request's map has only its `error`, Ex. the connection was refused) failed with
   "must have a 'bytes' key-value blob body". The error now carries the request's own error.

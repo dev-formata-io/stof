@@ -115,7 +115,7 @@ fn wake_all_waiters() {
 
 /// The longest an idle call sleeps before it checks again, whatever it waits on: a safety net, never the usual way it
 /// wakes (that's its wake hook, its wake time, or a stop).
-const WAIT_BACKSTOP: Duration = Duration::from_millis(250);
+const WAIT_BACKSTOP: Duration = Duration::from_secs(1);
 
 /// Sleep until something `task` waits on is set (its wake hook), its soonest wake time comes, or it's stopped.
 fn wait_for(task: &mut HostTask) {
