@@ -128,6 +128,65 @@ await check('one document, concurrent calls: others run while one waits, and it 
     }
 });
 
+await check('waits: a call that only waits sleeps until it wakes, then goes on at once', async () => {
+    // what wakes it: a host promise settling, its wake time (a sleep, its time limit), or a stop. Each bound is well
+    // under the host's safety net (250 ms), so a wait that nothing woke fails here instead of finishing late.
+    const doc = await StofDoc.new('fn later() -> int { await App.later(50) }\nfn nap() -> int { sleep(30ms); 1 }\n' +
+        'fn long() -> int { sleep(10s); 1 }\nfn many(n: int) -> int { let t = 0; for (const i in n) t += await App.later(20); t }');
+    doc.lib('App', 'later', (ms) => new Promise((resolve) => setTimeout(() => resolve(ms), ms)), true);
+    await doc.call('nap');
+    let start = Date.now();
+    assert(await doc.call('later') === 50 && Date.now() - start < 150, `a host promise wakes it (${Date.now() - start} ms)`);
+    start = Date.now();
+    assert(await doc.call('nap') === 1 && Date.now() - start >= 29 && Date.now() - start < 120, `its wake time wakes it (${Date.now() - start} ms)`);
+    start = Date.now();
+    await rejects(doc.procCall('long', [], { timeout: 50 }).result, /time|exceeded/i);
+    assert(Date.now() - start < 150, `its time limit wakes it (${Date.now() - start} ms)`);
+    const proc = doc.procCall('long');
+    await new Promise((r) => setTimeout(r, 50)); // asleep now
+    start = Date.now();
+    assert(doc.exit(proc.id), 'running');
+    assert(await proc.result === undefined && Date.now() - start < 100, `a stop wakes it (${Date.now() - start} ms)`);
+    // many calls waiting at once on one document: each goes on when its own promise settles
+    start = Date.now();
+    const results = await Promise.all([...Array(100)].map(() => doc.call('many', 5)));
+    assert(results.every((r) => r === 100), JSON.stringify(results.slice(0, 3)));
+    assert(Date.now() - start < 1000, `100 calls of 5 waits (20 ms each): ${Date.now() - start} ms`);
+});
+
+await check('waits: with Windows timers (a ~15.6 ms tick), a call that wakes goes on without waiting for a tick', async () => {
+    // Windows fires timers on the system's tick, so a host that waited a timer at each wake took ~15 ms per wake,
+    // with the document's other calls waiting behind it: here timers fire on that tick for the length of the test
+    const real = globalThis.setTimeout, tick = 15.625;
+    globalThis.setTimeout = (fn, ms = 0, ...args) => real(fn, Math.ceil(Math.max(ms, 1) / tick) * tick, ...args);
+    try {
+        const doc = await StofDoc.new('fn many(n: int) -> int { let t = 0; for (const i in n) t += await App.later(20); t }');
+        doc.lib('App', 'later', (ms) => new Promise((resolve) => setTimeout(() => resolve(ms), ms)), true);
+        const start = Date.now();
+        const results = await Promise.all([...Array(100)].map(() => doc.call('many', 5)));
+        assert(results.every((r) => r === 100), JSON.stringify(results.slice(0, 3)));
+        assert(Date.now() - start < 1000, `100 calls of 5 waits (each a tick or two): ${Date.now() - start} ms`);
+    } finally {
+        globalThis.setTimeout = real;
+    }
+});
+
+await check('waits: calls handing the engine to each other still give the event loop its turns (I/O and timers)', async () => {
+    // a call that wakes takes the engine straight from the one before it (a promise, not a timer), so a long run of
+    // handoffs could hold off the event loop: the host gives it a turn at least every 10 ms. A timer ticking every
+    // ms meanwhile shows the longest the event loop waited.
+    const doc = await StofDoc.new('fn work(n: int) -> int { let t = 0; for (const i in n) { t += await App.ready(1); for (const j in 1000) { t += 0; } } t }');
+    doc.lib('App', 'ready', (n) => Promise.resolve(n), true);
+    let last = performance.now(), worst = 0, ticks = 0, ticking = true;
+    const tick = () => { const at = performance.now(); worst = Math.max(worst, at - last); last = at; ticks++; if (ticking) setTimeout(tick, 1); };
+    setTimeout(tick, 1);
+    const results = await Promise.all([...Array(50)].map(() => doc.call('work', 10)));
+    ticking = false;
+    worst = Math.max(worst, performance.now() - last);
+    assert(results.every((r) => r === 10), JSON.stringify(results.slice(0, 3)));
+    assert(ticks > 10 && worst < 100, `the event loop waited ${worst.toFixed(0)} ms at most (${ticks} timer ticks)`);
+});
+
 // memory limit
 await check('memory limit: a runaway async call fails, the document still works', async () => {
     const doc = await StofDoc.new(doubling + '\nfn ok() -> int { 42 }');
@@ -168,11 +227,19 @@ const server = http.createServer((req, res) => {
     if (req.url === '/lib14.stof') { res.end(lib14); return; }
     if (req.url === '/redirect') { res.writeHead(302, { location: `http://localhost:${server.address().port}/` }); res.end(); return; }
     if (req.url === '/big') { res.end('x'.repeat(3 * 1024 * 1024)); return; }
+    if (req.url === '/slow') { setTimeout(() => res.end('late'), 50); return; }
     res.end('hi');
 }).listen(0, '127.0.0.1');
 await new Promise((resolve) => server.once('listening', resolve));
 const local = `http://127.0.0.1:${server.address().port}/`;
 const fetchSrc = (url) => `fn f() -> str { try { const res = await Http.fetch('${url}'); return Http.text(res); } catch (e, message) { return \`blocked: \${message}\`; } }`;
+await check('network: a response wakes the call waiting on it', async () => {
+    const doc = await StofDoc.new(`fn f() -> str { Http.text(await Http.fetch('${local}slow')) }`);
+    doc.allowHttp(['127.0.0.1']);
+    await doc.call('f');
+    const start = Date.now();
+    assert(await doc.call('f') === 'late' && Date.now() - start < 150, `woken by its response (${Date.now() - start} ms)`);
+});
 await check('network: any host but the private network', async () => {
     for (const url of [local, 'http://localhost:9/', 'http://169.254.169.254/computeMetadata/v1/', 'http://[::1]:9/', 'http://2130706433:9/', 'http://metadata.google.internal/']) {
         const doc = await StofDoc.new(fetchSrc(url));

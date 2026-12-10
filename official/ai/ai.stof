@@ -802,10 +802,18 @@ Ai: {
     #[static]
     /**
      * An error for `forward`, as the API answers it: `status`, `headers` (`retry-after` when the error has a
-     * `retry_after`, in seconds, Ex. from a hook that knows when the customer can try again), and `body`.
+     * `retry_after`, in seconds, Ex. from a hook that knows when the customer can try again), and `body`. A hook's
+     * refusal is answered as the provider's permission error (403), or as its rate limit error (429, which SDKs retry
+     * after `retry-after`) when the refusal map's `kind` is 'rate_limit'.
      */
     fn forward_error(adapter: obj, error: map) -> map {
-        const (status, text) = adapter.encode_error(error);
+        let answered = error;
+        const reason = error.get('reason');
+        if (error.get('kind') == 'denied' && typeof reason == 'map' && reason.get('kind') == 'rate_limit') {
+            answered = copy(error);
+            answered.insert('kind', 'rate_limit');
+        }
+        const (status, text) = adapter.encode_error(answered);
         const headers = {'content-type': 'application/json'};
         if (error.get('retry_after') != null) headers.insert('retry-after', (error.get('retry_after') as int) as str);
         {'status': status, 'headers': headers, 'body': text}
@@ -1062,24 +1070,33 @@ Ai: {
      * nothing that depends on an object staying around.
      */
     fn plain(value: unknown) -> unknown {
+        // values that hold others go through plain; the rest are plain already (no call for each: it runs per event)
         const type = typeof value;
         if (type == 'obj') {
             const out = map();
             for (const (key, field) in value.fields()) {
-                if (typeof field != 'fn') out.insert(key, <Ai>.plain(field));
+                const kind = typeof field;
+                if (kind == 'obj' || kind == 'map' || kind == 'list' || kind == 'set' || kind == 'tup') out.insert(key, <Ai>.plain(field));
+                else if (kind != 'fn') out.insert(key, field);
             }
             return out;
         }
         if (type == 'map') {
             const out = map();
             for (const (key, item) in value) {
-                if (typeof item != 'fn') out.insert(key, <Ai>.plain(item));
+                const kind = typeof item;
+                if (kind == 'obj' || kind == 'map' || kind == 'list' || kind == 'set' || kind == 'tup') out.insert(key, <Ai>.plain(item));
+                else if (kind != 'fn') out.insert(key, item);
             }
             return out;
         }
         if (type == 'list' || type == 'set' || type == 'tup') {
             const out = [];
-            for (const item in value) out.push_back(<Ai>.plain(item));
+            for (const item in value) {
+                const kind = typeof item;
+                if (kind == 'obj' || kind == 'map' || kind == 'list' || kind == 'set' || kind == 'tup') out.push_back(<Ai>.plain(item));
+                else out.push_back(kind == 'fn' ? null : item);
+            }
             return out;
         }
         if (type == 'fn') return null;
@@ -1334,7 +1351,8 @@ Ai: {
                 return ctx;
             }
             if (refusal != null) {
-                // a reason, or a map with the `message` and when to try again (`retry_after`, seconds)
+                // a reason, or a map with the `message`, when to try again (`retry_after`, seconds), and how `forward`
+                // answers it (`kind`: 'rate_limit' is a 429; otherwise a 403)
                 const detail = typeof refusal == 'map' ? refusal : (typeof refusal == 'obj' ? <Ai>.plain(refusal) : null);
                 const message = typeof refusal == 'str' ? refusal : (detail?.get('message') as str ?? 'a hook refused the call');
                 const error = <Ai>.failure('denied', message);
@@ -1491,7 +1509,8 @@ Ai: {
     async fn absorb(ctx: obj, event: map) -> map {
         const type = event.get('type');
         const acc = ctx.acc;
-        if (type != 'error' && ctx.hooks.get('event').len() > 0) ctx.events += 1; // seen: too late to try again
+        const heard = ctx.hooks.get('event').len() > 0; // event hooks to give it to (most calls have none)
+        if (type != 'error' && heard) ctx.events += 1; // seen: too late to try again
         if (type == 'start') {
             acc.insert('id', event.get('id'));
             acc.insert('model', event.get('model'));
@@ -1515,7 +1534,7 @@ Ai: {
             acc.insert('usage', event.get('usage'));
         } else if (type == 'error') {
             await self.fail(ctx, event.get('error'));
-            await <Ai>.event(ctx, event);
+            if (ctx.hooks.get('event').len() > 0) await <Ai>.event(ctx, event); // (the after hooks may have added one)
             return event;
         } else if (type == 'stop') {
             acc.insert('stop', event.get('stop'));
@@ -1524,7 +1543,7 @@ Ai: {
             event.insert('response', self.respond(ctx));
             await <Ai>.run_hooks(ctx.hooks.get('after'), ctx);
         }
-        await <Ai>.event(ctx, event);
+        if (heard) await <Ai>.event(ctx, event);
         event
     }
 

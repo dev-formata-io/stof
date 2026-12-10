@@ -859,6 +859,12 @@ Limitr policy: {
         assert_eq!(edit(text, &[remove("c")]).unwrap(), "a: 1\n\n// section\n\nb: 2\n");
 
         assert!(edit(POLICY, &[remove("policy.nope")]).is_err());
+
+        // a function with an expression body takes its separator with it (`2,` or `1;`)
+        let text = "fn a() -> int 1;\nfn b() -> int 2,\nfn c() -> int 3\n";
+        assert_eq!(edit(text, &[remove("b")]).unwrap(), "fn a() -> int 1;\nfn c() -> int 3\n");
+        assert_eq!(edit(text, &[remove("a")]).unwrap(), "fn b() -> int 2,\nfn c() -> int 3\n");
+        assert_eq!(edit("x: { fn a() -> int 1, fn b() -> int 2 }", &[remove("x.b")]).unwrap(), "x: { fn a() -> int 1 }");
     }
 
     #[test]

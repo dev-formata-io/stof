@@ -50,3 +50,28 @@ fn get_requests() {
         }
     }
 }
+
+
+#[test]
+/// Reading the body of a response that has none says why: a request that failed carries its error (Ex. the
+/// connection was refused), and the reader's error keeps it.
+fn reading_a_failed_request_says_why() {
+    if (lib('Http')) {
+        const failed = {'error': 'tcp connect error: Connection refused'};
+        using target = new {};
+        for (const read in ['text', 'blob', 'size', 'parse']) {
+            let why = '';
+            try {
+                if (read == 'text') Http.text(failed);
+                else if (read == 'blob') Http.blob(failed);
+                else if (read == 'size') Http.size(failed);
+                else Http.parse(failed, target);
+            } catch (e, message) { why = message; }
+            assert(why.contains('the request failed') && why.contains('Connection refused'), `${read}: ${why}`);
+        }
+        let why = '';
+        try Http.text({'status': 200, 'ok': true});
+        catch (e, message) why = message;
+        assert(why.contains('no body'), why);
+    }
+}

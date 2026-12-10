@@ -52,6 +52,32 @@ Ai ValuesTests: {
     }
 
     #[test]
+    fn plain_keeps_values_as_they_are_in_maps_lists_sets_and_tuples() {
+        const f = (x: int): int => x;
+        using o = new { n: 1 };
+        const plain = <Ai>.plain({'s': 'text', 'i': 2, 'x': 2.5, 'b': true, 'z': null, 'u': 3s, 'f': f, 'o': o,
+            'l': [1, 'a', null, f, o, {'k': f}], 'set': set(1, 2), 't': (1, o)});
+        assert_eq(plain.get('s'), 'text');
+        assert_eq(plain.get('i'), 2);
+        assert_eq(plain.get('x'), 2.5);
+        assert_eq(plain.get('b'), true);
+        assert(plain.contains('z') && plain.get('z') == null, 'a null value is kept');
+        assert_eq(plain.get('u'), 3s, 'units are kept');
+        assert_not(plain.contains('f'), "a map's functions are left out");
+        assert_eq(typeof plain.get('o'), 'map');
+        const list = plain.get('l');
+        assert_eq(list.len(), 6, "a list's functions become null (its order is kept)");
+        assert_eq(list[0], 1);
+        assert_eq(list[1], 'a');
+        assert_eq(list[2], null);
+        assert_eq(list[3], null);
+        assert_eq(list[4].get('n'), 1);
+        assert_not(list[5].contains('k'));
+        assert_eq(plain.get('set').len(), 2);
+        assert_eq(plain.get('t')[1].get('n'), 1);
+    }
+
+    #[test]
     fn json_both_ways() {
         assert_eq(<Ai>.json({'a': [1, 'two', null, true], 'b': {'c': 'q"uote'}}), '{"a":[1,"two",null,true],"b":{"c":"q\\"uote"}}');
         assert_eq(<Ai>.json('text'), '"text"');

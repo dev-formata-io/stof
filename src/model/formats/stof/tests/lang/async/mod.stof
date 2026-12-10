@@ -174,3 +174,18 @@ fn awaiting_twice_is_an_error() {
     const second = async { try { await shared; return 'got it too'; } catch (e) { return e; } };
     assert_eq(await second, 'PromiseLost');
 }
+
+async fn takes(o: obj) -> int { o.n }
+fn passes_inline() -> int { await self.takes(using new { n: 1 }) }
+async fn passes_inline_async() -> int { await self.takes(using new { n: 2 }) }
+
+#[test]
+/// `f(using new {..})` to an async function: the object is dropped when the call ends (its arguments are evaluated in
+/// its own process), like it is for any other call.
+fn an_inline_using_to_an_async_call_is_dropped() {
+    const before = self.children().len();
+    assert_eq(self.passes_inline(), 1);
+    assert_eq(await self.passes_inline_async(), 2);
+    assert_eq(await self.takes(using new { n: 3 }), 3);
+    assert_eq(self.children().len(), before);
+}

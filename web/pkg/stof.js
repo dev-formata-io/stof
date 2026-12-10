@@ -634,6 +634,18 @@ export class Stof {
             throw takeFromExternrefTable0(ret[0]);
         }
     }
+    /**
+     * What an idle task waits on, so the host can sleep until it wakes: `{ ids, wakeIn, ready }`, the IDs of the wake
+     * references it sleeps on (its wake listener is told when one is set), the ms until its soonest wake time (null
+     * without one), and whether one is already awake (step it now).
+     * @param {StofTask} task
+     * @returns {any}
+     */
+    waits(task) {
+        _assertClass(task, StofTask);
+        const ret = wasm.stof_waits(this.__wbg_ptr, task.__wbg_ptr);
+        return ret;
+    }
 }
 if (Symbol.dispose) Stof.prototype[Symbol.dispose] = Stof.prototype.free;
 
@@ -994,6 +1006,15 @@ export function stofVerify(public_key, context, message, signature) {
     const len2 = WASM_VECTOR_LEN;
     const ret = wasm.stofVerify(ptr0, len0, ptr1, len1, message, ptr2, len2);
     return ret !== 0;
+}
+
+/**
+ * Set the function told the ID of each wake reference the engine sets (a host promise settled, a stream got data):
+ * the host wakes the calls waiting on it (see `Stof::waits`). It must not call back into the engine.
+ * @param {Function} listener
+ */
+export function stofWakeListener(listener) {
+    wasm.stofWakeListener(listener);
 }
 function __wbg_get_imports() {
     const import0 = {
@@ -1404,7 +1425,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 11855, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 11856, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_3b9afeaa82ee37f3___convert__closures_____invoke___wasm_bindgen_3b9afeaa82ee37f3___JsValue__core_608f92abc48d28da___result__Result_____wasm_bindgen_3b9afeaa82ee37f3___JsError___true_);
             return ret;
         },

@@ -191,6 +191,12 @@ export class Stof {
      * Unseal an object that `seal` sealed (path, or a type as "<Name>").
      */
     unseal(path: string): void;
+    /**
+     * What an idle task waits on, so the host can sleep until it wakes: `{ ids, wakeIn, ready }`, the IDs of the wake
+     * references it sleeps on (its wake listener is told when one is set), the ms until its soonest wake time (null
+     * without one), and whether one is already awake (step it now).
+     */
+    waits(task: StofTask): any;
 }
 
 /**
@@ -299,6 +305,12 @@ export function stofSign(secret_key: string, context: string, message: any): str
  */
 export function stofVerify(public_key: string, context: string, message: any, signature: string): boolean;
 
+/**
+ * Set the function told the ID of each wake reference the engine sets (a host promise settled, a stream got data):
+ * the host wakes the calls waiting on it (see `Stof::waits`). It must not call back into the engine.
+ */
+export function stofWakeListener(listener: Function): void;
+
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
@@ -316,6 +328,7 @@ export interface InitOutput {
     readonly stofPublicKey: (a: number, b: number) => [number, number, number, number];
     readonly stofSign: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
     readonly stofVerify: (a: number, b: number, c: number, d: number, e: any, f: number, g: number) => number;
+    readonly stofWakeListener: (a: any) => void;
     readonly stof_allowHtmlAttributes: (a: number, b: number, c: number) => [number, number];
     readonly stof_allowHtmlTags: (a: number, b: number, c: number) => [number, number];
     readonly stof_allowHttp: (a: number) => [number, number];
@@ -353,6 +366,7 @@ export interface InitOutput {
     readonly stof_sync_call_source: (a: number, b: number, c: number, d: any, e: any) => [number, number, number];
     readonly stof_sync_run: (a: number, b: any) => [number, number, number, number];
     readonly stof_unseal: (a: number, b: number, c: number) => [number, number];
+    readonly stof_waits: (a: number, b: number) => any;
     readonly stofaws_new: () => number;
     readonly stofaws_next: (a: number) => [number, number, number];
     readonly stofaws_push: (a: number, b: number, c: number) => void;

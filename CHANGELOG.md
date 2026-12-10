@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.14.4
+
+Calls that wait don't poll anymore. In JavaScript and Python, a call waiting on the network, a timer, or a host
+promise sleeps until the engine says what it waits on happened, and goes on at once: 100 concurrent model streams on
+one document in JavaScript went from 111 s to 13-16 s, the event loop still gets a turn at least every 10 ms, and
+Windows no longer waits for its timer tick at each wake. The AI package does about a quarter less work per streamed
+event, and a hook's refusal can be a rate limit (a 429 that SDKs retry on their own). A field and a function can no
+longer share a name in one object, and an inline `using` passed to an async call is dropped when the call ends.
+
+### New
+
+- **A hook's refusal can be a rate limit:** a before hook that refuses with `{message, retry_after, kind: 'rate_limit'}`
+  makes `ai.forward` answer with the provider's rate limit error (a 429 with `retry-after`), which SDKs retry on their
+  own after that wait. Other refusals are still the provider's permission error (a 403), which SDKs leave to the app
+  (Ex. a budget that resets next month). The error is `denied` either way, with the map as its `reason`.
+
+- **A call that only waits sleeps until it wakes, in JavaScript and Python:** waiting on the network, a timer, or a
+  host promise, a call used to check back on a timer (at least 1 ms each time in Node, about 4 ms in a browser, 1 ms
+  in Python), so each wait cost dead time and many waiting calls kept the engine idle. Now the engine tells the host
+  when what a call waits on is set (a response arrived, a promise settled) and when its next wake time is (a sleep,
+  its time limit), and the call sleeps until then: nothing polls, and it goes on as soon as it can. A stop
+  (`doc.exit`) wakes it too. Calls that wait a lot at once get much faster (in JavaScript, 100 concurrent model
+  streams on one document went from 111 s to 13-16 s; in Python, 100 threads of fetches from 0.71 s to 0.46 s), and a
+  `sleep` is as long as it says.
+- **JavaScript: the engine goes straight to the next call, and the event loop still gets its turns:** a handoff
+  waited a timer tick (at least 1 ms, and on Windows the system's ~15.6 ms tick), which added up under contention. Now
+  the next call takes the engine at once, and if the event loop hasn't had a turn for 10 ms, it gets one first, so
+  I/O and timers are never held off for long. A busy call still yields every 20 ms (with `setImmediate` in Node and
+  Bun, a timer elsewhere), but not right after it slept. With Windows' timer resolution, 100 calls of five 20 ms
+  waits went from 18 s on 0.14.3 to under 0.2 s.
+- **Python: a call runs without the GIL from start to end,** taking the document back after a wait without
+  returning to Python in between.
+- **The AI package does less for each event of a stream:** `plain` copies plain values as they are instead of a call
+  for each, and an event isn't given to event hooks a call doesn't have (about a quarter less time per event).
+
+### Fixes
+
+- **A field and a function can't share a name in one object:** the later one silently took the name (a field beside a
+  function of the same name left `fields()`, and `self.name` found the function). Either order is now a parse error.
+  A function replacing a function, or a field a field, is still fine.
+- **Removing or replacing a function with an expression body takes its separator too:** `fn b() -> int 2,` left
+  its `,` behind (and the text no longer parsed), and an inline one left no space before the `}` after it.
+- **Reading the body of a request that failed says why:** `Http.text`, `Http.blob`, `Http.size`, and `Http.parse` on
+  a response with no body (a failed request's map has only its `error`, Ex. the connection was refused) failed with
+  "must have a 'bytes' key-value blob body". The error now carries the request's own error.
+- **`f(using new { .. })` to an async function drops the object:** an async call evaluates its arguments in its own
+  process, where the object was owned by a scope that never ended. The arguments now have a scope of their own there,
+  dropped when the call ends.
+
 ## 0.14.3
 
 Calls on one document share it well. A Python call lets go of its document while it waits on the network or a timer,

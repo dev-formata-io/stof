@@ -14,12 +14,12 @@
 // limitations under the License.
 //
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use web_time::{SystemTime, UNIX_EPOCH};
 use colored::Colorize;
 use imbl::Vector;
 use rustc_hash::{FxHashMap, FxHashSet};
-use crate::{model::{DataRef, Field, Func, Graph, NodeRef, Profile, SId}, runtime::{instruction::Instruction, instructions::{call::FuncCall, Base}, proc::{ProcRes, Process}, Error, Val, Waker}};
+use crate::{model::{DataRef, Field, Func, Graph, NodeRef, Profile, SId}, runtime::{instruction::Instruction, instructions::{call::FuncCall, Base}, proc::{ProcRes, Process}, Error, Val, Waker, wake_id}};
 
 #[cfg(feature = "tokio")]
 use parking_lot::RwLock;
@@ -62,6 +62,18 @@ impl CallToken {
         self.stopped.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
+
+/// What a runtime's sleeping processes wait on (`Runtime::waits`), for a host that sleeps until one of them wakes.
+#[derive(Debug, Default, Clone)]
+pub struct Waits {
+    /// The IDs of the wake references they sleep on (`wake_id`): `wake` tells the host's hook (`set_wake_hook`).
+    pub ids: Vec<usize>,
+    /// How long until the soonest wake time (Ex. a `sleep`, or a process's time limit), or None without one.
+    pub wake_in: Option<Duration>,
+    /// Whether one is already awake: step again now.
+    pub ready: bool,
+}
+
 
 /// Runtime.
 pub struct Runtime {
@@ -149,6 +161,29 @@ impl Default for Runtime {
     }
 }
 impl Runtime {
+    /// What this runtime's sleeping processes wait on (see `Waits`).
+    pub fn waits(&self) -> Waits {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let mut waits = Waits::default();
+        for waker in &self.wakers {
+            if waker.woken(&now) { waits.ready = true; }
+            if let Some(at) = &waker.at {
+                let left = at.saturating_sub(now);
+                if waits.wake_in.is_none_or(|soonest| left < soonest) { waits.wake_in = Some(left); }
+            } else {
+                waits.ids.push(wake_id(&waker.with));
+            }
+        }
+        // a time limit ends a process that sleeps or waits past it, at a step: one is due then
+        for proc in self.sleeping.values().chain(self.waiting.values()) {
+            if let (Some(max), Some(start)) = (&proc.env.max_execution_time, &proc.env.start_time) {
+                let left = max.saturating_sub(start.elapsed());
+                if waits.wake_in.is_none_or(|soonest| left < soonest) { waits.wake_in = Some(left); }
+            }
+        }
+        waits
+    }
+
     /// A call that returned (its process is done, and it wasn't stopped) leaves the streams it opened open, for
     /// later calls to read (Ex. `ai.forward`, then `ai.forward_next`). Those of a call that failed or was stopped
     /// close with it.
@@ -1672,6 +1707,12 @@ impl HostTask {
     /// go of the document until one wakes.
     pub fn idle(&self) -> bool {
         self.runtime.running.is_empty() && !self.runtime.sleeping.is_empty()
+    }
+
+    /// What an idle call waits on (see `Waits`): the host sleeps until one of its wake references is set (its wake
+    /// hook is told), its wake time comes, or the call is stopped, then steps it again.
+    pub fn waits(&self) -> Waits {
+        self.runtime.waits()
     }
 
     /// End the call with this error (Ex. the host's call gate failed).

@@ -136,6 +136,48 @@ def calls_while_one_waits():
     finally:
         server.shutdown()
 
+def waits_wake_on_events():
+    # a call that's only waiting sleeps until what it waits on happens, then goes on at once: a response (the
+    # network's thread sets it), its wake time (a sleep, its time limit), or a stop. Each bound is well under the
+    # host's safety net (250 ms), so a wait that nothing woke fails here instead of finishing late.
+    import http.server, threading
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(0.05); self.send_response(200); self.end_headers(); self.wfile.write(b'hi')
+        def log_message(self, *args): pass
+    class Server(http.server.ThreadingHTTPServer):
+        request_queue_size = 256
+        daemon_threads = True
+    server = Server(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        doc = Doc(); doc.allow_http_hosts(['127.0.0.1']); doc.quiet()
+        doc.parse('fn fetch() -> str { Http.text(await Http.fetch("http://127.0.0.1:%d/", timeout = 5s)) }\n'
+            'fn nap() -> int { sleep(30ms); 1 }\nfn long() -> int { sleep(10s); 1 }' % server.server_address[1])
+        doc.call('fetch') # warm (connections, the runtime)
+        start = time.time(); assert doc.call('fetch') == 'hi'
+        assert time.time() - start < 0.15, ('a response wakes it', time.time() - start)
+        start = time.time(); assert doc.call('nap') == 1
+        assert 0.03 <= time.time() - start < 0.12, ('its wake time wakes it', time.time() - start)
+        start = time.time()
+        try: doc.call('long', timeout=0.05); raise AssertionError('its time limit should end it')
+        except ValueError: pass
+        assert time.time() - start < 0.15, ('its time limit wakes it', time.time() - start)
+        results = []
+        waiting = threading.Thread(target=lambda: results.append(doc.call('long', id='nap'))); waiting.start()
+        time.sleep(0.05)
+        start = time.time(); assert doc.exit('nap'); waiting.join(5)
+        assert not waiting.is_alive() and time.time() - start < 0.1, ('a stop wakes it', time.time() - start)
+        assert results == [None], results
+        # many calls waiting at once on one document: each goes on when its own response comes
+        start = time.time()
+        threads = [threading.Thread(target=lambda: [doc.call('fetch') for _ in range(5)]) for _ in range(40)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join()
+        assert time.time() - start < 1.5, ('40 calls of 5 requests (50 ms each)', time.time() - start)
+    finally:
+        server.shutdown()
+
 def gil_released():
     # other Python threads run while a call does
     import threading
@@ -754,7 +796,7 @@ def cloned():
     del doc; gc.collect()
     assert twin.call('one') == 1, 'still works once the original is gone'
 
-for name, fn in [('empty document', empty_document), ('calls', calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('calls while one waits', calls_while_one_waits), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('values', values), ('memory limit', memory_limit),
+for name, fn in [('empty document', empty_document), ('calls', calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('calls while one waits', calls_while_one_waits), ('waits wake on events', waits_wake_on_events), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('values', values), ('memory limit', memory_limit),
                  ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login), ('AI package', ai_package), ('forwarded stream', forwarded_stream), ('collected', collected), ('cloned', cloned)]:
     check(name, fn)
 print(f'{failed} failed' if failed else 'all ok')

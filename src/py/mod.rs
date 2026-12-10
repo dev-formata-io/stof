@@ -16,12 +16,13 @@
 
 pub mod value;
 pub mod func;
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::ops::{Deref, DerefMut};
 use pyo3::{PyTraverseError, PyVisit, exceptions::{PyRuntimeError, PyValueError}, prelude::*, types::PyDict};
 use rustc_hash::{FxHashMap, FxHashSet};
-use crate::{model::{Graph, Profile}, py::{func::{PyFuncs, set_py_lib_func}, value::{py_any_to_val, val_to_py}}, runtime::{HostTask, CallToken, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
+use crate::{model::{Graph, Profile}, py::{func::{PyFuncs, set_py_lib_func}, value::{py_any_to_val, val_to_py}}, runtime::{HostTask, CallToken, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv, set_wake_hook}};
 
 
 #[pyclass(frozen)]
@@ -69,7 +70,79 @@ struct DocInner {
 impl Doc {
     /// A document for this graph.
     fn with_graph(graph: Graph) -> Self {
+        set_wake_hook(Some(wake_waiters)); // a call that only waits sleeps until what it waits on is set (see drive)
         Self { inner: Mutex::new(DocInner { graph }), owner: AtomicU64::new(0), waiting: AtomicU64::new(0), calls: Default::default(), ai_host: Mutex::new(None), py_funcs: Default::default() }
+    }
+}
+
+
+/// A call that only waits (see Doc::drive): set and notified when something it waits on is set, or it's stopped.
+#[derive(Default)]
+struct WaitSignal {
+    woken: Mutex<bool>,
+    ready: Condvar,
+}
+impl WaitSignal {
+    fn wake(&self) {
+        if let Ok(mut woken) = self.woken.lock() { *woken = true; }
+        self.ready.notify_all();
+    }
+}
+
+/// Every waiting call is also under this key (no wake reference has it), so a stop wakes calls that wait on a time.
+const ANY: usize = 0;
+
+/// The calls waiting on each wake reference (by `wake_id`), across documents and threads.
+static WAITERS: Mutex<Option<FxHashMap<usize, Vec<Arc<WaitSignal>>>>> = Mutex::new(None);
+
+/// The engine's wake hook: a wake reference was set (from any thread), so the calls waiting on it go on.
+fn wake_waiters(id: usize) {
+    let signals = match WAITERS.lock() {
+        Ok(mut waiters) => waiters.as_mut().and_then(|waiters| waiters.remove(&id)),
+        Err(_) => None,
+    };
+    for signal in signals.unwrap_or_default() { signal.wake(); }
+}
+
+/// Wake every waiting call (Ex. one was stopped: it checks at its next step).
+fn wake_all_waiters() {
+    let all: Vec<Arc<WaitSignal>> = match WAITERS.lock() {
+        Ok(mut waiters) => waiters.as_mut().map(|waiters| waiters.drain().flat_map(|(_, signals)| signals).collect()).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    for signal in all { signal.wake(); }
+}
+
+/// The longest an idle call sleeps before it checks again, whatever it waits on: a safety net, never the usual way it
+/// wakes (that's its wake hook, its wake time, or a stop).
+const WAIT_BACKSTOP: Duration = Duration::from_millis(250);
+
+/// Sleep until something `task` waits on is set (its wake hook), its soonest wake time comes, or it's stopped.
+fn wait_for(task: &mut HostTask) {
+    let waits = task.waits();
+    if waits.ready { return; }
+    let signal = Arc::new(WaitSignal::default());
+    if let Ok(mut waiters) = WAITERS.lock() {
+        let waiters = waiters.get_or_insert_with(FxHashMap::default);
+        for id in waits.ids.iter().chain(std::iter::once(&ANY)) { waiters.entry(*id).or_default().push(signal.clone()); }
+    }
+    // set before it was registered (Ex. by a network thread just now): nothing would tell it, so go on now
+    let ready = task.waits().ready;
+    if !ready {
+        let limit = waits.wake_in.map_or(WAIT_BACKSTOP, |wake_in| wake_in.min(WAIT_BACKSTOP));
+        if let Ok(woken) = signal.woken.lock() {
+            let _ = signal.ready.wait_timeout_while(woken, limit, |woken| !*woken);
+        }
+    }
+    if let Ok(mut waiters) = WAITERS.lock() {
+        if let Some(waiters) = waiters.as_mut() {
+            for id in waits.ids.iter().chain(std::iter::once(&ANY)) {
+                if let Some(signals) = waiters.get_mut(id) {
+                    signals.retain(|other| !Arc::ptr_eq(other, &signal));
+                    if signals.is_empty() { waiters.remove(id); }
+                }
+            }
+        }
     }
 }
 
@@ -94,6 +167,16 @@ impl Deref for DocGuard<'_> {
 impl DerefMut for DocGuard<'_> {
     fn deref_mut(&mut self) -> &mut DocInner { &mut self.guard }
 }
+impl<'a> DocGuard<'a> {
+    /// This guard, to carry through py.detach (see Detached).
+    fn detached(self) -> Detached<'a> { Detached(self) }
+}
+
+/// A document guard carried into or out of py.detach: detach runs its closure on this thread, so the guard (and the
+/// mutex it holds) never leaves the thread that took it.
+struct Detached<'a>(DocGuard<'a>);
+unsafe impl Send for Detached<'_> {}
+
 impl Drop for DocGuard<'_> {
     fn drop(&mut self) {
         self.owner.store(0, Ordering::Release);
@@ -130,29 +213,45 @@ impl Doc {
     /// Run a call (`HostTask`) to its end, without the GIL, letting go of the document while it only waits (Ex. on the
     /// network or a timer): other threads' calls on the document run meanwhile. Between waits it keeps the document, so
     /// what a call does between them is whole (a busy call isn't cut in, Ex. in the middle of `self.count += 1`).
-    fn drive<'a>(&'a self, py: Python<'_>, mut doc: DocGuard<'a>, task: &mut HostTask) -> PyResult<DocGuard<'a>> {
-        loop {
-            let graph = &mut doc.graph;
-            let more = py.detach(|| {
-                loop {
-                    if task.step(graph) == 0 { return false; }
-                    if task.idle() { return true; }
-                }
-            });
-            if !more { return Ok(doc); }
-            drop(doc);
-            py.detach(|| {
+    fn drive<'a>(&'a self, py: Python<'_>, doc: DocGuard<'a>, task: &mut HostTask) -> PyResult<DocGuard<'a>> {
+        // the whole call runs without the GIL: stepping, letting go of the document, waiting, and taking it back
+        let doc = doc.detached();
+        let held = py.detach(move || {
+            let carried = doc; // the whole wrapper moves in (a closure would capture only its field)
+            let mut doc = carried.0;
+            loop {
+                let graph = &mut doc.graph;
+                let more = loop {
+                    if task.step(graph) == 0 { break false; }
+                    if task.idle() { break true; }
+                };
+                if !more { return doc.detached(); }
+                drop(doc);
                 // another thread waiting gets its turn: wait for it to take the document (bounded, in case it gave up)
                 let start = std::time::Instant::now();
                 while self.waiting.load(Ordering::Acquire) > 0 && self.owner.load(Ordering::Acquire) == 0
                     && start.elapsed() < std::time::Duration::from_millis(50) {
                     std::thread::sleep(std::time::Duration::from_micros(50));
                 }
-                // then check again soon (a woken process runs at its next step)
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            });
-            doc = self.lock(py)?;
-        }
+                // then sleep until what it waits on is set, its wake time comes, or it's stopped, and take it back
+                wait_for(task);
+                doc = self.lock_detached();
+            }
+        });
+        Ok(held.0)
+    }
+
+    /// Take the document without the GIL (inside py.detach), waiting for the call that has it.
+    fn lock_detached(&self) -> DocGuard<'_> {
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let guard = self.inner.lock().unwrap_or_else(|poisoned| {
+            // a panic during an earlier call: the document is still usable (as before the lock)
+            self.inner.clear_poison();
+            poisoned.into_inner()
+        });
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        self.owner.store(thread_number(), Ordering::Release);
+        DocGuard { guard, owner: &self.owner }
     }
 
     /// Lock the document for a method. Another thread's call is waited for without the GIL (so the running call can
@@ -162,26 +261,12 @@ impl Doc {
         if self.owner.load(Ordering::Acquire) == me {
             return Err(PyRuntimeError::new_err("Already borrowed: this document is running a call on this thread (a library function can't call back into the document that called it)"));
         }
-        let mut counted = false;
-        loop {
-            match self.inner.try_lock() {
-                Ok(guard) => {
-                    self.owner.store(me, Ordering::Release);
-                    if counted { self.waiting.fetch_sub(1, Ordering::AcqRel); }
-                    return Ok(DocGuard { guard, owner: &self.owner });
-                },
-                Err(TryLockError::Poisoned(poisoned)) => {
-                    // a panic during an earlier call: the document is still usable (as before the lock)
-                    self.inner.clear_poison();
-                    drop(poisoned);
-                },
-                Err(TryLockError::WouldBlock) => {
-                    // wait for the running call without the GIL, then try again
-                    if !counted { counted = true; self.waiting.fetch_add(1, Ordering::AcqRel); }
-                    py.detach(|| { drop(self.inner.lock()); });
-                },
-            }
+        if let Ok(guard) = self.inner.try_lock() {
+            self.owner.store(me, Ordering::Release);
+            return Ok(DocGuard { guard, owner: &self.owner });
         }
+        // wait for the running call without the GIL (it may take the GIL for a library function)
+        Ok(py.detach(|| self.lock_detached().detached()).0)
     }
 }
 
@@ -521,7 +606,9 @@ impl Doc {
     /// Doesn't wait for the document's lock, so it works while that call holds it.
     pub fn exit(&self, id: &str) -> PyResult<bool> {
         let calls = self.calls.lock().map_err(|_| PyRuntimeError::new_err("the document's calls are unavailable"))?;
-        Ok(calls.get(id).is_some_and(|token| { token.stop(); true }))
+        let stopped = calls.get(id).is_some_and(|token| { token.stop(); true });
+        if stopped { wake_all_waiters(); } // it may be asleep, waiting: it ends at its next step
+        Ok(stopped)
     }
 
     /// Remove a key given with secret: requests that use it fail from now on. Returns whether there was one.

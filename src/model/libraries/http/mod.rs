@@ -1076,6 +1076,15 @@ fn too_large(max: usize) -> String {
     format!("the response is larger than {max} bytes (Http.fetch's max, by default the call's memory limit)")
 }
 
+/// The error for reading the body of a response that has none: the request's own error when it failed (Ex. the
+/// connection was refused), so the reason isn't lost.
+fn no_body(response: &imbl::OrdMap<Item, Item>, reader: &str) -> Error {
+    match response.get(&Item::new(Val::Str("error".into()))) {
+        Some(error) => Error::HttpSendError(format!("{reader}: the request failed, so there's no body: {}", error.read().to_string())),
+        None => Error::HttpSendError(format!("{reader}: the response has no body ('bytes'): Ex. a streamed response, read with Http::next")),
+    }
+}
+
 #[cfg(feature = "http")]
 /// Put an error into a request's results map.
 fn error_result(results: &crate::runtime::ValRef<Val>, error: String) {
@@ -1607,7 +1616,7 @@ impl Instruction for HttpIns {
                                     }
                                 }
                             } else {
-                                return Err(Error::HttpSendError(format!("parse response map must have a 'bytes' key-value blob body")));
+                                return Err(no_body(response, "Http.parse"));
                             }
                         },
                         _ => {
@@ -1636,7 +1645,7 @@ impl Instruction for HttpIns {
                                     }
                                 }
                             } else {
-                                return Err(Error::HttpSendError(format!("text body must have a 'bytes' key-value blob body")));
+                                return Err(no_body(response, "Http.text"));
                             }
                         },
                         _ => {
@@ -1661,7 +1670,7 @@ impl Instruction for HttpIns {
                                     }
                                 }
                             } else {
-                                return Err(Error::HttpSendError(format!("blob body size must have a 'bytes' key-value blob body")));
+                                return Err(no_body(response, "Http.size"));
                             }
                         },
                         _ => {
@@ -1686,7 +1695,7 @@ impl Instruction for HttpIns {
                                     }
                                 }
                             } else {
-                                return Err(Error::HttpSendError(format!("blob body must have a 'bytes' key-value blob body")));
+                                return Err(no_body(response, "Http.blob"));
                             }
                         },
                         _ => {

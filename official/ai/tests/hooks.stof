@@ -337,9 +337,37 @@ Ai HooksTests: {
         assert(answer.get('body').contains('slow down'), answer.get('body'));
     }
 
+    #[test]
+    /// A refusal can be answered as a rate limit: `kind: 'rate_limit'` makes `forward` answer with the provider's 429
+    /// (which SDKs retry after `retry-after`), and the error is still a refusal (`denied`) for everything else.
+    async fn a_refusal_can_be_a_rate_limit() {
+        const refuse = self.too_fast;
+        self.provider('limiting', {'adapter': 'mock', 'script': []});
+        using request = new { model: 'limiting/m', messages: [] };
+        let error = null;
+        try { await self.chat(request, refuse); } catch (e: map) { error = e; }
+        assert_eq(error.get('kind'), 'denied');
+        assert_eq(error.get('reason').get('kind'), 'rate_limit');
+        for (const format in ['anthropic', 'openai', 'openai_chat', 'gemini']) {
+            const body = format == 'gemini'
+                ? {'contents': [{'role': 'user', 'parts': [{'text': 'Hi'}]}]}
+                : {'model': 'm', 'max_tokens': 10, 'messages': [{'role': 'user', 'content': 'Hi'}], 'input': 'Hi'};
+            const answer = await self.forward(format, body, refuse, 'limiting', {'model': 'm'});
+            assert_eq(answer.get('status'), 429, format);
+            assert_eq(answer.get('headers').get('retry-after'), '5', format);
+            assert(answer.get('body').contains('too fast'), `${format}: ${answer.get('body')}`);
+        }
+    }
+
     /// A hook that refuses every call with a map.
     slow_down: {
         #[ai-before]
         fn wait(ctx: obj) -> unknown { {'message': 'slow down', 'retry_after': 30} }
+    }
+
+    /// A hook that refuses every call as a rate limit.
+    too_fast: {
+        #[ai-before]
+        fn wait(ctx: obj) -> unknown { {'message': 'too fast', 'retry_after': 5, 'kind': 'rate_limit'} }
     }
 }

@@ -18,7 +18,7 @@
 // providers (aiProvider) in ai.ts, and logging in to MCP servers (mcpLogin) in mcp.ts.
 
 // @deno-types="./pkg/stof.d.ts"
-import init, { Stof, StofFunc, StofTask, stofOutline, stofEdit, stofSign, stofVerify, stofPublicKey, stofGenerateKey } from './pkg/stof.js';
+import init, { Stof, StofFunc, StofTask, stofOutline, stofEdit, stofSign, stofVerify, stofPublicKey, stofGenerateKey, stofWakeListener } from './pkg/stof.js';
 import { type HostKey, type HostNetwork, HostStreams, KEY_NAME, stofFetch, stofNext, stofStream, streamId } from './http.js';
 import { AiHost, type AiProvider } from './ai.js';
 import { mcpLogin, mcpRefresh, type McpLoginOptions, type McpTokens } from './mcp.js';
@@ -165,7 +165,11 @@ class WasmMutex {
     release(): void {
         if (this.waiters.length > 0) {
             const next = this.waiters.shift()!;
-            setTimeout(next, 0); // Resolve on next so frame completes
+            // straight to the next call (its promise continues once this frame completes), unless the event loop
+            // hasn't had a turn for EVENT_LOOP_TURN ms: then after one, so I/O and timers aren't held off
+            watchTurns();
+            if (now() - turnStarted < EVENT_LOOP_TURN) next();
+            else yieldToEventLoop().then(next);
         } else {
             this.locked = false;
         }
@@ -244,10 +248,93 @@ function guardStof(stof: Stof, doc: { crashed: string | null, disposed: boolean 
     });
 }
 
-/** Yield to the event loop's macrotask queue, so host promises and timers run. */
+/** What an idle task waits on (Stof.waits): its wake references' IDs, ms until its wake time (or null), and ready. */
+interface TaskWaits { ids: number[]; wakeIn: number | null; ready: boolean }
+
+/** Calls asleep on each wake reference (by its ID), and every asleep call (a stop wakes them all). */
+const sleepers = new Map<number, Set<() => void>>();
+const allSleepers = new Set<() => void>();
+
+/** The engine's wake listener (stofWakeListener): a wake reference was set, so the calls asleep on it go on. */
+function wakeSleepers(id: number): void {
+    const asleep = sleepers.get(id);
+    if (!asleep) return;
+    sleepers.delete(id);
+    for (const wake of asleep) wake();
+}
+
+/** Wake every asleep call (Ex. one was stopped: it ends at its next step). */
+function wakeAllSleepers(): void {
+    for (const wake of [...allSleepers]) wake();
+}
+
+/** The longest an idle call sleeps before it checks again: a safety net, never how it usually wakes. */
+const WAIT_BACKSTOP_MS = 250;
+
+/**
+ * Sleep until something an idle task waits on happens: one of its wake references is set (the engine's wake
+ * listener), its wake time comes (Ex. a sleep, or its time limit), or a stop wakes every call. Nothing polls in the
+ * meantime: the event loop is the host's to run (fetches, timers, other calls). One already set yields and goes on.
+ */
+function sleepUntilWoken(waits: TaskWaits): Promise<void> {
+    if (waits.ready) return yieldToEventLoop();
+    return new Promise<void>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const wake = () => {
+            if (!allSleepers.delete(wake)) return; // woken already
+            clearTimeout(timer);
+            for (const id of waits.ids) {
+                const asleep = sleepers.get(id);
+                if (asleep?.delete(wake) && asleep.size === 0) sleepers.delete(id);
+            }
+            resolve();
+        };
+        allSleepers.add(wake);
+        for (const id of waits.ids) {
+            let asleep = sleepers.get(id);
+            if (!asleep) sleepers.set(id, asleep = new Set());
+            asleep.add(wake);
+        }
+        const limit = waits.wakeIn == null ? WAIT_BACKSTOP_MS : Math.min(waits.wakeIn, WAIT_BACKSTOP_MS);
+        timer = setTimeout(wake, Math.max(0, Math.ceil(limit)));
+    });
+}
+
+/** The most the engine runs (across calls and documents) before the event loop gets a turn, in ms. */
+const EVENT_LOOP_TURN = 10;
+
+/** When the event loop last had a turn, as far as the engine knows (see watchTurns). */
+let turnStarted = 0;
+/** Whether a macrotask is waiting to tell the engine the event loop had a turn. */
+let turnWatched = false;
+const now = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+
+/**
+ * Count from now until the event loop's next turn, if nothing is counting yet: a macrotask that runs on its next turn
+ * says it had one. Handoffs between calls are promises, which run before it: while it hasn't run, the loop is held.
+ */
+function watchTurns(): void {
+    if (turnWatched) return;
+    turnWatched = true;
+    turnStarted = now();
+    const turned = () => { turnWatched = false; turnStarted = now(); };
+    // @ts-ignore - setImmediate is Node's (and Bun's), not every host's
+    if (typeof setImmediate === 'function') setImmediate(turned);
+    else if (typeof setTimeout === 'function') setTimeout(turned, 0);
+}
+
+/**
+ * Yield to the event loop's macrotask queue, so host promises, I/O, and timers run. With setImmediate (Node, Bun), a
+ * macrotask after the loop's I/O and due timers, without a timer's wait (on Windows a timer waits for the system's
+ * ~15.6 ms tick); otherwise a timer.
+ */
 function yieldToEventLoop(): Promise<void> {
+    // @ts-ignore - setImmediate is Node's (and Bun's), not every host's
+    const resume = (resolve: () => void) => () => { turnStarted = now(); resolve(); };
+    // @ts-ignore - setImmediate is Node's (and Bun's), not every host's
+    if (typeof setImmediate === 'function') return new Promise((resolve) => setImmediate(resume(resolve)));
     if (typeof setTimeout !== 'function') return Promise.resolve();
-    return new Promise((resolve) => setTimeout(resolve, 0));
+    return new Promise((resolve) => setTimeout(resume(resolve), 0));
 }
 
 
@@ -325,7 +412,7 @@ export interface StofProcOptions {
  * Stof document.
  */
 export class StofDoc {
-    static readonly VERSION = '0.14.3';
+    static readonly VERSION = '0.14.4';
     private static initialized?: Promise<unknown>;
     /** The engine's WebAssembly memory, once initialized (crashedError looks at how full it is). */
     private static memory?: WebAssembly.Memory;
@@ -375,7 +462,11 @@ export class StofDoc {
             return StofDoc.initialized;
         }
         const loading = data ? init({ module_or_path: data }) : init();
-        StofDoc.initialized = loading.then((wasm) => { StofDoc.memory = wasm.memory; return wasm; });
+        StofDoc.initialized = loading.then((wasm) => {
+            StofDoc.memory = wasm.memory;
+            stofWakeListener(wakeSleepers); // calls that only wait sleep until what they wait on is set (see drive)
+            return wasm;
+        });
         return StofDoc.initialized;
     }
 
@@ -413,10 +504,11 @@ export class StofDoc {
 
     /**
      * Run a task to the end, one step at a time. Each step holds the engine's gate (one document runs in the engine at
-     * a time), and every 20 ms a step yields to the event loop so host promises and timers run. The call also holds
-     * this document's gate, except while it only waits (Ex. on the network, a timer, or a host promise): other calls
-     * on the document run then, and nothing cuts into what a call does between waits (Ex. the middle of
-     * `self.count += 1`). A library function can call back into this document with the async methods
+     * a time), and a busy call yields to the event loop every 20 ms so host promises and timers run. The call also
+     * holds this document's gate, except while it only waits (Ex. on the network, a timer, or a host promise): other
+     * calls on the document run then, and nothing cuts into what a call does between waits (Ex. the middle of
+     * `self.count += 1`). A call that only waits sleeps until what it waits on happens (sleepUntilWoken): nothing
+     * polls, and it goes on as soon as it can. A library function can call back into this document with the async methods
      * (await doc.call(..)): its call runs while this one waits for the function's promise.
      * Each step is a synchronous call into the engine, so a trap fails this call (guardStof) instead of escaping.
      * A call that returns leaves the streams it opened open for later calls (Ex. ai.forward, then ai.forward_next
@@ -426,6 +518,7 @@ export class StofDoc {
         const owner = ++StofDoc.callCount;
         let returned = false;
         let holding = false; // this document's gate
+        let rested = false; // it just slept: it gave the event loop its turn already
         try {
             for (;;) {
                 try {
@@ -437,22 +530,29 @@ export class StofDoc {
                 }
                 let status: number;
                 let idle = false;
+                let waits: TaskWaits | null = null;
                 try {
                     this.activeCall = owner;
                     status = this.stof.step(task);
                     if (status !== 0) idle = this.stof.idle(task);
+                    if (idle) waits = this.stof.waits(task) as TaskWaits;
                 } finally {
                     this.activeCall = null;
                     StofDoc.wasmMutex.release();
                 }
                 if (status === 0) break;
                 if (idle) {
-                    // only waiting: the document's other calls get a turn, and this one checks again after
+                    // only waiting: the document's other calls get a turn, and this one sleeps until it wakes
                     holding = false;
                     this.callGate.release();
-                    await yieldToEventLoop();
-                } else if (status === 2) {
-                    await yieldToEventLoop();
+                    await sleepUntilWoken(waits!);
+                    rested = true;
+                } else if (status === 2 && !rested) {
+                    await yieldToEventLoop(); // busy for 20 ms: host promises and timers run
+                } else {
+                    // its first step after sleeping says to yield (its 20 ms count started before it slept): it
+                    // already did, and the count starts over now
+                    rested = false;
                 }
             }
             const result = finish(task);
@@ -918,6 +1018,7 @@ export class StofDoc {
         if (!this.pendingCalls.has(id)) return false;
         this.pendingCalls.set(id, true); // stopped (not started yet: stopped as it starts)
         this.stof.exit(id);
+        wakeAllSleepers(); // it may be asleep, waiting: it ends at its next step
         return true;
     }
 

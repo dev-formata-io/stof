@@ -88,8 +88,10 @@ pub fn parse_function<'a>(input: &'a str, context: &mut ParseContext) -> IResult
     } else {
         function_body(input).map_err(err_fail)?
     };
-    let value_end = input;
+    // where its text ends (an expression body's parse takes the whitespace after it)
+    let value_end = &fn_start[fn_start[..fn_start.len() - input.len()].trim_end().len()..];
     let (input, _) = opt(preceded(multispace0, alt((char(';'), char(','))))).parse(input)?; // like a field's value
+    let outer_end = input; // with its separator, like a field's (editing a definition takes it too)
     let mut var_names = take_declared_names();
     var_names.extend(params.iter().map(|param| param.name.as_ref().to_string()));
     let referenced = take_referenced_names();
@@ -128,6 +130,10 @@ pub fn parse_function<'a>(input: &'a str, context: &mut ParseContext) -> IResult
 
     // Instert the new function in the current parse context
     //println!("({name}){{{func:?}}}");
+    // A function can't take a field's name (Ex. `fn catalog()` beside a field `catalog`)
+    if context.name_taken(name) == Some("field") {
+        return Err(nom::Err::Failure(StofParseError::from(format!("fn {name} has the name of a field in the same object: a field and a function can't share a name"))));
+    }
     let self_ptr = context.self_ptr();
     let Some(func_ref) = context.graph.insert_stof_data(&self_ptr, name, Box::new(func), None) else {
         let why = context.graph.take_seal_violation().map(|why| format!("sealed: {why}")).unwrap_or_else(|| "the object it belongs to no longer exists".into());
@@ -137,7 +143,7 @@ pub fn parse_function<'a>(input: &'a str, context: &mut ParseContext) -> IResult
     // Record the definition (editor tooling only)
     if context.info.is_some() {
         if let Some(start) = source::locate(name_pos) {
-            let span = match (source::offset(outer_start), source::offset(name_pos), source::offset(fn_start), source::offset(value_end), source::offset(value_end)) {
+            let span = match (source::offset(outer_start), source::offset(name_pos), source::offset(fn_start), source::offset(value_end), source::offset(outer_end)) {
                 (Some(outer_start), Some(name_start), Some(value_start), Some(value_end), Some(outer_end)) => Some(DefSpan { outer_start, name_start, name_end: name_start + name.len(), value_start, value_end, outer_end }),
                 _ => None,
             };

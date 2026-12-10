@@ -726,7 +726,7 @@ functions are collected once per call (once per run for an agent).
 
 | Hook | Signature | Runs | Can |
 |---|---|---|---|
-| `#[ai-before]` | `fn (ctx: obj) -> unknown` | before each model call | change `ctx.request` (`model`, `max_tokens`, `tools`, `messages`, ...); return anything but null to refuse the call: a reason, or a map with its `message` and `retry_after` (seconds) |
+| `#[ai-before]` | `fn (ctx: obj) -> unknown` | before each model call | change `ctx.request` (`model`, `max_tokens`, `tools`, `messages`, ...); return anything but null to refuse the call: a reason, or a map with its `message`, `retry_after` (seconds), and `kind` (`'rate_limit'` for a rate limit) |
 | `#[ai-after]` | `fn (ctx: obj)` | after a call finished | read `ctx.response` and its `usage`; change the response |
 | `#[ai-error]` | `fn (ctx: obj)` | when a call fails, is refused, or is closed | read `ctx.error`; release what a before hook held |
 | `#[ai-event]` | `fn (ctx: obj, event: map)` | for each event (the call streams when these exist) | forward events to a host or a UI; set `ctx.run.cancel` |
@@ -845,7 +845,9 @@ for chunk in doc.iterate('ai.forward_next', [answer['stream']], close='ai.forwar
 ```
 
 Results carry `headers` for the answer (its `content-type`, and `retry-after` when an error has a `retry_after`, in
-seconds, Ex. a hook's refusal that knows when the customer can try again). `ai.forward_count(format, body, ...)`
+seconds, Ex. a hook's refusal that knows when the customer can try again). A hook's refusal is answered as the
+provider's permission error (403), or as its rate limit error (429) when the refusal map's `kind` is `'rate_limit'`:
+SDKs retry a 429 on their own after `retry-after`, and leave a 403 to the app. Either way the error is `denied`. `ai.forward_count(format, body, ...)`
 answers a token counting request in the format's own shape (Ex. the Anthropic SDK's `countTokens`), counted here.
 
 When the provider speaks the format the request came in and the hooks changed nothing but the model, the request is

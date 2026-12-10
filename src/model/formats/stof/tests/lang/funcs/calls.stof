@@ -145,3 +145,24 @@ fn call_shapes() {
     try { self.with_default(); } catch { failed = true; }
     assert(failed);
 }
+
+
+#[test]
+/// A field and a function can't share a name in one object (the later one would silently take it): either order is a
+/// parse error. A function replacing a function, or a field a field, is fine.
+fn a_field_and_a_function_cant_share_a_name() {
+    let why = '';
+    try parse("catalog: { a: 1 }\nfn catalog() -> str { 'fn' }", new {});
+    catch (e, message) why = message;
+    assert(why.contains("fn catalog has the name of a field"), why);
+
+    why = '';
+    try parse("fn catalog() -> str { 'fn' }\ncatalog: { a: 1 }", new {});
+    catch (e, message) why = message;
+    assert(why.contains("field 'catalog' has the name of a function"), why);
+
+    const ok = new {};
+    parse("count: 1\ncount: 2\nfn get() -> int { 1 }\nfn get() -> int { 2 }", ok);
+    assert_eq(ok.count, 2);
+    assert_eq(ok.get(), 2);
+}

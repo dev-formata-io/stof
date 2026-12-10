@@ -427,6 +427,17 @@ impl<'ctx> ParseContext<'ctx> {
         self.runtime.done.get_mut(&PARSE_ID).unwrap()
     }
 
+    /// What the current object already has under `name`: "field", "fn", or None. A field and a function can't share
+    /// a name in one object (the later one would silently take it), so the parser refuses the second.
+    pub fn name_taken(&mut self, name: &str) -> Option<&'static str> {
+        let self_ptr = self.self_ptr();
+        let data = self_ptr.node(&self.graph)?.get_data(name)?.data(&self.graph)?;
+        let any = data.data.as_dyn_any();
+        if any.downcast_ref::<crate::model::Field>().is_some() { Some("field") }
+        else if any.downcast_ref::<crate::model::Func>().is_some() { Some("fn") }
+        else { None }
+    }
+
     /// Get the current self pointer.
     pub fn self_ptr(&mut self) -> NodeRef {
         let proc = self.parse_proc();

@@ -1,7 +1,7 @@
 {
   "name": "stof",
   "displayName": "Stof",
-  "version": "0.14.3",
+  "version": "0.14.4",
   "description": "Write, read, debug, and embed Stof: data and logic together in one document (functions, types, units, schemas, tests, and intents), run sandboxed in-process from Rust, TypeScript, or Python.",
   "author": {
     "name": "Formata, Inc.",

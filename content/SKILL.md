@@ -103,6 +103,8 @@ Read these before writing Stof. Each one is a real mistake that produces wrong r
 - `new { ... }` inside a function creates a child of `self` that lives until dropped: declare temporaries with
   `using` (see 15), or `drop(o)` them.
 - `obj.fields()` is a list of `(name, value)` tuples (no functions).
+- A field and a function can't share a name in one object: either order is a parse error (Ex. a field `catalog`
+  beside `fn catalog()`). A function replacing a function, or a field a field, is fine.
 - Indexing is by key: `x[k]` is `x.get(k)` and `x[k] = v` is `x.set(k, v)`. A map by key (`m['a']`), an object by
   name (`obj['name']`), and a list, tuple, string, blob, prompt, or set by position (`l[1]`). For an entry by
   position, use `at`: `m.at(0)` is the first `(key, value)`, `obj.at(0)` the first `(name, value)`. A `for` loop

@@ -66,6 +66,11 @@ pub fn parse_field<'a>(input: &'a str, context: &mut ParseContext) -> IResult<&'
     // Separator
     let (input, _) = delimited(multispace0, char(':'), multispace0).parse(input)?;
 
+    // A field can't take a function's name (Ex. a field `catalog` beside `fn catalog()`)
+    if do_insert_field && context.name_taken(&name) == Some("fn") {
+        return Err(nom::Err::Failure(StofParseError::from(format!("field '{name}' has the name of a function in the same object: a field and a function can't share a name"))));
+    }
+
     // Value (variable)
     let value_start = input;
     let (input, mut value) = value(input, &name, context, &mut attributes, do_insert_field).map_err(err_fail)?;

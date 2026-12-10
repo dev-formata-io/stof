@@ -683,7 +683,10 @@ impl FuncCall {
         // Evaluate every argument in the caller's scope first (each cast to its parameter's type), then start the
         // library function's scope
         let flat_args = self.flat_args();
-        let mut instructions = Instructions::with_capacity(args.len() * 3 + 8);
+        let mut instructions = Instructions::with_capacity(args.len() * 3 + 9);
+        // an async call evaluates its arguments in its own process: a scope of their own there, popped (and its
+        // `using` values dropped, Ex. `f(using new {..})`) with the call's other scopes when it ends
+        if is_async { instructions.push(PUSH_SYMBOL_SCOPE.clone()); }
         for (index, arg) in args.iter().enumerate() {
             match arg {
                 Arg::Ins(ins) => instructions.push(ins.clone()),
@@ -903,8 +906,11 @@ impl Instruction for FuncCall {
         let while_depth = env.loop_stack.len();
         let try_depth = env.try_stack.len();
        
-        let mut instructions = Instructions::with_capacity(self.args.len() * 2 + defaults.len() * 3 + 24);
+        let mut instructions = Instructions::with_capacity(self.args.len() * 2 + defaults.len() * 3 + 25);
         if let Some(self_override) = self_override { instructions.push(self_override); }
+        // an async call evaluates its arguments in its own process: a scope of their own there, popped (and its
+        // `using` values dropped, Ex. `f(using new {..})`) with the call's other scopes when it ends
+        if is_async { instructions.push(PUSH_SYMBOL_SCOPE.clone()); }
 
         // Evaluate the explicit arguments in the caller's scope, before the call starts (an argument never
         // sees the callee's parameters, and "this" is still the caller).

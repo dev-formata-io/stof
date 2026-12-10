@@ -42,6 +42,28 @@ fn start() {
 }
 
 
+thread_local! {
+    /// The host's wake listener (stofWakeListener): told the ID of each wake reference the engine sets.
+    static WAKE_LISTENER: RefCell<Option<js_sys::Function>> = const { RefCell::new(None) };
+}
+
+/// The engine's wake hook in a browser or JS runtime: tell the host's listener which wake reference was set.
+fn wake_listener(id: usize) {
+    WAKE_LISTENER.with(|listener| {
+        if let Some(listener) = listener.borrow().as_ref() {
+            let _ = listener.call1(&JsValue::NULL, &JsValue::from_f64(id as f64));
+        }
+    });
+}
+
+#[wasm_bindgen(js_name = stofWakeListener)]
+/// Set the function told the ID of each wake reference the engine sets (a host promise settled, a stream got data):
+/// the host wakes the calls waiting on it (see `Stof::waits`). It must not call back into the engine.
+pub fn stof_wake_listener(listener: js_sys::Function) {
+    WAKE_LISTENER.with(|current| *current.borrow_mut() = Some(listener));
+    crate::runtime::set_wake_hook(Some(wake_listener));
+}
+
 #[wasm_bindgen(js_name = stofOutline)]
 /// The fields and functions in a Stof text, as JSON (see `parser::edit::outline_json`).
 pub fn stof_outline(text: &str) -> Result<String, String> {
@@ -467,6 +489,21 @@ impl Stof {
     /// host can let other calls on the document run until it wakes.
     pub fn idle(&self, task: &StofTask) -> bool {
         task.task.idle()
+    }
+
+    /// What an idle task waits on, so the host can sleep until it wakes: `{ ids, wakeIn, ready }`, the IDs of the wake
+    /// references it sleeps on (its wake listener is told when one is set), the ms until its soonest wake time (null
+    /// without one), and whether one is already awake (step it now).
+    pub fn waits(&self, task: &StofTask) -> JsValue {
+        let waits = task.task.waits();
+        let out = js_sys::Object::new();
+        let ids = js_sys::Array::new();
+        for id in &waits.ids { ids.push(&JsValue::from_f64(*id as f64)); }
+        let wake_in = waits.wake_in.map_or(JsValue::NULL, |left| JsValue::from_f64(left.as_secs_f64() * 1000.));
+        let _ = js_sys::Reflect::set(&out, &"ids".into(), &ids);
+        let _ = js_sys::Reflect::set(&out, &"wakeIn".into(), &wake_in);
+        let _ = js_sys::Reflect::set(&out, &"ready".into(), &JsValue::from_bool(waits.ready));
+        out.into()
     }
 
     /// End a task with this error (Ex. the host's call gate failed): `result` or `report` returns it.
