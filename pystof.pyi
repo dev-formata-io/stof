@@ -104,8 +104,11 @@ class Doc:
     def lib(self, lib: str, name: str, func: Callable[..., Any], is_async: bool = False) -> None:
         """
         Add a Python function as a library function: `doc.lib('App', 'total', fn)` is `App.total(..)` (or
-        `App::total(..)`) in Stof. It belongs to this document, and runs with the GIL on the thread making the call;
-        it can't call back into the document that called it (that raises), but it can call other documents.
+        `App::total(..)`) in Stof. It belongs to this document, and runs with the GIL on the thread making the call.
+        It can call other documents, but not the one that called it (that raises), unless it's async
+        (`is_async=True`, awaited in Stof: `await App.total(..)`). An async function runs while its call waits for
+        it, with the document let go, so it can call back into the document (get, set, call), and other threads'
+        calls run meanwhile.
         """
 
     def ai(self) -> None:
@@ -271,6 +274,15 @@ class Doc:
         Edit a Stof text in place: edits like {'set': 'a.b', 'value': 1}, {'set': 'a.b', 'stof': '1GB'},
         {'set_fn': 'a.f', 'stof': 'fn f() {}'}, {'remove': 'a.b'}, or {'rename': 'a.b', 'to': 'c'}.
         """
+
+
+class StofError(ValueError):
+    """
+    A Stof call that failed (Doc.call, Doc.call_source): its message says why, as these failures did before (it's a
+    ValueError, as they were). `value` is what the document threw, when the call failed because something threw (Ex.
+    `throw({'kind': 'denied', 'message': 'out of budget'})` gives that dict), else None.
+    """
+    value: Any
 
 
 class DocIter:

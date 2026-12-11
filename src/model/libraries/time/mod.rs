@@ -124,7 +124,16 @@ fn push_datetime_as_ms(env: &mut ProcEnv, dt: DateTime<Utc>) {
 ///   "nth_weekday:N:mon|tue|..." — Nth occurrence of weekday in the month (1-4)
 ///   "yearly:M-D"         — Month M, day D of every year (e.g. "yearly:1-1" for Jan 1)
 ///   "quarterly:D"        — Day D of the first month of each quarter (Jan/Apr/Jul/Oct)
+/// A schedule named alone starts at the beginning: "monthly" is "monthly:1", "weekly" is "weekly:mon",
+/// "quarterly" is "quarterly:1", and "yearly" is "yearly:1-1".
 pub fn start_of_period_for(ts: DateTime<Utc>, schedule: &str) -> Option<DateTime<Utc>> {
+    let schedule = match schedule {
+        "monthly" => "monthly:1",
+        "weekly" => "weekly:mon",
+        "quarterly" => "quarterly:1",
+        "yearly" => "yearly:1-1",
+        other => other,
+    };
     let parts: Vec<&str> = schedule.splitn(3, ':').collect();
     if parts.is_empty() { return None; }
 

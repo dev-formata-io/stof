@@ -540,6 +540,10 @@ const quick = await stofAsync`fn hi() -> str { 'hi' }`;
 A document is freed when it's garbage collected, but the garbage collector doesn't see WebAssembly memory, so dispose
 short-lived documents (Ex. one per request or in a loop); using one after `dispose()` throws.
 
+A failed call throws a `StofError` (exported): `message` says why, and `value` is what the document threw when it
+failed because something threw (Ex. `throw({ kind: 'denied' })`; maps are Maps, so `toPlain(error.value)`), else
+undefined. In Python it's `pystof.StofError`, a `ValueError` with `.value`.
+
 **Python** (`pip install stof`):
 
 ```python
@@ -562,7 +566,9 @@ A `Doc` is safe to share across threads: a running call releases the GIL, so oth
 same process answering the call's `Http.fetch`), and it lets go of the document while it waits (on the network or a
 timer), so other threads' calls on it run meanwhile. Between waits a call has the document to itself. A
 `doc.lib` function runs with the GIL on the calling thread and can call other documents, but not back into the one that
-called it (that raises). Type stubs ship in the package.
+called it (that raises), unless it's async: `doc.lib('Host', 'lookup', fn, True)`, awaited in Stof
+(`await Host.lookup(..)`), runs while its call waits for it, with the document let go, so it can get, set, and call
+that document. Type stubs ship in the package.
 
 **Rust** (`cargo add stof`):
 

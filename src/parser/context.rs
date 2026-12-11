@@ -599,6 +599,10 @@ impl<'ctx> ParseContext<'ctx> {
         proc.result = None;
         proc.error = None;
         proc.waiting = None;
+        // each value gets the host's limits to itself, as a call does: the whole parse (Ex. a big package) isn't one
+        // call, so it doesn't share one deadline or one memory budget
+        proc.env.start_time = None;
+        proc.env.memory_used = 0;
 
         // load the instruction and push to running
         proc.instructions.push(instruction);
@@ -750,6 +754,36 @@ mod tests {
 
     fn resolve(dir: Option<&str>, path: &str) -> PathBuf {
         resolve_import_path(dir.map(Path::new), "stof", path).expect("resolves")
+    }
+
+    #[test]
+    /// Each value a parse evaluates gets the host's time limit to itself: a document whose values take longer than the
+    /// limit in all, each well within it, parses. Before, the whole parse shared one deadline, so a big package timed
+    /// out partway (in an editor, an error on whatever line it reached).
+    fn parse_time_limit_is_per_value() {
+        let doc = |n: usize, values: usize| {
+            let fields: String = (0..values).map(|i| format!("v{i}: self.busy({n})\n")).collect();
+            format!("fn busy(n: int) -> int {{ let i = 0; while (i < n) {{ i += 1; }} i }}\n{fields}")
+        };
+        // calibrate: how many steps one value can take in about 20ms here (debug builds are slow)
+        let mut n = 1_000;
+        loop {
+            let mut graph = Graph::default();
+            let started = std::time::Instant::now();
+            graph.string_import("stof", &doc(n, 1), None, &Profile::default()).expect("parses");
+            if started.elapsed() >= std::time::Duration::from_millis(20) || n > 10_000_000 { break; }
+            n *= 2;
+        }
+        let mut graph = Graph::default();
+        graph.max_execution_time = Some(std::time::Duration::from_millis(200)); // each value ~20-40ms, all ~10x that
+        let res = graph.string_import("stof", &doc(n, 40), None, &Profile::default());
+        assert!(res.is_ok(), "{res:?}");
+
+        // one value past the limit still fails
+        let mut slow = Graph::default();
+        slow.max_execution_time = Some(std::time::Duration::from_millis(10));
+        let res = slow.string_import("stof", &doc(n * 4, 1), None, &Profile::default());
+        assert!(format!("{res:?}").contains("execution timed out"), "{res:?}");
     }
 
     #[test]

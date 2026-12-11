@@ -204,6 +204,34 @@ function newEngine(): Stof {
     }
 }
 
+/**
+ * A Stof call that failed (`call`, `procCall`, `sync_call`, `callSource`, ...). `message` says why, the same text a
+ * failed call threw before 0.15 (and `String(error)` gives it alone, as it did). `value` is what the document threw
+ * when the call failed because something threw (Ex. `throw({ kind: 'denied', message: 'out of budget' })`), as call
+ * results come (maps are Maps: `toPlain(error.value)`); undefined when it failed some other way.
+ */
+export class StofError extends Error {
+    /** What the document threw, or undefined when the call failed some other way. */
+    declare readonly value: unknown;
+
+    constructor(message: string, value?: unknown) {
+        super(message);
+        this.name = 'StofError';
+        Object.defineProperty(this, 'value', { value, enumerable: true });
+    }
+
+    /** The message alone, as a failed call's text was. */
+    override toString(): string {
+        return this.message;
+    }
+}
+
+/** A failed call's error from the engine (an Error named 'StofError', with its `value`), as a StofError. */
+function asStofError(error: unknown): unknown {
+    if (error instanceof Error && error.name === 'StofError' && !(error instanceof StofError)) Object.setPrototypeOf(error, StofError.prototype);
+    return error;
+}
+
 /** The error for using a document after dispose(). */
 function disposedError(): Error {
     return new Error('this Stof document was disposed: create a new document');
@@ -238,7 +266,7 @@ function guardStof(stof: Stof, doc: { crashed: string | null, disposed: boolean 
                             doc.crashed = error.message;
                             throw crashedError(error.message);
                         }
-                        throw error;
+                        throw asStofError(error);
                     }
                 };
                 guarded.set(prop, fn);
@@ -412,7 +440,7 @@ export interface StofProcOptions {
  * Stof document.
  */
 export class StofDoc {
-    static readonly VERSION = '0.14.4';
+    static readonly VERSION = '0.14.5';
     private static initialized?: Promise<unknown>;
     /** The engine's WebAssembly memory, once initialized (crashedError looks at how full it is). */
     private static memory?: WebAssembly.Memory;

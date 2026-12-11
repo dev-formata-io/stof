@@ -64,6 +64,17 @@ pub fn stof_wake_listener(listener: js_sys::Function) {
     crate::runtime::set_wake_hook(Some(wake_listener));
 }
 
+/// A failed call as a JavaScript Error (doc.ts gives it the StofError class): the message the call failed with, and
+/// `value`, what the document threw, when it failed because something threw (undefined otherwise), as call results
+/// come (maps are Maps).
+fn call_error(err: &crate::runtime::Error) -> JsValue {
+    let error = js_sys::Error::new(&err.to_string());
+    error.set_name("StofError");
+    let value = err.thrown().map(JsValue::from).unwrap_or(JsValue::UNDEFINED);
+    let _ = js_sys::Reflect::set(&error, &"value".into(), &value);
+    error.into()
+}
+
 #[wasm_bindgen(js_name = stofOutline)]
 /// The fields and functions in a Stof text, as JSON (see `parser::edit::outline_json`).
 pub fn stof_outline(text: &str) -> Result<String, String> {
@@ -434,7 +445,7 @@ impl Stof {
     /// If no arguments, pass undefined as args.
     /// Otherwise, pass an array of arguments as args.
     /// Async TS lib functions will not work with this, but it will be faster.
-    pub fn sync_call(&self, path: &str, args: JsValue) -> Result<JsValue, String> {
+    pub fn sync_call(&self, path: &str, args: JsValue) -> Result<JsValue, JsValue> {
         let mut arguments = vec![];
         let mut graph = self.graph_mut()?;
         match to_graph_value(args, &graph) {
@@ -450,7 +461,7 @@ impl Stof {
         }
         match Runtime::call(&mut *graph, path, arguments) {
             Ok(res) => Ok(JsValue::from(res)),
-            Err(err) => Err(err.to_string())
+            Err(err) => Err(call_error(&err))
         }
     }
 
@@ -512,12 +523,12 @@ impl Stof {
     }
 
     /// A finished call's result (`start_call`, `start_call_source`).
-    pub fn result(&self, task: &mut StofTask) -> Result<JsValue, String> {
+    pub fn result(&self, task: &mut StofTask) -> Result<JsValue, JsValue> {
         self.end_call(task);
         let mut graph = self.graph_mut()?;
         match task.task.result(&mut *graph) {
             Ok(res) => Ok(JsValue::from(res)),
-            Err(err) => Err(err.to_string()),
+            Err(err) => Err(call_error(&err)),
         }
     }
 
@@ -530,13 +541,13 @@ impl Stof {
 
     /// Synchronous call a function from Stof source without adding it to the document.
     /// Async TS lib functions will not work with this, but it will be faster.
-    pub fn sync_call_source(&self, src: &str, args: JsValue, node: JsValue) -> Result<JsValue, String> {
+    pub fn sync_call_source(&self, src: &str, args: JsValue, node: JsValue) -> Result<JsValue, JsValue> {
         let mut graph = self.graph_mut()?;
         let arguments = call_arguments(args, &graph);
         let context = context_node(node, &graph)?;
         match Runtime::call_source(&mut *graph, src, context, arguments) {
             Ok(res) => Ok(JsValue::from(res)),
-            Err(err) => Err(err.to_string())
+            Err(err) => Err(call_error(&err))
         }
     }
 

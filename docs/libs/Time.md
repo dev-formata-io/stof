@@ -196,6 +196,8 @@ Schedule formats:
   "yearly:M-D"            — Month M, day D of every year (e.g. "yearly:1-1" for Jan 1)
   "quarterly:D"           — Day D of the first month of each quarter (Jan/Apr/Jul/Oct)
 
+A schedule named alone starts at the beginning: "monthly" is "monthly:1", "weekly" is "weekly:mon", "quarterly" is "quarterly:1", and "yearly" is "yearly:1-1".
+
 All times are UTC. The returned timestamp is always midnight UTC on the period start day.
 
 ```rust

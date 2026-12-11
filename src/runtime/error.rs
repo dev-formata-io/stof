@@ -626,6 +626,17 @@ impl Error {
         }
     }
 
+    /// What was thrown, when this error is a thrown value (through any `Located` or `AwaitError` around it): what a host
+    /// gives its callers as the error's value (a JavaScript StofError's `value`, a Python StofError's `.value`).
+    pub fn thrown(&self) -> Option<Val> {
+        match self {
+            Self::Thrown(val) => Some(val.clone()),
+            Self::Located(error, _) => error.thrown(),
+            Self::AwaitError(error, _) => error.thrown(),
+            _ => None,
+        }
+    }
+
     /// Human readable message.
     pub fn message(&self) -> String {
         match self {
@@ -777,6 +788,30 @@ mod tests {
         let located = Error::Located(Box::new(Error::AssignConst), "  at root.main (1:1)".into());
         assert_eq!(located.to_string(), "cannot assign to a const variable\n  at root.main (1:1)");
         assert_eq!(located.code(), "AssignConst");
+    }
+
+    #[test]
+    /// A host gets what was thrown, through the await and the location wrapped around it; other errors have none.
+    fn thrown_values_reach_hosts() {
+        use crate::{model::Graph, runtime::Runtime};
+        let wrapped = Error::Located(Box::new(Error::AwaitError(Box::new(Error::Thrown(Val::from("boom"))), vec![])), "  at root.main (1:1)".into());
+        assert_eq!(wrapped.thrown(), Some(Val::from("boom")));
+        assert_eq!(Error::AssignConst.thrown(), None);
+        assert_eq!(Error::Located(Box::new(Error::AssignConst), "".into()).thrown(), None);
+
+        let mut graph = Graph::default();
+        graph.parse_stof_src(r#"
+            fn deny() { throw({'kind': 'denied', 'message': 'out of budget'}); }
+            async fn deep() { await self.deny(); }
+        "#, None, Default::default()).unwrap();
+        graph.quiet = true;
+        for path in ["deny", "deep"] {
+            let error = Runtime::call(&mut graph, path, vec![]).unwrap_err();
+            match error.thrown() {
+                Some(Val::Map(map)) => assert_eq!(map.len(), 2, "{path}: the map thrown, whole"),
+                other => panic!("{path}: expected the thrown map, got {other:?}"),
+            }
+        }
     }
 
     #[test]

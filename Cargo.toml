@@ -2,7 +2,7 @@
 # RUN "stof run project.stof" TO REGENERATE.
 [package]
 name = "stof"
-version = "0.14.4"
+version = "0.14.5"
 authors = ["CJ Cummings <cj@formata.io>"]
 description = "Just-in-time software: data and logic together, in one document that runs anywhere, travels anywhere, and builds itself as it goes. Sandboxed, in Rust, JavaScript, and Python."
 license = "Apache-2.0"

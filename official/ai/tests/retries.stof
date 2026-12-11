@@ -71,6 +71,29 @@ Ai RetriesTests: {
     }
 
     #[test]
+    /// A forwarded request (a provider SDK's) takes `options` its format can't say: no retries (the SDK retries on
+    /// its own), and fallback models to try when its model fails.
+    async fn a_forwarded_request_takes_retries_and_fallback() {
+        const once = self.mock('re-fwd-once', [self.error('overloaded', true, 529), {'text': 'never'}]);
+        const body = {'model': 'm', 'max_tokens': 10, 'messages': [{'role': 'user', 'content': 'Hi'}]};
+        const answer = await self.forward('anthropic', body, null, once, null, {'retries': 0});
+        assert_eq(answer.get('status'), 529, 'the error goes back to the SDK at once');
+        assert_eq(self.providers.get(once).requests.len(), 1, 'tried once');
+
+        const failing = self.mock('re-fwd-a', [self.error('overloaded', true, 529)]);
+        const backup = self.mock('re-fwd-b', [{'text': 'from the backup'}]);
+        const fell = await self.forward('anthropic', body, null, failing, null, {'retries': 0, 'fallback': [backup + '/m']});
+        assert_eq(fell.get('status'), 200);
+        assert(fell.get('body').contains('from the backup'), fell.get('body'));
+        assert_eq(self.providers.get(backup).requests.len(), 1);
+
+        const default_tries = self.mock('re-fwd-default', [self.error('overloaded', true, 529), {'text': 'ok'}]);
+        const retried = await self.forward('anthropic', body, null, default_tries);
+        assert_eq(retried.get('status'), 200, 'without options, retried as before');
+        assert_eq(self.providers.get(default_tries).requests.len(), 2);
+    }
+
+    #[test]
     fn retries_run_out_then_the_fallback() {
         const first = self.mock('re-out-a', [self.error('server', true), self.error('server', true), self.error('rate_limit', true), {'text': 'never'}]);
         const second = self.mock('re-out-b', [{'text': 'from b'}]);

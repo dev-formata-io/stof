@@ -250,16 +250,21 @@ Ai: {
      * (JSON text or a map). The model is the body's, on the provider named `provider` (`format` by default) unless it
      * names one ('provider/model'); hooks run as for any call, and can change the model (another provider's answer
      * still comes back in `format`). `meta` is the request's `meta` for the hooks (Ex. who the call is for, from a
-     * header). Returns a map: `status`, and `body` (the answer, or the error as the API gives it, Ex. a hook's refusal
+     * header). `options` are fields for the request the body becomes, over the body's own: what the provider's format
+     * can't say, Ex. `retries` (0 when the caller's SDK retries on its own) or `fallback` models to try when the model
+     * fails. Returns a map: `status`, and `body` (the answer, or the error as the API gives it, Ex. a hook's refusal
      * as a 403) or, when the body asked to stream and the call opened, `stream` (the call: read its server-sent
      * events with `forward_next`).
      */
-    async fn forward(format: str, body: unknown, handlers: unknown = null, provider: str = null, meta: map = null) -> map {
+    async fn forward(format: str, body: unknown, handlers: unknown = null, provider: str = null, meta: map = null, options: map = null) -> map {
         const adapter = <Ai>.adapters.get(format);
         if (adapter == null) throw(<Ai>.failure('bad_request', `no adapter named '${format}'`));
         const parsed = typeof body == 'str' ? <Ai>.parse_json(body) : body;
         if (typeof parsed != 'map') return <Ai>.forward_error(adapter, <Ai>.failure('bad_request', "the request body isn't a JSON object"));
         const decoded = <Ai>.forwarded(format, adapter, parsed, provider, meta);
+        for (const (key, value) in options ?? map()) {
+            if (key != 'stream' && key != 'forwarded') decoded.insert(key, value);
+        }
         const streamed = decoded.get('stream') == true;
         decoded.remove('stream');
         const request = <Ai>.owned(decoded);

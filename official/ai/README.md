@@ -817,14 +817,16 @@ counted here: no network, no key, nothing to pay (see [Counting tokens](#countin
 
 ### Forwarding a provider's own requests
 
-`await ai.forward(format, body, handlers, provider, meta)` takes a request in a provider's own format (Ex. what the
+`await ai.forward(format, body, handlers, provider, meta, options)` takes a request in a provider's own format (Ex. what the
 Anthropic SDK sends) and answers in that format, with the hooks run as for any call: what a router in front of an
 app's SDK does. `format` names the adapter that reads and writes it (`'anthropic'`, `'openai'` for the Responses API,
 `'openai_chat'` for Chat Completions, or `'gemini'`, whose model and streaming are in its URL: give them in the body
 as `model` and `stream`), `body` is the request (JSON
 text or a map), the model is the body's on the provider named `provider` (even when its name has a '/', Ex. Groq's
 'openai/gpt-oss-120b'; without one, the provider its name has before a '/', else `format`), and `meta` is what the
-hooks should know (Ex. the customer, from a header). It returns `status` and `body` (the answer, or an error as the API
+hooks should know (Ex. the customer, from a header). `options` are request fields the provider's format can't say,
+over the body's own: `retries` (Ex. 0 when the app's SDK already retries, so an error isn't retried twice over) and
+`fallback` models to try when the model fails. It returns `status` and `body` (the answer, or an error as the API
 gives it: a hook's refusal is a 403, so an SDK raises its permission error and doesn't retry), or `stream` when the
 body asked to stream: read it with `await ai.forward_next(call)`, which gives server-sent event text to write as it
 is, and null once it's over (`ai.forward_close(call)` stops it early, Ex. when the client goes away). The events that

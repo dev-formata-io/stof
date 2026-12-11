@@ -26,7 +26,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.resolve(process.argv[2] ?? path.join(here, '../../web/dist'));
-const { StofDoc, initStof, toPlain } = await import(pathToFileURL(path.join(dist, 'doc.js')).href);
+const { StofDoc, StofError, initStof, toPlain } = await import(pathToFileURL(path.join(dist, 'doc.js')).href);
 await initStof();
 
 let failed = 0;
@@ -82,6 +82,28 @@ await check('call, callSource, run', async () => {
     assert((await doc.run()).includes('main'), 'run report');
     assert(doc.sync_call('add', 1) === 21, 'sync_call');
 });
+await check('a failed call is a StofError: its message as before, and value, what the document threw', async () => {
+    const doc = await StofDoc.new(`
+        fn deny() { throw({'kind': 'denied', 'message': 'out of budget'}); }
+        async fn deep() { await self.deny(); }
+        fn broken() -> int { 1 + 'x' as int }
+    `);
+    const caught = async (call) => { try { await call(); } catch (error) { return error; } throw new Error('expected an error'); };
+    for (const [name, call] of [['call', () => doc.call('deny')], ['an awaited throw', () => doc.call('deep')],
+        ['sync_call', async () => doc.sync_call('deny')], ['procCall', () => doc.procCall('deny').result]]) {
+        const error = await caught(call);
+        assert(error instanceof StofError && error instanceof Error, `${name}: a StofError (${error?.constructor?.name})`);
+        assert(error.name === 'StofError', `${name}: named StofError`);
+        assert(/out of budget/.test(error.message), `${name}: the message (${error.message})`);
+        assert(String(error) === error.message, `${name}: String(error) is the message alone`);
+        assert(toPlain(error.value)?.kind === 'denied' && toPlain(error.value)?.message === 'out of budget', `${name}: the value thrown`);
+    }
+    const plain = await caught(() => doc.callSource("fn f() { throw('plain'); }"));
+    assert(plain instanceof StofError && plain.value === 'plain', 'callSource: a thrown string');
+    const other = await caught(() => doc.call('broken'));
+    assert(other instanceof StofError && other.value === undefined, 'a failure that is not a throw has no value');
+});
+
 await check('async library function (a host promise, resolved on a timer)', async () => {
     const doc = await StofDoc.new('fn f() -> int { (await App.later(41)) + 1 }');
     doc.lib('App', 'later', (n) => new Promise((resolve) => setTimeout(() => resolve(n), 30)), true);

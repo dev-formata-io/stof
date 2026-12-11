@@ -323,6 +323,16 @@ fn start_of_period_monthly_last() {
 }
 
 #[test]
+fn start_of_period_named_alone() {
+    // a schedule named alone starts at the beginning
+    assert_eq(Time.start_of_period(self.TEST_TS, 'monthly'), Time.start_of_period(self.TEST_TS, 'monthly:1'));
+    assert_eq(Time.start_of_period(self.TEST_TS, 'weekly'), Time.start_of_period(self.TEST_TS, 'weekly:mon'));
+    assert_eq(Time.start_of_period(self.TEST_TS, 'quarterly'), Time.start_of_period(self.TEST_TS, 'quarterly:1'));
+    assert_eq(Time.start_of_period(self.TEST_TS, 'yearly'), Time.start_of_period(self.TEST_TS, 'yearly:1-1'));
+    assert_eq(Time.start_of_period(self.TEST_TS, 'monthly'), 1772323200000ms);  // 2026-03-01 midnight
+}
+
+#[test]
 fn start_of_period_weekly_mon() {
     // 2026-03-15 (Sunday) — most recent Monday was 2026-03-09
     const period = Time.start_of_period(self.TEST_TS, 'weekly:mon');

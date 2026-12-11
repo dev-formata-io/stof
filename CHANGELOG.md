@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.14.5
+
+Hosts can see and act on what a document throws: a failed call carries the thrown value, as `StofError` in Python
+and JavaScript (in JavaScript, calls now reject with it instead of a string). A Python library function can call back
+into the document that called it when it's async, as a JavaScript one can. `ai.forward` takes request options
+(`retries`, `fallback`) that a provider's format can't say, `Time::start_of_period` takes a bare `'monthly'`,
+`'weekly'`, `'quarterly'`, or `'yearly'`, and a big document no longer times out while it's parsed (Ex. in the
+language server).
+
+### New
+
+- **`ai.forward` takes `options`:** fields for the request a provider-format body becomes, over the body's own, for
+  what the format can't say: `retries` (Ex. 0 when the caller's SDK already retries, so a rate limit isn't retried
+  twice over) and `fallback` models to try when the model fails. `forward(format, body, handlers, provider, meta,
+  options)`; without them, nothing changes.
+- **A failed call carries what was thrown:** when a call fails because the document threw (Ex.
+  `throw({'kind': 'denied', 'message': 'out of budget'})`), the host gets that value, not only its text. In Python,
+  `Doc.call` and `Doc.call_source` raise `pystof.StofError`, a `ValueError` with the same message as before and
+  `.value`, the thrown value (None for other failures). In JavaScript, see Changed.
+- **A reset schedule named alone:** `Time::start_of_period` takes `'monthly'`, `'weekly'`, `'quarterly'` and
+  `'yearly'` on their own, starting at the beginning (`'monthly:1'`, `'weekly:mon'`, `'quarterly:1'`, `'yearly:1-1'`);
+  before, they gave null.
+- **Python library functions can call back into their document:** one added with `is_async=True` (awaited in Stof,
+  `await App.lookup(..)`) runs while its call waits for it, with the document let go, so it can get, set, and call
+  the document that called it, as a JavaScript async function can; other threads' calls run meanwhile. A function
+  that isn't async still runs with the document held (a call back in raises, as before).
+
+### Changed
+
+- **JavaScript calls throw a `StofError`, not a string:** `call`, `procCall`, `sync_call`, `callSource` and
+  `sync_call_source` reject with a `StofError` (an `Error`, exported from `@formata/stof`) whose `message` is the text
+  they threw before, and `String(error)` gives that text alone, as it did. Its `value` is what the document threw
+  (maps are Maps: `toPlain(error.value)`), or undefined. Code that read the error with `String(error)` or
+  `error.message` works as before; code that treated it as a string (`typeof error === 'string'`, `error.includes(..)`)
+  needs `String(error)`.
+
+### Fixed
+
+- **A big document no longer times out while it's parsed:** each value a parse evaluates now gets the host's time
+  limit (and memory limit) to itself, as a call does. Before, the whole parse shared one deadline, so a large package
+  (Ex. Limitr's, in the language server's 2-second sandbox) failed partway with "execution timed out", reported on
+  whatever line it had reached.
+
 ## 0.14.4
 
 Calls that wait don't poll anymore. In JavaScript and Python, a call waiting on the network, a timer, or a host

@@ -6,7 +6,7 @@ import pkg '@github' as GitHub;
 import pkg 'official/ai' as self.AiPackage; // built into the crate and the JavaScript SDK (generate_ai)
 
 /// Current version.
-const version: 0.14.4
+const version: 0.14.5
 
 /// Cargo.toml definition.
 Cargo cargo: {

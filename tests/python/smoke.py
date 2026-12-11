@@ -16,7 +16,7 @@
 
 # Smoke test for the Python build: install the wheel (maturin), then `python tests/python/smoke.py`.
 import gc, os, socket, subprocess, sys, tempfile, time, weakref
-from pystof import Doc
+from pystof import Doc, StofError
 
 failed = 0
 def check(name, fn):
@@ -49,6 +49,66 @@ def calls():
     doc.parse('x: 20\nfn add(n: int) -> int { self.x + n }')
     assert doc.call('add', [22]) == 42
     assert doc.call_source('fn f(n: int) -> int { self.x * n }', [2]) == 40
+
+def failed_calls():
+    # a failed call is a StofError (still a ValueError, with the same message), and its value is what was thrown
+    doc = Doc()
+    doc.parse("fn deny() { throw({'kind': 'denied', 'message': 'out of budget'}); }\n"
+              "async fn deep() { await self.deny(); }\nfn broken() -> int { 1 + 'x' as int }")
+    for call in [lambda: doc.call('deny'), lambda: doc.call('deep'), lambda: doc.call_source("fn f() { throw({'kind': 'denied', 'message': 'out of budget'}); }")]:
+        try:
+            call()
+        except StofError as error:
+            assert isinstance(error, ValueError)
+            assert 'out of budget' in str(error), str(error)
+            assert error.value == {'kind': 'denied', 'message': 'out of budget'}, error.value
+        else:
+            raise AssertionError('expected a StofError')
+    try:
+        doc.call('broken')
+    except StofError as error:
+        assert error.value is None, 'a failure that is not a throw has no value'
+    else:
+        raise AssertionError('expected a StofError')
+
+def async_reentry():
+    # an async library function (is_async=True) runs with the document let go, so it can call back into the document
+    # that called it: get, set, and calls, even one that awaits an async function itself; its errors are thrown in
+    # Stof, two awaited at once each get their own result, and a thread's call can run while one is out
+    import threading
+    doc = Doc()
+    def fail():
+        raise ValueError('the service is down')
+    doc.lib('App', 'back', lambda: doc.get('x') + 1, True)
+    doc.lib('App', 'set_x', lambda value: doc.set('x', value), True)
+    doc.lib('App', 'nested', lambda: doc.call('inner'), True)
+    doc.lib('App', 'fail', fail, True)
+    other_ran = threading.Event()
+    def wait_for_other():
+        threading.Thread(target=lambda: (doc.call('plain'), other_ran.set())).start()
+        return other_ran.wait(5)
+    doc.lib('App', 'wait_for_other', wait_for_other, True)
+    doc.parse("""
+        x: 1
+        fn f() -> int { await App.back() }
+        fn inner() -> int { (await App.back()) * 10 }
+        fn g() -> int { await App.nested() }
+        fn h() -> str { try { await App.fail(); 'no error' } catch (e, message) { message } }
+        fn many() -> list { const a = App.back(); const b = App.back(); [await a, await b] }
+        fn setter() -> int { await App.set_x(5); self.x }
+        fn plain() -> int { self.x }
+        fn threads() -> bool { await App.wait_for_other() }
+    """)
+    assert doc.call('f') == 2
+    assert doc.call('g') == 20, 'a call back in that awaits an async function itself'
+    assert 'the service is down' in doc.call('h'), doc.call('h')
+    assert doc.call('many') == [2, 2]
+    assert doc.call('setter') == 5
+    assert doc.call('threads') is True, "another thread's call ran while the function was out"
+    # a function that isn't async still can't call back in (it runs with the document held)
+    doc.lib('App', 'held', lambda: doc.get('x'))
+    doc.parse("fn k() -> str { try { App.held(); 'no error' } catch (e, message) { message } }")
+    assert 'Already borrowed' in doc.call('k')
 
 def library_functions():
     doc = Doc()
@@ -797,7 +857,7 @@ def cloned():
     del doc; gc.collect()
     assert twin.call('one') == 1, 'still works once the original is gone'
 
-for name, fn in [('empty document', empty_document), ('calls', calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('calls while one waits', calls_while_one_waits), ('waits wake on events', waits_wake_on_events), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('values', values), ('memory limit', memory_limit),
+for name, fn in [('empty document', empty_document), ('calls', calls), ('failed calls', failed_calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('calls while one waits', calls_while_one_waits), ('waits wake on events', waits_wake_on_events), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('async reentry', async_reentry), ('values', values), ('memory limit', memory_limit),
                  ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login), ('AI package', ai_package), ('forwarded stream', forwarded_stream), ('collected', collected), ('cloned', cloned)]:
     check(name, fn)
 print(f'{failed} failed' if failed else 'all ok')

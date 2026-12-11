@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::ops::{Deref, DerefMut};
 use pyo3::{PyTraverseError, PyVisit, exceptions::{PyRuntimeError, PyValueError}, prelude::*, types::PyDict};
 use rustc_hash::{FxHashMap, FxHashSet};
-use crate::{model::{Graph, Profile}, py::{func::{PyFuncs, set_py_lib_func}, value::{py_any_to_val, val_to_py}}, runtime::{HostTask, CallToken, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv, set_wake_hook}};
+use crate::{model::{Graph, Profile}, py::{func::{Driving, PyFuncs, has_host_calls, run_host_calls, set_py_lib_func}, value::{py_any_to_val, val_to_py}}, runtime::{HostTask, CallToken, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv, set_wake_hook}};
 
 
 #[pyclass(frozen)]
@@ -219,6 +219,7 @@ impl Doc {
         let held = py.detach(move || {
             let carried = doc; // the whole wrapper moves in (a closure would capture only its field)
             let mut doc = carried.0;
+            let _driving = Driving::start(); // async library functions wait for this driver to run them
             loop {
                 let graph = &mut doc.graph;
                 let more = loop {
@@ -227,6 +228,13 @@ impl Doc {
                 };
                 if !more { return doc.detached(); }
                 drop(doc);
+                if has_host_calls() {
+                    // async library functions it waits on: run them now, with the document let go (so they can call
+                    // back into it), then go on
+                    run_host_calls();
+                    doc = self.lock_detached();
+                    continue;
+                }
                 // another thread waiting gets its turn: wait for it to take the document (bounded, in case it gave up)
                 let start = std::time::Instant::now();
                 while self.waiting.load(Ordering::Acquire) > 0 && self.owner.load(Ordering::Acquire) == 0
@@ -466,7 +474,7 @@ impl Doc {
         let res = task.result(&mut doc.graph);
         match res {
             Ok(res) => Ok(val_to_py(py, res)),
-            Err(err) => Err(PyValueError::new_err(err.to_string()))
+            Err(err) => Err(call_error(py, &err))
         }
     }
 
@@ -533,7 +541,7 @@ impl Doc {
         let res = task.result(&mut doc.graph);
         match res {
             Ok(res) => Ok(val_to_py(py, res)),
-            Err(err) => Err(PyValueError::new_err(err.to_string()))
+            Err(err) => Err(call_error(py, &err))
         }
     }
 
@@ -669,8 +677,10 @@ impl Doc {
 
     #[pyo3(signature = (lib, name, func, is_async = false))]
     /// Add a Python function as a library function: doc.lib('App', 'total', fn) is App.total(..) in Stof. It belongs
-    /// to this document and runs with the GIL on the thread making the call; it can't call back into the document
-    /// that called it (that raises), but it can call other documents.
+    /// to this document and runs with the GIL on the thread making the call. It can call other documents, but not the
+    /// one that called it (that raises), unless it's async (is_async=True: `await App.total(..)` in Stof). An async
+    /// function runs while its call waits for it, with the document let go, so it can call back into it (get, set,
+    /// call) and other threads' calls run meanwhile.
     pub fn lib(&self, py: Python<'_>, lib: &str, name: &str, func: Py<PyAny>, is_async: bool) -> PyResult<()> {
         let mut doc = self.lock(py)?;
         let mut funcs = self.py_funcs()?;
@@ -1113,12 +1123,28 @@ impl Drop for DocIter {
 }
 
 
+pyo3::create_exception!(pystof, StofError, PyValueError, "A Stof call that failed (Doc.call, Doc.call_source): its message says why, and `value` is what the document threw, when it failed because something threw (Ex. `throw({'kind': 'denied', 'message': 'out of budget'})`), else None. It's a ValueError, as these failures were before.");
+
+
+/// A failed call as a Python StofError: the message the call failed with, and `value`, what the document threw (None
+/// when it failed some other way).
+fn call_error(py: Python<'_>, err: &crate::runtime::Error) -> PyErr {
+    let error = StofError::new_err(err.to_string());
+    let value = match err.thrown() {
+        Some(val) => val_to_py(py, val).unbind(),
+        None => py.None(),
+    };
+    let _ = error.value(py).setattr("value", value);
+    error
+}
+
+
 #[pymodule]
 /// Python module implemented in Rust.
 /// Name must match the lib name in Cargo.toml
 mod pystof {
     #[pymodule_export]
-    use super::{Doc, DocIter};
+    use super::{Doc, DocIter, StofError};
 }
 
 
