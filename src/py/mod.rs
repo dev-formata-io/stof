@@ -861,7 +861,7 @@ impl Doc {
         }
     }
 
-    #[pyo3(signature = (path, fields = false, digest = None, public_key = None, signature = None, removable = false, reads = None, hosts = None, libs = None, time = None, calls = None))]
+    #[pyo3(signature = (path, fields = false, digest = None, public_key = None, signature = None, removable = false, reads = None, hosts = None, libs = None, time = None, calls = None, writes = None))]
     /// Seal an object (path, or a type as "<Name>") and everything under it: its functions can be called but not
     /// changed. With fields, its fields are frozen too. With digest, only if its digest is that; with public_key and
     /// signature, only if the digest is signed by that key (a signature under "stof/seal": Doc.sign(secret,
@@ -869,8 +869,8 @@ impl Doc {
     /// the part is entered), its code reaches only itself and those objects; with hosts, its Http.fetch reaches only
     /// those hosts; with libs, it calls only those libraries (host libraries included); with time (ms), it runs for
     /// at most that long each time it's entered; with calls (function paths), those functions are its gates: it may
-    /// call them, and they run unconfined. Returns the digest.
-    pub fn seal(&self, py: Python<'_>, path: &str, fields: bool, digest: Option<&str>, public_key: Option<&str>, signature: Option<&str>, removable: bool, reads: Option<Vec<String>>, hosts: Option<Vec<String>>, libs: Option<Vec<String>>, time: Option<f64>, calls: Option<Vec<String>>) -> PyResult<String> {
+    /// call them, and they run unconfined; with writes (paths), it may change those objects too. Returns the digest.
+    pub fn seal(&self, py: Python<'_>, path: &str, fields: bool, digest: Option<&str>, public_key: Option<&str>, signature: Option<&str>, removable: bool, reads: Option<Vec<String>>, hosts: Option<Vec<String>>, libs: Option<Vec<String>>, time: Option<f64>, calls: Option<Vec<String>>, writes: Option<Vec<String>>) -> PyResult<String> {
         let mut doc = self.lock(py)?;
         let calls = match calls {
             Some(paths) => Some(doc.graph.seal_calls(&paths).map_err(|error| PyValueError::new_err(error.to_string()))?),
@@ -881,7 +881,7 @@ impl Doc {
             Some(ms) => Some(web_time::Duration::from_micros((ms * 1000.0) as u64)),
             None => None,
         };
-        let options = crate::model::seal::SealOptions { fields, removable, reads, hosts, libs, time, calls };
+        let options = crate::model::seal::SealOptions { fields, removable, reads, writes, hosts, libs, time, calls };
         let res = match (public_key, signature) {
             (Some(key), Some(signature)) => {
                 if let Some(expected) = digest {

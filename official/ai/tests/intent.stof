@@ -370,7 +370,7 @@ Ai IntentTests: {
         assert_eq(self.bill(5), 14, "its functions and its children's, each with its own object as self");
         assert_eq(self.bill(2), 6);
         const prompt = self.providers.get('intent-api').requests[0].get('messages')[0].get('content');
-        assert(prompt.contains("It can call self.billing's functions: `fn charge(units: int) -> int` as self.billing.charge(..), `fn discount(total: int) -> int` as self.billing.rules.discount(..)"), prompt);
+        assert(prompt.contains(`It can call self.billing's functions (${self.billing.path()} in the document): \`fn charge(units: int) -> int\` as self.billing.charge(..), \`fn discount(total: int) -> int\` as self.billing.rules.discount(..)`), prompt);
         assert(prompt.contains('"rate":3'), 'and read its fields');
         self.forget_intent(self.bill);
     }
@@ -435,5 +435,80 @@ Ai IntentTests: {
         let error = null;
         try { ai.resolve('nobody/m'); } catch (e: map) { error = e; }
         assert(error.get('message').contains("no provider named 'nobody'"));
+    }
+
+    record: { first: 'CJ', last: 'Cummings' }
+
+    #[ai(self)]
+    #[model('intent-writes/m')]
+    #[writes(self.record)]
+    #[time(10s)]
+    intent fn clean() -> str { 'combine first and last into a name field, and remove the first and last fields' }
+
+    #[test]
+    fn it_changes_what_it_writes() {
+        self.mock('intent-writes', [
+            self.define("fn clean() -> str { const r = self.record; r.name = `${r.first} ${r.last}`; Obj.remove(r, 'first'); Obj.remove(r, 'last'); r.name }"),
+            {'text': 'Done.'},
+        ]);
+        assert_eq(self.clean(), 'CJ Cummings');
+        assert_eq(self.record.name, 'CJ Cummings', 'its change is kept');
+        assert_null(self.record.first);
+        assert_null(self.record.last);
+        const confined = sealed(self.work(self.clean).code).get('confined')[0];
+        assert(confined.get('writes')[0].ends_with('.record'), 'still sandboxed, with the record to change');
+
+        const prompt = self.providers.get('intent-writes').requests[0].get('messages')[0].get('content');
+        assert(prompt.contains(`The intent is declared on ${self.path()}.`), prompt);
+        assert(prompt.contains(`\`self\` is that object (not ${self.path()})`), 'it is told what self is');
+        assert(prompt.contains('any other path, root included, finds nothing'));
+        assert(prompt.contains(`It can read and change self.record (${self.record.path()} in the document`), 'and where what it changes is');
+        assert_not(prompt.contains("can't change the document"));
+        self.forget_intent(self.clean);
+    }
+
+    #[test]
+    fn a_sandbox_without_writes_says_so() {
+        const work = new Intent { home: 'root.somewhere', reads: [self.record] };
+        const said = work.location();
+        drop(work);
+        assert(said.contains('`self` is that object (not root.somewhere)'), said);
+        assert(said.contains("it can't change the document (only its own object)"), said);
+    }
+
+    trusted_place: { str code: 'for the trusted' }
+
+    #[ai(self)]
+    #[model('intent-trusted/m')]
+    #[trusted]
+    #[examples([([], 15)])]
+    intent fn reach() -> int { 'the length of the code in trusted_place' }
+
+    #[test]
+    fn a_trusted_intent_has_the_whole_document() {
+        self.mock('intent-trusted', [self.define(`fn reach() -> int { ${self.path()}.trusted_place.code.len() }`), {'text': 'Done.'}]);
+        assert_eq(self.reach(), 15, 'a path from root reaches the document');
+        assert_null(sealed(self.work(self.reach).code), 'not sandboxed');
+        const prompt = self.providers.get('intent-trusted').requests[0].get('messages')[0].get('content');
+        assert(prompt.contains("with the document's full access: reach anything by its path from root"), prompt);
+        self.forget_intent(self.reach);
+    }
+
+    #[ai(self)]
+    #[model('intent-reload/m')]
+    intent fn small() -> int { 'one' }
+
+    #[test]
+    fn its_sandbox_comes_back_after_a_load() {
+        self.mock('intent-reload', [self.define('fn small() -> int { 1 }'), {'text': 'Done.'}]);
+        assert_eq(self.small(), 1);
+        const work = self.work(self.small);
+        using loaded = new Intent {};
+        parse(blobify('bstf', work), loaded, 'bstf');   // seals are the host's: a document never carries them
+        assert_null(sealed(loaded.code), 'loaded unsealed');
+        assert_eq(loaded.call([]), 1);
+        assert(sealed(loaded.code) != null, 'sealed again before it runs');
+        assert_eq(sealed(loaded.code).get('confined')[0].get('hosts'), []);
+        self.forget_intent(self.small);
     }
 }

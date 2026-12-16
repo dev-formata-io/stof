@@ -19,7 +19,7 @@ use arcstr::{literal, ArcStr};
 use imbl::{vector, Vector};
 use nom::{branch::alt, bytes::complete::tag, character::complete::{char, multispace0}, combinator::{map, opt}, sequence::{delimited, preceded, terminated}, IResult, Parser};
 use crate::parser::ident::keyword;
-use crate::{parser::statement::declare::{note_declared, pattern}, runtime::instructions::destructure::{DestructureIns, Pattern}, model::stof_std::COPY, parser::{doc::StofParseError, expr::expr, ident::ident, statement::{noscope_block, statement}, types::parse_type, whitespace::whitespace}, runtime::{instruction::{Instruction, Instructions}, instructions::{block::Block, call::FuncCall, nullcheck::NullcheckIns, ops::{Op, OpIns}, whiles::WhileIns, Base}, Num, NumT, Type, Val}};
+use crate::{parser::statement::declare::{note_declared, pattern}, runtime::instructions::destructure::{DestructureIns, Pattern}, model::stof_std::COPY, parser::{doc::StofParseError, expr::expr, ident::ident, statement::{noscope_block, statement}, types::parse_type, whitespace::whitespace}, runtime::{instruction::{Instruction, Instructions}, instructions::{block::Block, call::FuncCall, forin::{ForInItem, ForInStep}, nullcheck::NullcheckIns, ops::{Op, OpIns}, whiles::WhileIns, Base}, Num, NumT, Type, Val}};
 
 
 /// For in loop.
@@ -106,7 +106,7 @@ pub fn for_in_loop(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, S
     let mut vartype = Type::Void;
     if let Some(vt) = inner.typed { vartype = vt; }
 
-    inner_instructions.push(Arc::new(FuncCall {
+    let item_call: Arc<dyn Instruction> = Arc::new(FuncCall {
         func: None,
         search: Some(literal!("iterable.at")),
         stack: false,
@@ -115,7 +115,8 @@ pub fn for_in_loop(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, S
         cnull: true,
         oself: None,
         site: Default::default(),
-    }));
+    });
+    inner_instructions.push(Arc::new(ForInItem { fallback: item_call, as_ref: inner.as_ref })); // the call, natively for a value
 
     if !vartype.empty() { // cast to the right type
         inner_instructions.push(Arc::new(Base::Cast(vartype.clone())));
@@ -140,7 +141,7 @@ pub fn for_in_loop(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, S
         test,
         ins: inner_instructions.instructions.into_iter().collect(),
         declare: Some(Arc::new(Block { ins: declare_instructions.instructions.into_iter().collect() })),
-        inc: Some(Arc::new(Block { ins: inc_instructions.instructions.into_iter().collect() })),
+        inc: Some(Arc::new(ForInStep { fallback: Arc::new(Block { ins: inc_instructions.instructions.into_iter().collect() }) })),
         expanded: Default::default(),
     });
     Ok((input, vector![while_ins]))

@@ -694,12 +694,13 @@ Key::verify(public, 'orders/v1', order, sig);       // true only for these bytes
   'json', msg); const sig = Key::sign(secret, 'messages/v1', box);` and the reader verifies, then
   `Age::parse(reader, box, dest, 'json')`. `Age::parse`/`Age::public` take a `Data<Age>` or the secret key string.
 
-**Confined seals** (`reads`, `hosts`, `libs`, `time`, `calls`) are for code that didn't come from you. While its
+**Confined seals** (`reads`, `writes`, `hosts`, `libs`, `time`, `calls`) are for code that didn't come from you. While its
 code runs (and everything it calls):
 - It finds only itself and the objects in `reads` (paths or `<Type>`s, looked up each time it's entered; objects in
   Stof are kept as their paths). Anything else finds nothing (null): `root.secrets.x`, `super.x`. Types not listed
   can't be used (no `new Type {}` or casts: those read the type's defaults).
-- It changes only itself. What it reads is read-only; no new roots; it can only seal itself. A list or map it reads
+- It changes only itself and the objects in `writes` (looked up like `reads`; Ex. `writes = [self.results]`). What it
+  reads is read-only; no new roots; it can only seal itself. A list or map it reads
   from outside is a copy (`push_back` on it changes the copy, never the field); the same goes for any code reading
   a frozen (`fields: true`) field.
 - Calling a function elsewhere fails (even a function value it was handed). Listed code (Ex. `<Helpers>`) can be
@@ -736,7 +737,7 @@ goes (a plugin turned on, a tool for one task).
 
 **Inspect:** `sealed(obj)` (Stof map) / `doc.sealed(path)` (JS object, Python dict) / `graph.seal_info(node)`: null
 when not sealed, else `part` (path of the object sealed: this one or one around it), `fields`, `removable`,
-`confined` (list of `{ reads, hosts, libs, time, calls }`; `time` in ms, `calls` as function paths).
+`confined` (list of `{ reads, writes, hosts, libs, time, calls }`; `time` in ms, `calls` as function paths).
 
 **Gates** (`calls`): functions outside the part that its code may call, and that run unconfined, as themselves: an
 API you give it (Ex. one that signs a request with a key the part never sees, or reads one record it may have).
@@ -753,10 +754,14 @@ API you give it (Ex. one that signs a request with a key the part never sees, or
 
 **Untrusted source:** parse code you didn't write with the `untrusted` profile (`parse(src, obj, 'stof',
 'untrusted')`, `doc.parse(src, 'stof', node, 'untrusted')`): declarations only. Nothing runs while it's parsed (field
-and attribute values must be literals; no `#[init]`, and no `#[dropped]`, which would run when the host removes it),
-it imports nothing, and it declares no `#[type]`s (types are found by name across the document), roots, or binary
-data (`data |..|`). Otherwise parsing runs expressions (`leak: root.secrets.key`) before any seal is
-on. Parse into a fresh object (drop it if the parse fails), then seal it confined before calling it.
+and attribute values must be literals; no `#[init]`, no `#[main]`, and no `#[dropped]`, which would run when the host
+removes it), it imports nothing, and it declares no `#[type]`s (types are found by name across the document), roots,
+or binary data (`data |..|`). Otherwise parsing runs expressions (`leak: root.secrets.key`) before any seal is
+on. Until it's sealed, its functions run confined to nothing (their own object, no libraries, no network, no gates)
+and document scans (`funcs()`, a host running functions by attribute) skip them, so code that runs between the parse
+and the seal (Ex. another process sending an event) can't find or use them; its seal then decides what it reaches.
+Parse into a fresh object (drop it if the parse fails), then seal it confined before calling it. A copy of a sealed
+part (`copy`) is sealed and confined the same way.
 
 A typical plugin, end to end:
 ```typescript
@@ -819,9 +824,12 @@ fn main() {
 - `anthropic` and `openai` set themselves up: a model named `'anthropic/..'` needs only a key named `anthropic`
   (`Http::secret('anthropic', key, ['api.anthropic.com'])` in the document, or the host's `secret(..)`).
 - Intents (`intent fn`, below) run with an Ai as the executor (`#[intents] Ai writer: { intent_model: '..' }`): its
-  model writes the function in Stof on the first call, in a sandbox: it reads only `#[reads(obj)]`, calls only
-  `#[calls(fn or obj)]` (an object grants every function in it, its children's included), uses the pure libraries plus `#[libs([..])]` (`'all'` for
-  any, in development), reaches only `#[hosts]`, for `#[time]` per call. It must pass its
+  model writes the function in Stof on the first call, in a sandbox: it reads only `#[reads(obj)]`, changes only its
+  own object and `#[writes(obj)]`, calls only `#[calls(fn or obj)]` (an object grants every function in it, its
+  children's included), uses the pure libraries plus `#[libs([..])]` (`'all'` for any, in development), reaches only
+  `#[hosts]`, for `#[time]` per call. In the sandbox `self` is the code's own object (what it's given is
+  `self.<name>`), not the one the intent is declared on, and a path to anything else (`root` too) finds nothing.
+  `#[trusted]` skips the sandbox (the code runs with the whole document). It must pass its
   `#[examples([([args], result)])]` and `#[checks(fn)]`; later calls run it with no model. `#[each]` has the model
   answer on every call instead. `writer.build_intents()` (from a `#[load]` function) writes them ahead;
   `write: false` only runs what was written; `writer.intent_source(self.f)` is the code.

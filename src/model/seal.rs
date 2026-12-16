@@ -36,8 +36,9 @@
 //! - `removable`: the sealed object can still be removed whole (dropped), though nothing in it can change and it
 //!   can't be moved or renamed. For code that comes and goes (Ex. a provider's capabilities, removed when access
 //!   ends).
-//! - confined (`reads`, `hosts`, `libs`, `time`, `calls`): code in the sealed part (and everything it calls) reaches
-//!   only the sealed part itself and the objects listed in `reads`, changes only the sealed part, the Http library
+//! - confined (`reads`, `writes`, `hosts`, `libs`, `time`, `calls`): code in the sealed part (and everything it calls)
+//!   reaches only the sealed part itself and the objects listed in `reads` and `writes`, changes only the sealed part
+//!   and the objects in `writes`, the Http library
 //!   reaches only the listed `hosts`, it calls only the libraries listed in `libs` (host libraries included), it runs
 //!   for at most `time` each time it's entered, and the functions in `calls` (gates) are its only way out: they run
 //!   unconfined, as themselves. See `Confine`. For code from somewhere else that shouldn't see the rest of the
@@ -50,6 +51,12 @@
 //! has the same digest there. A host checks it against the digest it expects, or verifies an Ed25519 `signature`
 //! over it (`verify`), Ex. for an engine shipped as a document. It's computed only when asked for (a few milliseconds
 //! for a large part).
+//!
+//! Source parsed with the `untrusted` profile is held until it's sealed: its functions run confined to nothing (their
+//! own object, no libraries, no network, no gates) and document scans skip them, from the parse until `seal` is
+//! called on an object holding them (see `Graph::hold_untrusted`). Other code running between the parse and the seal
+//! (Ex. another process sending an event) can't find or run them with the document's access. A copy of a sealed
+//! part (`copy`) is sealed the same way, as a part of its own (see `Graph::carry_seals`).
 //!
 //! Signatures (`sign`, `verify`, `generate_key`, `public_key`) are Ed25519 over a message's exact bytes, under a
 //! context that names what they're for (Ex. "orders/v1"), so one made for one purpose is never valid for another. A
@@ -118,6 +125,8 @@ pub struct Seals {
     /// Objects made by a change that was refused (Ex. `new {}` in a part sealed with its fields): they're removed when
     /// the refusal is reported, so a refused change never grows the document.
     pub refused: Vec<NodeRef>,
+    /// Functions from untrusted source that no seal covers yet, each confined to nothing (see `Graph::hold_untrusted`).
+    pub held: FxHashMap<DataRef, Arc<Confine>>,
 }
 
 
@@ -145,7 +154,7 @@ impl SealInfo {
             let time = confine.time.map(|time| time.as_millis() as u64);
             let mut calls: Option<Vec<String>> = confine.calls.as_ref().map(|calls| calls.iter().map(|func| graph.func_path(func)).collect());
             if let Some(calls) = &mut calls { calls.sort(); }
-            serde_json::json!({ "reads": confine.reads, "hosts": hosts, "libs": libs, "time": time, "calls": calls })
+            serde_json::json!({ "reads": confine.reads, "writes": confine.writes, "hosts": hosts, "libs": libs, "time": time, "calls": calls })
         }).collect();
         serde_json::json!({
             "part": self.part.node_path(graph, true).map(|path| path.join(".")).unwrap_or_default(),
@@ -176,6 +185,7 @@ impl SealInfo {
             };
             let mut map = OrdMap::new();
             map.insert(Item::new(Val::Str("reads".into())), Item::new(list(&confine.reads)));
+            map.insert(Item::new(Val::Str("writes".into())), Item::new(list(&Some(confine.writes.clone()))));
             map.insert(Item::new(Val::Str("hosts".into())), Item::new(list(&hosts)));
             map.insert(Item::new(Val::Str("libs".into())), Item::new(list(&libs)));
             map.insert(Item::new(Val::Str("time".into())), Item::new(time));
@@ -206,6 +216,9 @@ pub struct SealOptions {
     /// the part is entered, so an object replaced at a path is still the one it reads (Some, even empty: it reads
     /// only itself).
     pub reads: Option<Vec<String>>,
+    /// Objects (paths, or types as `<Name>`) the part's code may change too, besides its own part, looked up like
+    /// `reads`. Giving any confines the part (to `reads`, or to only itself and these when there are none).
+    pub writes: Option<Vec<String>>,
     /// Confine the part's network access to these hosts (Some, even empty: no network).
     pub hosts: Option<Vec<String>>,
     /// Confine the part's code to these libraries, by name (Ex. "Str", "Http", or a host's own library), host
@@ -226,7 +239,8 @@ pub struct SealOptions {
 /// With `reads`, the code finds only the sealed part and the listed objects (and everything under them): a path to
 /// anything else finds nothing, calling a function elsewhere fails, and so does handing an object elsewhere to a
 /// library function (Ex. `stringify`), or a library function handing one back (Ex. `Obj.parent`). It changes only
-/// the sealed part (the listed objects are read-only to it) and makes no new roots. With `hosts`, `Http.fetch`
+/// the sealed part (the objects in `reads` are read-only to it) and makes no new roots. With `writes`, it also reads
+/// and changes the objects listed there (and everything under them). With `hosts`, `Http.fetch`
 /// reaches only those hosts (and the document's own allowlist still applies). With `libs`, it calls only the listed
 /// libraries (Ex. `Str`, `Http`), the host's own libraries included, so a document's code can't use a host function
 /// (Ex. one that signs with the host's key) it wasn't given. With `time`, it runs for at most that long each time
@@ -249,6 +263,8 @@ pub struct Confine {
     pub root: NodeRef,
     /// Paths (or `<Type>`s) of what the code may read besides its own part (None: reads and changes aren't limited).
     pub reads: Option<Vec<String>>,
+    /// Paths (or `<Type>`s) of what the code may change (and read) besides its own part, when `reads` limits it.
+    pub writes: Vec<String>,
     /// Hosts `Http.fetch` may reach (None: not limited beyond the document's allowlist).
     pub hosts: Option<Arc<FxHashSet<String>>>,
     /// Libraries the code may call (None: any).
@@ -267,6 +283,7 @@ impl Confine {
             ended: Default::default(),
             root: self.root.clone(),
             reads: self.reads.as_ref().map(|paths| paths.iter().filter_map(|path| graph.seal_target(path).ok()).collect()),
+            writes: self.writes.iter().filter_map(|path| graph.seal_target(path).ok()).collect(),
             hosts: self.hosts.clone(),
             libs: self.libs.clone(),
             deadline: self.time.map(|time| web_time::Instant::now() + time),
@@ -288,6 +305,8 @@ pub struct Reach {
     pub root: NodeRef,
     /// What the code may read besides its own part (None: reads and changes aren't limited).
     pub reads: Option<Vec<NodeRef>>,
+    /// What the code may change (and read) besides its own part, when `reads` limits it.
+    pub writes: Vec<NodeRef>,
     /// Hosts `Http.fetch` may reach.
     pub hosts: Option<Arc<FxHashSet<String>>>,
     /// Libraries the code may call (None: any).
@@ -332,9 +351,10 @@ impl Reach {
         self.changes(graph, node) || reads.iter().any(|read| node == read || node.child_of(graph, read))
     }
 
-    /// May the code change this object (its own part)?
+    /// May the code change this object (its own part, or one in `writes`)?
     pub fn changes(&self, graph: &Graph, node: &NodeRef) -> bool {
         self.reads.is_none() || node == &self.root || node.child_of(graph, &self.root)
+            || self.writes.iter().any(|write| node == write || node.child_of(graph, write))
     }
 
     /// May the code send a request to this URL's host?
@@ -400,6 +420,7 @@ impl Graph {
     /// seal: frozen fields stay frozen, an object sealed without `removable` stays that way, and confinements add up.
     /// Returns the part's digest.
     pub fn seal_with(&mut self, node: &NodeRef, options: &SealOptions) -> Result<String, Error> {
+        crate::model::shape::shape_changed();
         if !node.node_exists(self) { return Err(Error::Sealed("there's no object to seal".into())); }
         // gates are functions outside the part: one inside it would run the part's own code unconfined
         for gate in options.calls.iter().flatten() {
@@ -412,14 +433,17 @@ impl Graph {
         }
         let digest = self.digest(node, options.fields)?;
         let nodes = self.all_child_nodes(node, true);
+        self.release_held(&nodes.iter().cloned().collect());
         let mut types = FxHashSet::default();
         for (name, typed) in &self.typemap {
             if typed.iter().any(|ty| nodes.contains(ty)) { types.insert(name.clone()); }
         }
-        let confine = if options.reads.is_some() || options.hosts.is_some() || options.libs.is_some() || options.time.is_some() || options.calls.is_some() {
+        let confine = if options.reads.is_some() || options.writes.is_some() || options.hosts.is_some() || options.libs.is_some() || options.time.is_some() || options.calls.is_some() {
             Some(Arc::new(Confine {
                 root: node.clone(),
-                reads: options.reads.clone(),
+                // what it may change is only limited when what it may read is: writes alone confine it to them
+                reads: if options.writes.is_some() { Some(options.reads.clone().unwrap_or_default()) } else { options.reads.clone() },
+                writes: options.writes.clone().unwrap_or_default(),
                 hosts: options.hosts.as_ref().map(|hosts| Arc::new(hosts.iter().map(|host| host.trim().to_lowercase()).collect())),
                 libs: options.libs.as_ref().map(|libs| Arc::new(libs.iter().map(|lib| lib.trim().to_string()).collect())),
                 time: options.time,
@@ -506,6 +530,7 @@ impl Graph {
 
     /// Unseal an object sealed with `seal` (and everything `seal` sealed under it). Host only: documents can't.
     pub fn unseal(&mut self, node: &NodeRef) {
+        crate::model::shape::shape_changed();
         if !self.seals.roots.contains(node) { return; }
         let nodes = self.all_child_nodes(node, true);
         let mut roots = self.seals.roots.clone();
@@ -544,7 +569,7 @@ impl Graph {
     /// arrow functions that sealed code evaluates (they're runtime values, under new random names), and attaching a
     /// host's `call_source` functions for the call. Nothing a document can reach.
     pub(crate) fn without_seals<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
-        if self.seals.nodes.is_empty() { return f(self); }
+        if !self.guarding() { return f(self); }
         let seals = std::mem::take(&mut self.seals);
         let confined = std::mem::take(&mut self.confined);
         let res = f(self);
@@ -557,6 +582,7 @@ impl Graph {
 
     /// Forget the seals on objects that were removed from the graph (after `remove_node`).
     pub(crate) fn forget_seals(&mut self, removed: &[NodeRef]) {
+        crate::model::shape::shape_changed();
         if self.seals.nodes.is_empty() || !removed.iter().any(|nref| self.seals.nodes.contains_key(nref)) { return; }
         let seals = Arc::make_mut(&mut self.seals);
         for nref in removed {
@@ -570,6 +596,102 @@ impl Graph {
             .map(|(name, _)| name.clone())
             .collect();
         Arc::make_mut(&mut self.seals).types = types;
+    }
+
+    /// Hold a function just parsed from untrusted source on this object until a seal covers it: until then it runs
+    /// confined to nothing (its own object, no libraries, no network, no gates), and document scans (`funcs()`, a
+    /// host running functions by attribute) skip it, so code that runs between the parse and the seal can't find it
+    /// or run it with the document's access. `seal` on the object (or one around it) releases it to that seal. One
+    /// parsed into a confined part is confined by the part already.
+    pub(crate) fn hold_untrusted(&mut self, func: &DataRef, node: &NodeRef) {
+        if !self.node_confines(node).is_empty() { return; }
+        crate::model::shape::shape_changed();
+        let nothing = Arc::new(Confine {
+            root: node.clone(),
+            reads: Some(Vec::new()),
+            writes: Vec::new(),
+            hosts: Some(Default::default()),
+            libs: Some(Default::default()),
+            time: None,
+            calls: Some(Default::default()),
+        });
+        Arc::make_mut(&mut self.seals).held.insert(func.clone(), nothing);
+    }
+
+    /// The confinements of the sealed parts an object is in (it, or an object around it, was sealed confined).
+    fn node_confines(&self, node: &NodeRef) -> Vec<Arc<Confine>> {
+        let mut found = Vec::new();
+        if self.seals.confines.is_empty() { return found; }
+        let mut current = Some(node.clone());
+        while let Some(nref) = current {
+            if let Some(confines) = self.seals.confines.get(&nref) { found.extend(confines.iter().cloned()); }
+            current = nref.node_parent(self);
+        }
+        found
+    }
+
+    /// Release held functions (see `hold_untrusted`) on these objects to the seal that now covers them, and forget
+    /// ones no longer in the graph.
+    fn release_held(&mut self, nodes: &FxHashSet<NodeRef>) {
+        if self.seals.held.is_empty() { return; }
+        let released: Vec<DataRef> = self.seals.held.keys()
+            .filter(|dref| dref.data(self).is_none_or(|data| data.nodes.iter().any(|node| nodes.contains(node))))
+            .cloned()
+            .collect();
+        if released.is_empty() { return; }
+        let seals = Arc::make_mut(&mut self.seals);
+        for dref in released { seals.held.remove(&dref); }
+    }
+
+    /// Forget held functions that are no longer in the graph (after a removal).
+    pub(crate) fn forget_held(&mut self) {
+        if self.seals.held.is_empty() || self.seals.held.keys().all(|dref| dref.data_exists(self)) { return; }
+        let gone: Vec<DataRef> = self.seals.held.keys().filter(|dref| !dref.data_exists(self)).cloned().collect();
+        let seals = Arc::make_mut(&mut self.seals);
+        for dref in gone { seals.held.remove(&dref); }
+    }
+
+    /// Seal copies the way their originals are (`copied`: each original object and its copy, the copied one first):
+    /// sealed objects are sealed (fields frozen when theirs were), and the confinements their code ran under (their
+    /// own part's, or one around the original that the copy isn't in) confine the copy as a part of its own,
+    /// removable so whoever copied it can drop it. Held functions (see `hold_untrusted`) stay held on the copy.
+    /// Without this a copy of a sealed part would be a plain object: its code unconfined, found by document scans.
+    pub(crate) fn carry_seals(&mut self, copied: &[(NodeRef, NodeRef)]) {
+        if !self.confining() && self.seals.nodes.is_empty() { return; }
+        let Some((top_from, top_to)) = copied.first().cloned() else { return };
+        crate::model::shape::shape_changed();
+        // confinements around the copied object (not in what was copied): they go on the copy's top
+        let around = top_from.node_parent(self).map(|parent| self.node_confines(&parent)).unwrap_or_default();
+        let top_sealed = self.seals.nodes.contains_key(&top_from) && !self.seals.roots.contains(&top_from);
+        let rooted = |confine: &Arc<Confine>, root: &NodeRef| Arc::new(Confine { root: root.clone(), ..(**confine).clone() });
+        let mut held = Vec::new();
+        for (from, to) in copied {
+            for (name, dref) in from.node(self).map(|node| node.data.iter().map(|(name, dref)| (name.clone(), dref.clone())).collect::<Vec<_>>()).unwrap_or_default() {
+                if self.seals.held.contains_key(&dref) {
+                    if let Some(copy) = to.node(self).and_then(|node| node.data.get(&name)).cloned() { held.push((copy, to.clone())); }
+                }
+            }
+        }
+        let seals = Arc::make_mut(&mut self.seals);
+        for (from, to) in copied {
+            if let Some(frozen) = seals.nodes.get(from).copied() { seals.nodes.insert(to.clone(), frozen); }
+            if seals.roots.contains(from) {
+                seals.roots.insert(to.clone());
+                seals.removable.insert(to.clone());
+                if let Some(confines) = seals.confines.get(from).cloned() {
+                    seals.confines.insert(to.clone(), confines.iter().map(|confine| rooted(confine, to)).collect());
+                }
+            }
+        }
+        if top_sealed {
+            seals.roots.insert(top_to.clone());
+            seals.removable.insert(top_to.clone());
+        }
+        if !around.is_empty() {
+            let confines = seals.confines.entry(top_to.clone()).or_default();
+            confines.extend(around.iter().map(|confine| rooted(confine, &top_to)));
+        }
+        for (func, node) in held { self.hold_untrusted(&func, &node); }
     }
 
     #[inline]
@@ -640,7 +762,7 @@ impl Graph {
     /// Values read from such a field are copies (see `Graph::field_var`), so changing a list, map, set, or tuple
     /// in place (Ex. `push_back`) can't change the field behind the seal checks. Never refuses.
     pub(crate) fn guarded(&self, dref: &DataRef) -> bool {
-        if self.seals.nodes.is_empty() { return false; }
+        if !self.guarding() { return false; }
         if !self.confined.is_empty() && !dref.data(self).is_some_and(|data| data.nodes.iter().all(|node| self.confined_changes(node))) {
             return true;
         }
@@ -724,9 +846,26 @@ impl Graph {
         self.confined.iter().filter_map(|confine| confine.hosts.clone()).collect()
     }
 
-    /// The confinements of the sealed parts a function belongs to (it's on an object in or under them).
+    #[inline]
+    /// Must changes be checked: is anything sealed, or any untrusted source held (see `hold_untrusted`)? When not,
+    /// every change goes ahead without a check.
+    pub fn guarding(&self) -> bool {
+        !self.seals.nodes.is_empty() || !self.seals.held.is_empty()
+    }
+
+    #[inline]
+    /// Does any code run confined (a confined seal, or untrusted source not sealed yet)? When not, calls skip every
+    /// confinement check.
+    pub fn confining(&self) -> bool {
+        !self.seals.confines.is_empty() || !self.seals.held.is_empty()
+    }
+
+    /// The confinements of the sealed parts a function belongs to (it's on an object in or under them), and its own
+    /// when it's untrusted source not sealed yet.
     pub fn func_confines(&self, func: &DataRef) -> Vec<Arc<Confine>> {
         let mut found: Vec<Arc<Confine>> = Vec::new();
+        if !self.confining() { return found; }
+        if let Some(held) = self.seals.held.get(func) { found.push(held.clone()); }
         if self.seals.confines.is_empty() { return found; }
         let Some(data) = func.data(self) else { return found };
         for node in &data.nodes {
@@ -800,7 +939,7 @@ impl Graph {
 
     /// May this data be put on this node (as `name`)? Refuses (see `refuse`) when not.
     pub(crate) fn may_insert(&mut self, node: &NodeRef, name: &str, data: &crate::model::Data) -> bool {
-        if self.seals.nodes.is_empty() { return true; }
+        if !self.guarding() { return true; }
         if !self.confined.is_empty() && !self.confined_change(node) { return false; }
         // the same ID replaces data that's already in the graph, wherever it is
         if self.data.contains_key(&data.id) && self.sealed_anywhere(&data.id) {
@@ -838,7 +977,7 @@ impl Graph {
 
     /// May this data be removed (from this node, or from every node)? Refuses when not.
     pub(crate) fn may_remove(&mut self, dref: &DataRef, node: Option<&NodeRef>) -> bool {
-        if self.seals.nodes.is_empty() { return true; }
+        if !self.guarding() { return true; }
         if !self.confined_change_data(dref, node) { return false; }
         let sealed = match node {
             Some(node) => self.sealed_data(node, dref),
@@ -853,7 +992,7 @@ impl Graph {
 
     /// May this data change (renamed, set, or written to)? Refuses when not.
     pub(crate) fn may_change(&mut self, dref: &DataRef) -> bool {
-        if self.seals.nodes.is_empty() { return true; }
+        if !self.guarding() { return true; }
         if !self.confined_change_data(dref, None) { return false; }
         if !self.sealed_anywhere(dref) { return true; }
         let name = dref.data_name(self).map(|name| name.to_string()).unwrap_or_default();
@@ -863,7 +1002,7 @@ impl Graph {
     /// May this object be removed? Not when it's sealed or holds something sealed, unless it was sealed
     /// `removable` (and nothing else seals it or anything under it). Refuses when not.
     pub(crate) fn may_remove_node(&mut self, node: &NodeRef) -> bool {
-        if self.seals.nodes.is_empty() { return true; }
+        if !self.guarding() { return true; }
         if !self.confined.is_empty() && !self.confined_change(node) { return false; }
         if self.removable_whole(node) || self.holds_only_removable(node) { return true; }
         self.may_move_node(node)
@@ -887,7 +1026,7 @@ impl Graph {
 
     /// May this object be removed, moved, or renamed (it isn't sealed and holds nothing sealed)? Refuses when not.
     pub(crate) fn may_move_node(&mut self, node: &NodeRef) -> bool {
-        if self.seals.nodes.is_empty() { return true; }
+        if !self.guarding() { return true; }
         if !self.confined.is_empty() && !self.confined_change(node) { return false; }
         let sealed = self.seals.nodes.contains_key(node)
             || self.seals.roots.iter().any(|root| root.child_of(self, node));
@@ -1182,7 +1321,7 @@ fn base64(bytes: &[u8]) -> String {
 
 /// A new secret key (base64, 32 bytes from the system's secure random source). Share only its `public_key`.
 pub fn generate_key() -> String {
-    base64(&nanoid::rngs::default(32))
+    base64(&crate::model::sid::os_random(32))
 }
 
 /// The public key (base64) for a secret key.

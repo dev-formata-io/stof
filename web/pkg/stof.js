@@ -345,7 +345,7 @@ export class Stof {
      * its code reaches only itself and those objects; with `hosts`, its Http.fetch reaches only those hosts; with
      * `libs`, it calls only those libraries (host libraries included); with `time` (ms), it runs for at most that
      * long each time it's entered; with `calls` (function paths), those functions are its gates: it may call them,
-     * and they run unconfined (see `model::seal::Confine`).
+     * and they run unconfined (see `model::seal::Confine`); with `writes` (paths), it may change those objects too.
      * @param {string} path
      * @param {boolean | null} [fields]
      * @param {string | null} [expected]
@@ -357,11 +357,12 @@ export class Stof {
      * @param {string[] | null} [libs]
      * @param {number | null} [time]
      * @param {string[] | null} [calls]
+     * @param {string[] | null} [writes]
      * @returns {string}
      */
-    seal(path, fields, expected, public_key, signature, removable, reads, hosts, libs, time, calls) {
-        let deferred10_0;
-        let deferred10_1;
+    seal(path, fields, expected, public_key, signature, removable, reads, hosts, libs, time, calls, writes) {
+        let deferred11_0;
+        let deferred11_1;
         try {
             const ptr0 = passStringToWasm0(path, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             const len0 = WASM_VECTOR_LEN;
@@ -379,18 +380,20 @@ export class Stof {
             var len6 = WASM_VECTOR_LEN;
             var ptr7 = isLikeNone(calls) ? 0 : passArrayJsValueToWasm0(calls, wasm.__wbindgen_malloc);
             var len7 = WASM_VECTOR_LEN;
-            const ret = wasm.stof_seal(this.__wbg_ptr, ptr0, len0, isLikeNone(fields) ? 0xFFFFFF : fields ? 1 : 0, ptr1, len1, ptr2, len2, ptr3, len3, isLikeNone(removable) ? 0xFFFFFF : removable ? 1 : 0, ptr4, len4, ptr5, len5, ptr6, len6, !isLikeNone(time), isLikeNone(time) ? 0 : time, ptr7, len7);
-            var ptr9 = ret[0];
-            var len9 = ret[1];
+            var ptr8 = isLikeNone(writes) ? 0 : passArrayJsValueToWasm0(writes, wasm.__wbindgen_malloc);
+            var len8 = WASM_VECTOR_LEN;
+            const ret = wasm.stof_seal(this.__wbg_ptr, ptr0, len0, isLikeNone(fields) ? 0xFFFFFF : fields ? 1 : 0, ptr1, len1, ptr2, len2, ptr3, len3, isLikeNone(removable) ? 0xFFFFFF : removable ? 1 : 0, ptr4, len4, ptr5, len5, ptr6, len6, !isLikeNone(time), isLikeNone(time) ? 0 : time, ptr7, len7, ptr8, len8);
+            var ptr10 = ret[0];
+            var len10 = ret[1];
             if (ret[3]) {
-                ptr9 = 0; len9 = 0;
+                ptr10 = 0; len10 = 0;
                 throw takeFromExternrefTable0(ret[2]);
             }
-            deferred10_0 = ptr9;
-            deferred10_1 = len9;
-            return getStringFromWasm0(ptr9, len9);
+            deferred11_0 = ptr10;
+            deferred11_1 = len10;
+            return getStringFromWasm0(ptr10, len10);
         } finally {
-            wasm.__wbindgen_free(deferred10_0, deferred10_1, 1);
+            wasm.__wbindgen_free(deferred11_0, deferred11_1, 1);
         }
     }
     /**
@@ -1432,7 +1435,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 11856, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 11505, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_3b9afeaa82ee37f3___convert__closures_____invoke___wasm_bindgen_3b9afeaa82ee37f3___JsValue__core_608f92abc48d28da___result__Result_____wasm_bindgen_3b9afeaa82ee37f3___JsError___true_);
             return ret;
         },

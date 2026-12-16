@@ -20,6 +20,7 @@ use arcstr::ArcStr;
 use serde::{Deserialize, Serialize};
 use parking_lot::{ArcRwLockReadGuard, ArcRwLockWriteGuard, RawRwLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::runtime::{Item, Slot};
+use crate::model::shape::Shaped;
 use crate::{model::{DataRef, Graph, NodeRef, SId}, runtime::{Error, Type, Val, ValRef, value::HOLDS_ITSELF}};
 
 
@@ -105,8 +106,8 @@ impl Deref for ValRead<'_> {
 /// A variable's value, to change in place: the value itself, or a write lock on its shared cell.
 pub enum ValWrite<'a> {
     Inline(&'a mut Val),
-    Shared(RwLockWriteGuard<'a, Val>),
-    Boxed(ArcRwLockWriteGuard<RawRwLock, Val>),
+    Shared(Shaped<RwLockWriteGuard<'a, Val>>),
+    Boxed(Shaped<ArcRwLockWriteGuard<RawRwLock, Val>>),
 }
 impl Deref for ValWrite<'_> {
     type Target = Val;
@@ -314,6 +315,8 @@ impl Variable {
         if Arc::strong_count(&cell.0) == 1 && Arc::weak_count(&cell.0) == 0 {
             *cell.write() = val;
         } else {
+            let before = crate::model::shape::shape_of(&cell.0.read());
+            crate::model::shape::value_changed(before, &val);
             *cell = ValRef::new(val);
         }
     }
@@ -321,6 +324,27 @@ impl Variable {
     /// Try to set this variable.
     /// Will error if not able to set.
     pub fn set(&mut self, var: &Variable, graph: &mut Graph, context: Option<NodeRef>) -> Result<(), Error> {
+        // the most common set (Ex. `i += 1`): a number, bool, string, or null, into a variable that holds its own value
+        // of the same type (or no declared type): what set_value does, without its cases (nothing else can see it)
+        if self.mutable {
+            if let (Cell::Inline(held), Cell::Inline(new)) = (&mut self.cell, &var.cell) {
+                if matches!(new, Val::Num(_) | Val::Bool(_) | Val::Str(_) | Val::Null) && self.vtype.as_ref().is_none_or(|vtype| **vtype == new.spec_type(graph)) {
+                    *held = new.clone();
+                    return Ok(());
+                }
+            }
+        }
+        // an object, function, or data assigned (or assigned over) can change what a name finds (see model::shape);
+        // a write in place counts itself, this is for a variable given a new cell
+        // (a value held only by this variable is a local's, which no name finds through)
+        let inline = matches!(self.cell, Cell::Inline(_));
+        let before = if inline { None } else { crate::model::shape::shape_of(&self.read()) };
+        let res = self.set_value(var, graph, context);
+        if !inline || !matches!(self.cell, Cell::Inline(_)) { crate::model::shape::value_changed(before, &self.read()); }
+        res
+    }
+
+    fn set_value(&mut self, var: &Variable, graph: &mut Graph, context: Option<NodeRef>) -> Result<(), Error> {
         if self.mutable {
             if var.by_ref() {
                 self.cell = var.cell.clone();
@@ -448,36 +472,37 @@ impl Variable {
     /// unless it's loaded or held by reference, and anything else shares this variable's cell. A reference needs a
     /// shared cell to give out, so a variable held by itself is loaded with `load`, which can make one.
     pub fn stack_var(&self, by_ref: bool) -> Self {
-        let mut copy = self.clone();
-        match &self.cell {
-            Cell::Inline(_) => {
+        // the copy's cell, made once (not a clone of this one that's then replaced)
+        let cell = match &self.cell {
+            Cell::Inline(val) => {
                 debug_assert!(!by_ref, "a reference to a value that isn't in a shared cell (load it with Variable::load)");
+                Cell::Inline(val.clone())
             },
             Cell::Shared(cell) => {
-                let held = cell.read();
-                if held.val_type() && !cell.1 && !by_ref {
-                    copy.cell = Cell::Inline(held.clone());
-                } else if by_ref && !cell.1 {
+                if by_ref || cell.1 {
                     let mut shared = cell.clone();
-                    shared.1 = true;
-                    copy.cell = Cell::Shared(shared);
+                    shared.1 = true; // a reference (by_ref), or already one
+                    Cell::Shared(shared)
+                } else {
+                    let held = cell.read();
+                    if held.val_type() { Cell::Inline(held.clone()) } else { drop(held); Cell::Shared(cell.clone()) }
                 }
             },
             Cell::Boxed(held, is_ref) => {
                 if by_ref || *is_ref {
                     // a reference shares the box (and loading a reference gives the same reference, as before)
-                    copy.cell = Cell::Boxed(held.clone(), true);
+                    Cell::Boxed(held.clone(), true)
                 } else {
                     // the value it holds now: a copy of a value type, else its cell (not the box)
-                    let cell = held.read().clone();
-                    let val = cell.read();
-                    copy.cell = if val.val_type() { Cell::Inline(val.clone()) } else { Cell::Shared(ValRef(cell.0.clone(), false)) };
+                    let boxed = held.read();
+                    let val = boxed.read();
+                    if val.val_type() { Cell::Inline(val.clone()) } else { drop(val); Cell::Shared(ValRef(boxed.0.clone(), false)) }
                 }
             },
             // loading a reference gives the same reference
-            Cell::Slot(_) => {},
-        }
-        copy
+            Cell::Slot(slot) => Cell::Slot(slot.clone()),
+        };
+        Self { cell, mutable: self.mutable, vtype: self.vtype.clone() }
     }
 
     /// Load this variable onto the stack (see `stack_var`): a reference (`&x`) shares the variable itself, putting
@@ -494,6 +519,15 @@ impl Variable {
             Cell::Boxed(..) | Cell::Slot(_) => {},
         }
         self.stack_var(by_ref)
+    }
+
+    #[inline(always)]
+    /// The number this variable holds itself (not in a shared cell), to change in place (Ex. `i += 1`).
+    pub(crate) fn own_num_mut(&mut self) -> Option<&mut crate::runtime::Num> {
+        match &mut self.cell {
+            Cell::Inline(Val::Num(num)) => Some(num),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -521,7 +555,7 @@ impl Variable {
         match &mut self.cell {
             Cell::Inline(val) => ValWrite::Inline(val),
             Cell::Shared(cell) => ValWrite::Shared(cell.write()),
-            Cell::Boxed(held, _) => ValWrite::Boxed(held.read().0.write_arc()),
+            Cell::Boxed(held, _) => ValWrite::Boxed(Shaped::new(held.read().0.write_arc())),
             Cell::Slot(slot) => Self::write_slot(slot),
         }
     }
@@ -543,7 +577,7 @@ impl Variable {
     /// the collection; a place that's gone changes nothing.
     fn write_slot(slot: &Slot) -> ValWrite<'static> {
         let cell = slot.share().unwrap_or_else(|| ValRef::new(Val::Null));
-        ValWrite::Boxed(cell.0.write_arc())
+        ValWrite::Boxed(Shaped::new(cell.0.write_arc()))
     }
 
     /// This variable (its type, and whether it's mutable) holding `val`: held by itself if this variable's value is,
@@ -686,10 +720,17 @@ impl Variable {
     #[inline]
     /// Cast this variable to a new type.
     pub fn cast(&mut self, target: &Type, graph: &mut Graph, context: Option<NodeRef>) -> Result<(), Error> {
-        // already that type (most casts: an argument, a declared variable): nothing to change, so no write lock (an
-        // object's cast can do more than check its type, so it always runs)
-        { let val = self.read(); if !val.obj() && val.is_type(target, graph) { return Ok(()); } }
+        // already that type (most casts: an argument, a declared variable): nothing to change, so no write lock
+        if self.is_type_of(target, graph) { return Ok(()); }
         self.write().cast(target, graph, context)
+    }
+
+    #[inline]
+    /// Would a cast to this type leave this variable as it is (it's already of the type)? Never for an object (its
+    /// cast can do more than check its type, so it always runs).
+    pub fn is_type_of(&self, target: &Type, graph: &Graph) -> bool {
+        let val = self.read();
+        !val.obj() && val.is_type(target, graph)
     }
 
     #[inline]

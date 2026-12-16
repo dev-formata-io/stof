@@ -206,7 +206,7 @@ root Extra {
     #[test]
     #[cfg(feature = "system")]
     fn records_imports() {
-        let dir = std::env::temp_dir().join(format!("stof_info_{}", nanoid::nanoid!(8)));
+        let dir = std::env::temp_dir().join(format!("stof_info_{}", crate::model::random_string(8)));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("other.stof"), "fn helper() -> int { 1 }\n").unwrap();
         let main = dir.join("main.stof").to_string_lossy().to_string();
@@ -232,7 +232,7 @@ root Extra {
     #[cfg(all(feature = "system", feature = "pkg"))]
     /// A file that uses types from other files in its package: parsed with the package (and an unsaved edit).
     fn package_context() {
-        let dir = std::env::temp_dir().join(format!("stof_info_{}", nanoid::nanoid!(8)));
+        let dir = std::env::temp_dir().join(format!("stof_info_{}", crate::model::random_string(8)));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("pkg.stof"), "import: 'src/mod.stof'\n").unwrap();
         std::fs::write(dir.join("src/mod.stof"), "import './types';\nimport './user';\n").unwrap();

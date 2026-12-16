@@ -177,3 +177,145 @@ fn list_of_outputs() {
     cont.push(new Container { text: 'Third' });
     assert_eq(cont.out(), "Title\n1. First\n2. Second\n3. Third\n");
 }
+
+
+/*****************************************************************************
+ * The loop's own variables (index, first, last, length) and items, for every
+ * kind of value: the same whichever way the loop runs its steps.
+ *****************************************************************************/
+
+#[test]
+fn loop_variables_for_each_kind() {
+    const seen = [];
+    for (const x in [10, 20, 30]) seen.push_back([x, index, first, last, length]);
+    assert_eq(seen, [[10, 0, true, false, 3], [20, 1, false, false, 3], [30, 2, false, true, 3]]);
+
+    const pairs = [];
+    for (const (key, value) in {'b': 2, 'a': 1}) pairs.push_back(`${key}${value}${index}${first}${last}`);
+    assert_eq(pairs, ['a10truefalse', 'b21falsetrue']);
+
+    const members = [];
+    for (const m in {3, 1, 2}) members.push_back(m);
+    assert_eq(members, [1, 2, 3]);
+
+    const parts = [];
+    for (const p in (1, 'two', true)) parts.push_back(p);
+    assert_eq(parts, [1, 'two', true]);
+
+    let chars = '';
+    for (const c in 'abc') chars += `${c}${index}`;
+    assert_eq(chars, 'a0b1c2');
+
+    let one = [];
+    for (const x in [7]) one.push_back(first);
+    assert_eq(one, [true]);
+
+    let none = 0;
+    for (const x in []) none += 1;
+    for (const x in map()) none += 1;
+    assert_eq(none, 0);
+}
+
+#[test]
+fn length_is_fixed_when_the_loop_starts() {
+    const items = [1, 2];
+    const seen = [];
+    for (const x in items) {
+        if (index == 0) items.push_back(3); // runs twice: the length was 2 when it started
+        seen.push_back(x);
+    }
+    assert_eq(seen, [1, 2]);
+    assert_eq(items, [1, 2, 3]);
+}
+
+#[test]
+fn the_body_can_move_index() {
+    const seen = [];
+    for (const x in [0, 1, 2, 3, 4, 5]) {
+        seen.push_back(x);
+        index += 1; // skip the next one
+    }
+    assert_eq(seen, [0, 2, 4]);
+
+    const floats = [];
+    for (const x in [0, 1, 2, 3]) {
+        floats.push_back(x);
+        if (index == 0) index = 1.9; // index is an int: cast (to 1), then the step adds one
+    }
+    assert_eq(floats, [0, 2, 3]);
+}
+
+#[test]
+fn nested_loops_have_their_own_variables() {
+    const seen = [];
+    for (const a in ['x', 'y']) {
+        for (const b in [1, 2, 3]) {
+            if (last) seen.push_back(`${a}${b}${index}`);
+        }
+        seen.push_back(`${a}${index}${last}`);
+    }
+    assert_eq(seen, ['x32', 'x0false', 'y32', 'y1true']);
+}
+
+#[test]
+fn break_and_continue_with_the_steps() {
+    let total = 0;
+    for (const x in [1, 2, 3, 4, 5, 6]) {
+        if (x % 2 == 0) continue;
+        if (x > 4) break;
+        total += x;
+    }
+    assert_eq(total, 4);
+}
+
+#[test]
+fn items_by_reference() {
+    const items = [1, 2, 3];
+    for (let x in &items) x *= 10;
+    assert_eq(items, [10, 20, 30]);
+    const values = {'a': 1};
+    for (const (key, value) in values) assert_eq(value, 1);
+}
+
+#[test]
+fn closures_keep_their_own_item() {
+    const fns = [];
+    for (const x in [1, 2, 3]) fns.push_back((): int => x * 2);
+    assert_eq(fns.map((f: fn): int => f()), [2, 4, 6]);
+}
+
+#[type]
+/// An object that iterates as it says (its own len and at).
+Countdown: {
+    int from: 3
+    fn len() -> int { self.from }
+    fn at(i: int) -> int { self.from - i }
+}
+
+#[test]
+fn an_object_with_its_own_at() {
+    const down = new Countdown {};
+    const seen = [];
+    for (const n in down) seen.push_back(n);
+    assert_eq(seen, [3, 2, 1]);
+    drop(down);
+}
+
+#[test]
+fn the_source_can_change_while_it_loops() {
+    let source = [1, 2, 3];
+    const seen = [];
+    for (const x in source) {
+        seen.push_back(x);
+        source = 'zz'; // the loop goes on over what it started with
+    }
+    assert_eq(seen, [1, 2, 3]);
+
+    const items = [1, 2, 3];
+    const changed = [];
+    for (const x in items) {
+        if (index == 0) items[1] = 20; // the same list: a later item changed before it's reached
+        changed.push_back(x);
+    }
+    assert_eq(changed, [1, 20, 3]);
+}

@@ -1782,7 +1782,7 @@ impl SourceCall {
             Some(context) => context,
             None => graph.ensure_main_root(),
         };
-        let scratch = graph.insert_root(format!("__source_{}", nanoid::nanoid!(10)));
+        let scratch = graph.insert_root(format!("__source_{}", crate::model::random_string(10)));
         let mut source = Self { scratch: scratch.clone(), context: context.clone(), attached: Vec::new() };
 
         let mut profile = Profile::prod();

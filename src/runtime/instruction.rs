@@ -19,7 +19,7 @@ use arcstr::ArcStr;
 use colored::Colorize;
 use imbl::Vector;
 use serde::{Deserialize, Serialize};
-use crate::{model::Graph, runtime::{instructions::{call::CallIns, list::{NEW_LIST, PUSH_LIST}, Base, ConsumeStack, AWAIT, CALL_RETURN_TAG}, proc::{ProcEnv, ProcRes}, memory, Error, FnRef, Val, Variable}};
+use crate::{model::Graph, runtime::{instructions::{call::{CallEnd, CallIns, CallStep, FuncCall}, empty::{EmptyIns, ValueIns}, fused::LoopBack, list::{NEW_LIST, PUSH_LIST}, Base, ConsumeStack, AWAIT, CALL_RETURN_TAG}, proc::{ProcEnv, ProcRes}, memory, Error, FnRef, Val, Variable}};
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,7 +126,7 @@ pub type TagIndex = rustc_hash::FxHashMap<ArcStr, Vec<usize>>;
 pub fn tag_index(ins: &[Arc<dyn Instruction>]) -> TagIndex {
     let mut tags = TagIndex::default();
     for (index, ins) in ins.iter().enumerate() {
-        if let Some(Base::Tag(tag)) = ins.as_dyn_any().downcast_ref::<Base>() {
+        if let InsKind::Base(Base::Tag(tag)) = ins.kind() {
             tags.entry(tag.clone()).or_default().push(index);
         }
     }
@@ -135,7 +135,7 @@ pub fn tag_index(ins: &[Arc<dyn Instruction>]) -> TagIndex {
 
 #[inline(always)]
 fn is_tag(ins: &Arc<dyn Instruction>, tag: &ArcStr) -> bool {
-    matches!(ins.as_dyn_any().downcast_ref::<Base>(), Some(Base::Tag(tagged)) if tagged == tag)
+    matches!(ins.kind(), InsKind::Base(Base::Tag(tagged)) if tagged == tag)
 }
 
 
@@ -391,21 +391,35 @@ impl Instructions {
                 let entry_now = self.entry.is_none();
                 if entry_now {
                     // a call's start names the function as its literal would (the reporters read a function literal)
-                    self.entry = Some(match ins.as_dyn_any().downcast_ref::<Base>() {
-                        Some(Base::EnterCall(func)) => Arc::new(Base::Literal(Val::Fn(func.clone().into()))),
-                        _ => match ins.as_dyn_any().downcast_ref::<CallIns>() {
-                            Some(call) => Arc::new(Base::Literal(Val::Fn(call.func.clone().into()))),
-                            None => ins.clone(),
-                        },
+                    self.entry = Some(match ins.kind() {
+                        InsKind::Base(Base::EnterCall(func)) => Arc::new(Base::Literal(Val::Fn(func.clone().into()))),
+                        InsKind::Call(call) => Arc::new(Base::Literal(Val::Fn(call.func.clone().into()))),
+                        _ => ins.clone(),
                     });
                 }
 
                 // a call's start (see CallIns): it runs below like any instruction (its errors are caught the same
                 // way), then its epilogue and body run as frames, both shared by every call
-                let call = ins.as_dyn_any().downcast_ref::<CallIns>();
+                let kind = ins.kind();
+                let call = match kind { InsKind::Call(call) => Some(call), _ => None };
+
+                // a loop going back to its top (see fused::LoopBack): straight there when this frame's list is the
+                // one it knows (the instruction just taken is it), else the way CtrlLoopBack goes
+                if let InsKind::LoopBack(back) = kind {
+                    let at_top = self.frames.last_mut().is_some_and(|frame| {
+                        let here = frame.pc > 0 && frame.ins.get(frame.pc - 1).is_some_and(|this| Arc::ptr_eq(this, &ins));
+                        let top = here && back.tag().is_some_and(|tag| frame.ins.get(back.top).is_some_and(|top| is_tag(top, tag)));
+                        if top { frame.pc = back.top + 1; }
+                        top
+                    });
+                    if at_top || back.tag().is_some_and(|tag| self.back_to(tag)) {
+                        if env.yield_enabled { return Ok(ProcRes::More); }
+                        continue 'exec_loop;
+                    }
+                }
                 if call.is_some() { self.markers.push(None); } // an error frame for the call, as EnterCall has
 
-                if let Some(base) = ins.as_dyn_any().downcast_ref::<Base>() {
+                let mut res = if let InsKind::Base(base) = kind {
                     match base {
                         Base::Run(code) => {
                             // a shared list (Ex. a function's body) runs as a frame of its own, without copying it
@@ -417,7 +431,13 @@ impl Instructions {
                         Base::PushCall | Base::EnterCall(_) => self.markers.push(None),
                         Base::PopCall | Base::ExitCall => { if self.markers.len() > 1 { self.markers.pop(); } },
                         Base::PopCallUntilDepth(depth) => self.markers.truncate(depth + 1),
-                        Base::Src(line, col) => { if let Some(last) = self.markers.last_mut() { *last = Some((*line, *col)); } },
+                        Base::Src(line, col) => {
+                            // a statement's location, kept for error frames: nothing else to run
+                            if let Some(last) = self.markers.last_mut() { *last = Some((*line, *col)); }
+                            if !confined_late { continue 'exec_loop; }
+                        },
+                        // only marks a place (see Frame::jump)
+                        Base::Tag(_) => if !confined_late { continue 'exec_loop; },
                         Base::CtrlTrace(n) => {
                             return Ok(ProcRes::Trace(*n));
                         },
@@ -500,6 +520,13 @@ impl Instructions {
                                 return Err(Error::CastStackError);
                             }
                             continue 'exec_loop;
+                        },
+                        Base::Cast(target) => {
+                            // a value already of the type (most casts: an argument, a return): nothing changes (an
+                            // object's cast can do more than check, so it runs as usual below)
+                            if let Some(var) = env.stack.last() {
+                                if var.is_type_of(target, graph) { continue 'exec_loop; }
+                            }
                         },
                         Base::CtrlSuspend => {
                             // Go to the next processes instructions
@@ -636,15 +663,52 @@ impl Instructions {
                         },
                         _ => {}
                     }
-                }
-
-                let mut res = if confined_late {
+                    if confined_late {
+                        confined_late = false;
+                        Err(Error::Sealed("this sealed part ran past its time limit".into()))
+                    } else {
+                        ins.exec(env, graph)
+                    }
+                } else if confined_late {
                     confined_late = false;
                     Err(Error::Sealed("this sealed part ran past its time limit".into()))
                 } else if let Some(call) = call {
                     call.enter(env, graph).map(|_| None)
-                } else {
+                } else if matches!(kind, InsKind::Other | InsKind::CallEnd(_)) {
+                    // any other instruction runs as it is (as below, without going through a call's step)
                     ins.exec(env, graph)
+                } else {
+                    // a call that runs as a shared list (Ex. a kept call): run as a frame, with no list made for it
+                    // (when a seal refused something meanwhile, it goes on below as the list, to fail as any
+                    // instruction does)
+                    let step = match kind {
+                        InsKind::FuncCall(func_call) => func_call.step(env, graph),
+                        InsKind::Value(value) => value.step(env, graph),
+                        InsKind::Empty(empty) => empty.step(env, graph),
+                        _ => ins.exec(env, graph).map(CallStep::Expand),
+                    };
+                    match step {
+                        Ok(CallStep::Shared(code)) if graph.seals.violation.is_none() => {
+                            if entry_now { self.entry = None; }
+                            self.frames.push(Frame::shared(code));
+                            continue 'exec_loop;
+                        },
+                        Ok(CallStep::Then(code, after)) if graph.seals.violation.is_none() => {
+                            if entry_now { self.entry = None; }
+                            self.frames.push(Frame::shared(after));
+                            self.frames.push(Frame::shared(code));
+                            continue 'exec_loop;
+                        },
+                        step => step.map(|step| match step {
+                            CallStep::Expand(replacements) => replacements,
+                            CallStep::Shared(code) => Some(Instructions::from(Arc::new(Base::Run(code)) as Arc<dyn Instruction>)),
+                            CallStep::Then(code, after) => {
+                                let mut instructions = Instructions::from(Arc::new(Base::Run(code)) as Arc<dyn Instruction>);
+                                instructions.push(Arc::new(Base::Run(after)));
+                                Some(instructions)
+                            },
+                        }),
+                    }
                 };
                 // a change refused by a seal fails the instruction that made it (catchable; nothing changed); one
                 // that failed for another reason has its own error, and the refusal is cleared either way, so it
@@ -661,10 +725,20 @@ impl Instructions {
                         if env.yield_enabled { return Ok(ProcRes::More); }
                     },
                     Ok(replacements) => {
-                        if let Some(dynamic) = replacements {
+                        if replacements.is_none() {
+                            // a call that ended here (as its ExitCall would): its error frame ends with it
+                            if let InsKind::CallEnd(_) = kind { if self.markers.len() > 1 { self.markers.pop(); } }
+                        } else if let Some(dynamic) = replacements {
                             if !dynamic.instructions.is_empty() {
                                 // this instruction is replaced by its expansion, which runs next
                                 if entry_now { self.entry = None; }
+                                // a shared list alone (Ex. a kept call) runs as its own frame, without copying it
+                                if dynamic.instructions.len() == 1 {
+                                    if let InsKind::Base(Base::Run(code)) = dynamic.instructions[0].kind() {
+                                        self.frames.push(Frame::shared(code.clone()));
+                                        continue 'exec_loop;
+                                    }
+                                }
                                 self.frames.push(Frame::new(dynamic.instructions.into()));
                             }
                         }
@@ -754,6 +828,30 @@ pub trait Instruction: InsDynAny + std::fmt::Debug + InsClone + Send + Sync {
     fn expand_static(&self) -> Option<Vec<Arc<dyn Instruction>>> {
         None
     }
+
+    /// What the process loop needs to know about this instruction before it runs it, in one call (Ex. whether it's
+    /// a `Base` control instruction): instead of asking for each type in turn. Leave the default (`Other`) for an
+    /// instruction of your own.
+    fn kind(&self) -> InsKind<'_> {
+        InsKind::Other
+    }
+}
+
+/// An instruction as the process loop sees it (see `Instruction::kind`).
+pub enum InsKind<'a> {
+    Base(&'a Base),
+    Call(&'a CallIns),
+    /// A call as written (see FuncCall::step): a call it can run as a shared list runs it as a frame, made nowhere.
+    FuncCall(&'a FuncCall),
+    /// The end of a call (see CallEnd): when it finishes the call itself, the call's error frame ends with it.
+    CallEnd(&'a CallEnd),
+    /// An expression's value that may be a call (see ValueIns::step).
+    Value(&'a ValueIns),
+    /// A statement whose value is dropped, often a call (see EmptyIns::step).
+    Empty(&'a EmptyIns),
+    /// A loop's way back that knows where its top is (see fused::LoopBack).
+    LoopBack(&'a LoopBack),
+    Other,
 }
 
 

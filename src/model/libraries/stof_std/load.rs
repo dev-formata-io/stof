@@ -197,7 +197,7 @@ fn runnable(graph: &Graph, dref: &DataRef) -> bool {
     if !graph.confined.is_empty() {
         graph.confined_reaches_data(dref)
     } else {
-        graph.seals.confines.is_empty() || graph.func_confines(dref).is_empty()
+        !graph.confining() || graph.func_confines(dref).is_empty()
     }
 }
 

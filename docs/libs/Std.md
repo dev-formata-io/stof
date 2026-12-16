@@ -83,7 +83,7 @@ for (const func in callstack()) {
 
 
 # Std::copy(val: unknown) -> unknown
-Deep copy the given value. If this value is an object (or contains one), recursively deep copy the object (all fields, funcs, & data).
+Deep copy the given value. If this value is an object (or contains one), recursively deep copy the object (all fields, funcs, & data). A copy of a sealed object is sealed the same way (see `seal`): its code runs confined as the original's did, as a removable part of its own.
 ```rust
 const a = {1, 2, 3};
 const b = copy(a);
@@ -172,6 +172,16 @@ A set of all available formats, available to use with parse, stringify, and blob
 ```rust
 const loaded = formats();
 assert(loaded.contains("json"));
+```
+
+
+# Std::from_json(source: str | blob) -> unknown
+JSON text as a plain value, without putting anything in the document: objects become maps (keys in order), arrays lists, and numbers, strings, booleans, and null their own values (a whole number is an int). Throws when the text isn't JSON. To parse JSON into an object instead (fields, types, and schemas apply), use `parse(source, obj, 'json')`.
+```rust
+const value = from_json('{"type": "text", "index": 0, "tags": ["a", "b"]}');
+assert_eq(value.get('type'), 'text');
+assert_eq(value.get('tags'), ['a', 'b']);
+assert_eq(from_json('[1, 2.5, null]'), [1, 2.5, null]);
 ```
 
 
@@ -379,7 +389,7 @@ assert_neq(nanoid(), nanoid(33));
 # Std::parse(source: str | blob, context: str | obj = self, format: str = "stof", profile: str = "prod") -> bool
 Parse data into this document/graph at the given location (default context is the calling object), using the given format (default is Stof). Formats are extensible and replaceable in Stof, so use whichever formats you have loaded (json, stof, images, pdfs, docx, etc.).
 
-Profiles: "prod" (the default; #[test]s left out), "test", "docs", "prod_docs", and "untrusted": Stof source from somewhere else, declarations only. Nothing runs while it's parsed (field and attribute values must be literals; no #[init] or #[dropped] functions), it imports nothing, and it declares no #[type]s, roots, or binary data. Parse it into a fresh object (drop it if the parse fails), then seal that object confined before calling anything in it. Confined code's own parse is always "untrusted", and can't parse "bstf" or "pkg".
+Profiles: "prod" (the default; #[test]s left out), "test", "docs", "prod_docs", and "untrusted": Stof source from somewhere else, declarations only. Nothing runs while it's parsed (field and attribute values must be literals; no #[init], #[main], or #[dropped] functions), it imports nothing, and it declares no #[type]s, roots, or binary data. Until it's sealed, its functions run confined to nothing (their own object, no libraries, no network, no gates) and document scans (`funcs()`) skip them; its seal then decides what they reach. Parse it into a fresh object (drop it if the parse fails), then seal that object confined before calling anything in it. Confined code's own parse is always "untrusted", and can't parse "bstf" or "pkg".
 ```rust
 parse("fn hello() -> str { \"hello\" }");
 assert_eq(self.hello(), "hello"); // can now call it
@@ -440,17 +450,18 @@ remove_env("HOST");
 ```
 
 
-# Std::seal(obj: obj, fields: bool = false, removable: bool = false, reads: list = null, hosts: list = null, libs: list = null, time: ms = null, calls: list = null) -> str
+# Std::seal(obj: obj, fields: bool = false, removable: bool = false, reads: list = null, hosts: list = null, libs: list = null, time: ms = null, calls: list = null, writes: list = null) -> str
 Seal an object (Ex. `self.rules`, or a type: `<Engine>`) and everything under it: from now on its functions can be called but not added, removed, renamed, replaced, or moved, and its attributes can't change, by this document's code or by the host. Its fields still change unless `fields` is true. Returns its digest (see `digest`). It's one-way: a document can't unseal, only the host can. A change a seal refuses fails with a `sealed: ...` error and changes nothing.
 
 - `removable`: the object can still be dropped whole (nothing in it can change, and it can't be moved or renamed). For code that comes and goes, Ex. a provider's capabilities.
 - `reads` (a list of objects or paths): confine the part's code. While it runs (and everything it calls), it finds only the sealed object and these objects (a path to anything else finds nothing, calling a function elsewhere fails), changes only the sealed object, and can't hand an object elsewhere to a library function (Ex. `stringify`). `[]` means only itself. They're kept as paths and looked up each time the part is entered, so an object replaced at a path is the one it reads.
+- `writes` (a list of objects or paths): objects the part's code may change too (and read), besides the sealed object, kept and looked up like `reads`. It confines the part like `reads` does (with no `reads`, it reaches only itself and these). Grant what you'd let a stranger change: everything under them is theirs to change.
 - `hosts` (a list of host names): `Http.fetch` from the part's code reaches only these hosts (the document's own allowlist still applies). `[]` means no network.
 - `libs` (a list of library names, Ex. `['Std', 'Str', 'Num', 'List', 'Map', 'Http']`): the part's code calls only these libraries, the host's own libraries included (Ex. one a host added to sign with its key), so code from somewhere else can't use what the host gave the document. Method calls count as their library's (`text.split('/')` is `Str`). `[]` means no library calls at all. Even with `Std`, confined code can't call `exit` (it would end the code that called the part too) or the host's environment (`env`, `env_vars`, `set_env`, `remove_env`).
 - `time` (Ex. `500ms`): the part's code runs for at most this long each time it's entered (and everything it calls), on top of the call's own limit. It's wall-clock time from entering, waits included (Ex. an `Http.fetch`), like the call's own limit. Once it's past it, only code outside the part can catch the error (or any other), its gates can't be called, and its sleep wakes at the limit. And it runs only while it's called: a process its code spawns and doesn't await ends (with no value) when the call into the part returns.
 - `calls` (a list of functions outside the part, Ex. `[self.api.request]`): gates, the part's only way to anything else. Its code may call them, and they run unconfined, as themselves: an API you choose for it (Ex. one that signs a request for it, which it can't do itself). Hand them to it as values (a field in the part holding the function, set before sealing: `tool.api = new { sign: self.keys.sign } on tool`, made `on` the part so it's within its reach; or an argument), since a path to them finds nothing from inside. A gate runs with everything the document has, so it must check what it's given. A gate must be outside the part, and a call is a gate's only when every confinement it's called under lists it, so the part can't make one of its own. The functions themselves are kept, not their paths.
 
-Sealing again only adds to a seal: it never unfreezes fields, makes an object removable that wasn't, or lifts a confinement. Confined code can only seal what it may change.
+Sealing again only adds to a seal: it never unfreezes fields, makes an object removable that wasn't, or lifts a confinement. Confined code can only seal what it may change. A copy of a sealed object (`copy`) is sealed the same way, as a removable part of its own. Functions from source parsed as `untrusted` run confined to nothing until a seal covers them: sealing them is what lets them reach anything.
 ```rust
 #[type] Engine: { fn price(units: int) -> int { units * 50 } }
 
@@ -472,7 +483,7 @@ fn add_tool(source: str) {
 
 
 # Std::sealed(obj: obj) -> map | null
-How an object is sealed, or null when it isn't: a map with `part` (the path of the object `seal` was called on, which may be this one or one around it), `fields` (its fields are frozen), `removable` (it can be dropped whole), and `confined` (a list of `{ reads, hosts, libs, time, calls }`, one per confinement its code runs under; empty when it isn't confined; `calls` as function paths).
+How an object is sealed, or null when it isn't: a map with `part` (the path of the object `seal` was called on, which may be this one or one around it), `fields` (its fields are frozen), `removable` (it can be dropped whole), and `confined` (a list of `{ reads, writes, hosts, libs, time, calls }`, one per confinement its code runs under; empty when it isn't confined; `calls` as function paths).
 ```rust
 fn check() {
     seal(self.tool, removable = true, reads = [self.inputs]);
@@ -560,6 +571,15 @@ assert_eq(b, 42);
 Throw an error with an optional value. Optionally catch this value within a try-catch block. Otherwise, this process will immediately hault executing with the given error.
 ```rust
 throw("error message");
+```
+
+
+# Std::to_json(value: unknown) -> str
+A value as compact JSON text, without putting anything in the document (the counterpart of from_json): maps and objects become JSON objects (an object's fields, keys in order; functions are left out), lists and sets arrays, and whole floats integers (JSON has one kind of number, and APIs read a whole number as an integer). Other functions are null. To write an object as its format exports it instead (Ex. #[noexport] fields left out), use `stringify('json', obj)`.
+```rust
+assert_eq(to_json({'type': 'text', 'tags': ['a', 'b']}), '{"tags":["a","b"],"type":"text"}');
+assert_eq(to_json({'max_tokens': 100.0, 'temperature': 0.5}), '{"max_tokens":100,"temperature":0.5}');
+assert_eq(to_json('text'), '"text"');
 ```
 
 

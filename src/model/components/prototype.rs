@@ -15,7 +15,6 @@
 //
 
 use arcstr::{literal, ArcStr};
-use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use crate::model::{DataRef, Graph, NodeRef, SPath, StofData};
 
@@ -76,31 +75,16 @@ impl Prototype {
     }
 
     /// Prototype nodes referenced by a node.
+    /// An object has one prototype at most, so its prototypes are a chain (its prototype, that one's, ...), each once
+    /// (a chain that comes back to one already found ends there).
     pub fn prototype_nodes(graph: &Graph, node: &NodeRef, recursive: bool) -> Vec<NodeRef> {
-        if !recursive {
-            // an object has one prototype at most: no set of those seen to keep
-            return Self::prototype_node(graph, node).into_iter().collect();
-        }
-        let mut seen = FxHashSet::default();
-        Self::internal_prototype_nodes(graph, node, recursive, &mut seen)
-    }
-
-    /// Prototype nodes referenced by a node.
-    fn internal_prototype_nodes(graph: &Graph, node: &NodeRef, recursive: bool, seen: &mut FxHashSet<NodeRef>) -> Vec<NodeRef> {
-        let mut protos = Vec::new();
-        if let Some(node) = node.node(graph) {
-            if let Some(dref) = node.data.get(PROTOTYPE_DATA_NAME) {
-                if let Some(proto) = graph.get_stof_data::<Self>(dref) {
-                    if !seen.contains(&proto.node) {
-                        seen.insert(proto.node.clone());
-                        protos.push(proto.node.clone());
-
-                        if recursive {
-                            protos.append(&mut Self::internal_prototype_nodes(graph, &proto.node, true, seen));
-                        }
-                    }
-                }
-            }
+        let mut protos: Vec<NodeRef> = Vec::new();
+        let mut current = Self::prototype_node(graph, node);
+        while let Some(proto) = current {
+            // chains are short: a scan of those found, without a set to make
+            if protos.contains(&proto) { break; }
+            current = if recursive { Self::prototype_node(graph, &proto) } else { None };
+            protos.push(proto);
         }
         protos
     }

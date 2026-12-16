@@ -16,10 +16,80 @@
 
 use arcstr::ArcStr;
 use compact_str::CompactString;
-use nanoid::nanoid;
 use std::{fmt::{self, Display}, ops::Deref};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+
+/// The characters of a new id: nanoid's URL-safe alphabet, in its order. There are 64, so each random byte picks one
+/// by its low 6 bits, every character equally likely (as the nanoid algorithm picks them, with no byte skipped).
+const ID_CHARS: &[u8; 64] = b"_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/// The length of a new id.
+const ID_LEN: usize = 14;
+
+/// Random bytes for ids, `len` of them (at most 4096) handed to `f`. They come from the OS's secure generator, drawn
+/// 4 KiB at a time into a per-thread buffer instead of asking the OS for every id (ids are made for every object and
+/// process). Each byte is used once. The buffer belongs to the process
+/// that drew it: a forked child (Ex. a Python worker forked after loading a document) draws its own, or it would make
+/// the same ids as its parent and every sibling. Not for keys: a key's bytes shouldn't sit in a buffer.
+fn with_random<R>(len: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+    const BUFFER: usize = 4096;
+    thread_local! {
+        static RANDOM: std::cell::RefCell<(Vec<u8>, usize, u32)> = const { std::cell::RefCell::new((Vec::new(), 0, 0)) };
+    }
+    RANDOM.with(|random| {
+        let mut random = random.borrow_mut();
+        let pid = process_id();
+        if random.0.len() - random.1 < len || random.2 != pid {
+            *random = (os_random(BUFFER.max(len)), 0, pid);
+        }
+        let start = random.1;
+        random.1 += len;
+        f(&random.0[start..start + len])
+    })
+}
+
+/// A new random id's characters: 14 random bytes, each picking a character, made in place (no allocation).
+fn random_id() -> [u8; ID_LEN] {
+    with_random(ID_LEN, |bytes| {
+        let mut id = [0u8; ID_LEN];
+        for (char, byte) in id.iter_mut().zip(bytes) {
+            *char = ID_CHARS[(*byte & 63) as usize];
+        }
+        id
+    })
+}
+
+/// A random URL-safe string of `len` characters, the same as `nanoid!(len)` (its alphabet, every character equally
+/// likely), from the shared buffer above. For names Stof makes (Ex. an object made while parsing) and `Std::nanoid`.
+pub(crate) fn random_string(len: usize) -> String {
+    with_random(len, |bytes| bytes.iter().map(|byte| ID_CHARS[(*byte & 63) as usize] as char).collect())
+}
+
+/// Random bytes from the shared buffer above (Ex. for `Std::random`). Not for keys.
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+    with_random(N, |bytes| {
+        let mut out = [0u8; N];
+        out.copy_from_slice(bytes);
+        out
+    })
+}
+
+/// `len` random bytes straight from the OS's secure generator (`getrandom`; the browser's crypto in the wasm build).
+pub(crate) fn os_random(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    getrandom::getrandom(&mut bytes).expect("the OS's random generator is unavailable");
+    bytes
+}
+
+#[inline(always)]
+/// This process's id, to tell a forked child from its parent (wasm has one process and never forks).
+fn process_id() -> u32 {
+    #[cfg(not(target_arch = "wasm32"))]
+    { std::process::id() }
+    #[cfg(target_arch = "wasm32")]
+    { 0 }
+}
 
 /// Stof ID - Optimized string-based identifier
 /// 
@@ -34,7 +104,9 @@ impl SId {
     /// Create a new random ID (14 chars, fits inline!)
     #[inline]
     pub fn new() -> Self {
-        Self(CompactString::new(nanoid!(14)))
+        let id = random_id();
+        // always ASCII (see ID_CHARS)
+        Self(CompactString::new(std::str::from_utf8(&id).unwrap_or_default()))
     }
 
     /// Create from any string value
@@ -232,11 +304,28 @@ mod tests {
     use bytes::Bytes;
     use serde::Serialize;
     use crate::model::SId;
+    use super::{random_string, random_bytes, ID_CHARS};
 
     #[test]
     fn default() {
         let id = SId::default();
         assert_eq!(id.len(), 14);
+    }
+
+    #[test]
+    fn new_ids_are_unique_and_url_safe() {
+        // ids come from a per-thread buffer of random bytes: none repeat, on one thread or several
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..100_000 {
+            let id = SId::new();
+            assert_eq!(id.len(), 14);
+            assert!(id.as_ref().chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+            assert!(seen.insert(id.to_string()));
+        }
+        let handles: Vec<_> = (0..4).map(|_| std::thread::spawn(|| (0..20_000).map(|_| SId::new().to_string()).collect::<Vec<_>>())).collect();
+        for handle in handles {
+            for id in handle.join().unwrap() { assert!(seen.insert(id)); }
+        }
     }
 
     #[test]
@@ -305,5 +394,21 @@ mod tests {
         let serialized = bincode::serialize(&id).unwrap();
         let deserialized: SId = bincode::deserialize(&serialized).unwrap();
         assert!(deserialized.is_inline());
+    }
+
+    #[test]
+    /// Strings of any length from 1 to 4096 come out that long, in nanoid's alphabet, with no byte used twice: drawn
+    /// past the end of the buffer (a refill), and a full 4096 at once from a part-used one.
+    fn random_strings_are_their_length_and_never_repeat() {
+        let mut seen = std::collections::HashSet::new();
+        for len in (1..=40).chain([700, 1000, 4095, 4096]).chain(std::iter::repeat(13).take(1000)) {
+            let text = random_string(len);
+            assert_eq!(text.len(), len);
+            assert!(text.bytes().all(|byte| ID_CHARS.contains(&byte)), "{text}");
+            if len >= 13 { assert!(seen.insert(text), "a random string of {len} repeated"); }
+        }
+        let a = random_bytes::<8>();
+        let b = random_bytes::<8>();
+        assert_ne!(a, b);
     }
 }

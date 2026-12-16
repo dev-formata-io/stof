@@ -42,11 +42,12 @@ boxed: {
 }
 
 /// A fresh tool (on this object: its super is this one): untrusted source, its gates handed in, sealed once with
-/// everything (unless `sealed` is false: the control, to show what the probes find without the seal). Dropped by the
-/// caller.
+/// everything (unless `sealed` is false: the control, to show what the probes find without the seal, parsed as
+/// trusted source, since untrusted source reaches nothing until it's sealed). Dropped by the caller.
 fn tool(source: str, calls: list, reads: list = [], sealed: bool = true, libs: list = ['Str']) -> obj {
     const tool = new {} on self;
-    parse(source, tool, 'stof', 'untrusted');
+    if (sealed) parse(source, tool, 'stof', 'untrusted');
+    else parse(source, tool);
     tool.api = new {
         sign: self.keys.sign
         fails: self.keys.fails

@@ -17,7 +17,6 @@
 use std::{ops::Deref, sync::Arc};
 use arcstr::{literal, ArcStr};
 use image::imageops::FilterType;
-use nanoid::nanoid;
 use serde::{Deserialize, Serialize};
 use crate::{model::{image::image::Image, Graph, LibFunc, Param}, runtime::{instruction::{Instruction, Instructions}, proc::ProcEnv, Error, NumT, Type, Val, Variable}};
 
@@ -1045,7 +1044,7 @@ impl Instruction for ImageIns {
                         Val::Blob(blob) => {
                             match Image::from_bytes(blob.to_vec()) {
                                 Ok(image) => {
-                                    if let Some(dref) = graph.insert_stof_data(&env.self_ptr(), &nanoid!(), Box::new(image), None) {
+                                    if let Some(dref) = graph.insert_stof_data(&env.self_ptr(), &crate::model::random_string(21), Box::new(image), None) {
                                         env.stack.push(Variable::val(Val::Data(dref)));
                                     } else {
                                         env.stack.push(Variable::val(Val::Null));

@@ -15,7 +15,6 @@
 //
 
 use core::str;
-use nanoid::nanoid;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use std::{cmp::Ordering, hash::{Hash, Hasher}, ops::{Deref, DerefMut}, sync::Arc};
@@ -24,6 +23,27 @@ use bytes::Bytes;
 use imbl::{vector, OrdMap, OrdSet, Vector};
 use serde::{Deserialize, Serialize};
 use crate::{model::{export::json_value_from_node, Data, DataRef, Field, Func, Graph, FieldHolders, Node, NodeRef, PROTOTYPE_DATA_NAME, Prototype, SId}, parser::number::number, runtime::{semver, Error, Item, Num, NumT, Prompt, Type, Units, Variable, DATA, OBJ}};
+
+thread_local! {
+    /// While an object is deep copied: how deep the copy is, and each object copied with its copy, the outermost first.
+    static COPIES: std::cell::RefCell<(usize, Vec<(NodeRef, NodeRef)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// Start a deep copy (see `end_copy`).
+fn begin_copy() {
+    COPIES.with(|copies| copies.borrow_mut().0 += 1);
+}
+
+/// End a deep copy: when it's the outermost, the copies of sealed objects are sealed the same way (see
+/// `Graph::carry_seals`). Every `begin_copy` has its `end_copy`, on errors too.
+fn end_copy(graph: &mut Graph) {
+    let copied = COPIES.with(|copies| {
+        let mut copies = copies.borrow_mut();
+        copies.0 -= 1;
+        if copies.0 == 0 { std::mem::take(&mut copies.1) } else { Vec::new() }
+    });
+    if !copied.is_empty() { graph.carry_seals(&copied); }
+}
 
 
 /// The variables an arrow function captured where it was evaluated.
@@ -111,6 +131,13 @@ impl<T: ?Sized> DerefMut for ValRef<T> {
     }
 }
 impl ValRef<Val> {
+    #[inline(always)]
+    /// Lock this value to change it in place. Letting go of the lock counts a change to what names find when the value
+    /// was or becomes an object, a function, or data (see `model::shape`). This shadows the lock's own `write`.
+    pub fn write(&self) -> crate::model::shape::Shaped<parking_lot::RwLockWriteGuard<'_, Val>> {
+        crate::model::shape::Shaped::new(self.0.write())
+    }
+
     /// Create a new ValRef from a value.
     pub fn new(val: Val) -> Self {
         Self(Arc::new(RwLock::new(val)), false)
@@ -999,7 +1026,7 @@ impl Val {
         }
     }
 
-    /// Deep copy this value.
+    /// Deep copy this value. A copy of a sealed object is sealed the same way (see `Graph::carry_seals`).
     pub fn deep_copy(&self, graph: &mut Graph, context: Option<NodeRef>) -> Self {
         match self {
             Self::List(vals) => {
@@ -1037,7 +1064,7 @@ impl Val {
                         let mut name = data.name.clone();
                         if data.nodes.contains(&context) {
                             // If inserting on the same node, make sure the names don't collide
-                            name = SId::from(&format!("{}_{}", name.as_ref(), nanoid!(4)));
+                            name = SId::from(&format!("{}_{}", name.as_ref(), crate::model::random_string(4)));
                         }
 
                         clone = Some(Data {
@@ -1069,7 +1096,7 @@ impl Val {
                         let mut name = data.name.clone();
                         if data.nodes.contains(&context) {
                             // If inserting on the same node, make sure the names don't collide
-                            name = SId::from(&format!("{}_{}", name.as_ref(), nanoid!(4)));
+                            name = SId::from(&format!("{}_{}", name.as_ref(), crate::model::random_string(4)));
                         }
 
                         clone = Some(Data {
@@ -1095,7 +1122,8 @@ impl Val {
                 }
             },
             Self::Obj(nref) => {
-                // deep copy an object
+                // deep copy an object (the copies are listed, so the outermost one carries their seals)
+                begin_copy();
                 let mut name = SId::default();
                 let mut parent = context;
                 let mut attributes = FxHashMap::default();
@@ -1123,8 +1151,10 @@ impl Val {
                     attributes,
                     dirty: Default::default(),
                     holders: FieldHolders::None, // a new copy (its fields are added below)
+                    stamp: crate::model::shape::new_stamp(),
                 };
                 let obj = graph.insert_stof_node(node, parent.clone());
+                COPIES.with(|copies| copies.borrow_mut().1.push((nref.clone(), obj.clone())));
 
                 // Deep copy all children (each original child -> its copy)
                 let mut copies: FxHashMap<NodeRef, NodeRef> = FxHashMap::default();
@@ -1180,6 +1210,7 @@ impl Val {
                     }
                 }
 
+                end_copy(graph);
                 Self::Obj(obj)
             },
             _ => {
@@ -1291,6 +1322,13 @@ impl Val {
             (Self::Fn(_), Type::Fn) |
             (Self::Ver(_), Type::Ver) |
             (Self::Prompt(_), Type::Prompt) => return true,
+            (Self::Num(Num::Int(_)), Type::Num(NumT::Int)) |
+            (Self::Num(Num::Float(_)), Type::Num(NumT::Float)) => return true,
+            // a number and a number type: its general type or its own (with units), as the types compare
+            (Self::Num(num), Type::Num(numt)) => return num.gen_type().eq(numt) || num.ntype().eq(numt),
+            // not-null (Ex. `str!`): null never is; anything else is when it's of the type inside
+            (Self::Null, Type::NotNull(_)) => return false,
+            (_, Type::NotNull(inner)) => return self.is_type(inner, graph),
             _ => {}
         }
         &self.gen_type() == target || &self.spec_type(graph) == target
@@ -1300,14 +1338,15 @@ impl Val {
     pub fn instance_of(&self, other: &NodeRef, graph: &Graph) -> Result<bool, Error> {
         if let Some(obj) = self.try_obj() {
             if &obj == other { return Ok(true); }
-            let proto_nrefs = Prototype::prototype_nodes(graph, &obj, false);
-            for nref in &proto_nrefs { if nref == other { return Ok(true); } }
-            for nref in proto_nrefs {
-                if let Ok(contains) = Self::Obj(nref).instance_of(other, graph) {
-                    if contains {
-                        return Ok(true);
-                    }
-                }
+            // up the object's prototype chain (one prototype each at most); a chain that comes back to one already
+            // passed ends there
+            let mut passed: Vec<NodeRef> = Vec::new();
+            let mut current = Prototype::prototype_node(graph, &obj);
+            while let Some(proto) = current {
+                if &proto == other { return Ok(true); }
+                if passed.contains(&proto) { break; }
+                current = Prototype::prototype_node(graph, &proto);
+                passed.push(proto);
             }
             return Ok(false);
         }
@@ -1767,8 +1806,18 @@ impl Val {
                     graph.insert_stof_data(&obj, PROTOTYPE_DATA_NAME, Box::new(Prototype { node: proto_id.clone() }), None);
                 
                     // Perform field initializations and checks for the type
-                    let obj_fields = Field::fields(graph, &obj);
-                    'proto_loop: for (fname, fref) in Field::fields(graph, &proto_id) {
+                    // the object's fields before any are added (by name: a map only for a bigger object)
+                    let obj_fields = Field::field_list(graph, &obj);
+                    let obj_index: Option<FxHashMap<&str, &DataRef>> = if obj_fields.len() > 8 {
+                        Some(obj_fields.iter().map(|(name, dref)| (name.as_str(), dref)).collect())
+                    } else {
+                        None
+                    };
+                    let obj_field = |name: &str| match &obj_index {
+                        Some(index) => index.get(name).copied(),
+                        None => obj_fields.iter().find(|(field, _)| field == name).map(|(_, dref)| dref),
+                    };
+                    'proto_loop: for (fname, fref) in Field::field_list(graph, &proto_id) {
                         let mut field_value = None;
                         let mut field_attributes = None;
                         if let Some(field) = graph.get_stof_data::<Field>(&fref) {
@@ -1779,7 +1828,7 @@ impl Val {
                             field_attributes = Some(field.attributes.clone());
                         }
                         if let Some(field_value) = field_value {
-                            if let Some(existing) = obj_fields.get(&fname) {
+                            if let Some(existing) = obj_field(&fname) {
                                 let mut existing_value = None;
                                 if let Some(field) = graph.get_stof_data::<Field>(existing) {
                                     existing_value = Some(field.value.clone());
@@ -1811,15 +1860,20 @@ impl Val {
                                     }
                                 }
                             } else {
-                                let copied = field_value.deep_copy(graph, context.clone());
-                                
-                                // if copied is an object, cast it too & move it to the new object
-                                if let Some(copy) = copied.try_obj() {
-                                    graph.move_node(&copy, &obj);
-
-                                    let target = Type::Obj(field_value.try_obj().unwrap());
-                                    Self::Obj(copy).cast(&target, graph, context.clone())?;
-                                }
+                                // an object is copied into the new object and cast too, before its copies are sealed
+                                // like the type's (Graph::carry_seals: a sealed copy can't be moved or given a type)
+                                begin_copy();
+                                let copied = if field_value.try_obj().is_some() {
+                                    field_value.deep_copy(graph, Some(obj.clone()))
+                                } else {
+                                    field_value.deep_copy(graph, context.clone())
+                                };
+                                let cast = match (copied.try_obj(), field_value.try_obj()) {
+                                    (Some(copy), Some(ty)) => Self::Obj(copy).cast(&Type::Obj(ty), graph, context.clone()),
+                                    _ => Ok(()),
+                                };
+                                end_copy(graph);
+                                cast?;
 
                                 let field = Field::new(copied, field_attributes);
                                 graph.insert_stof_data(&obj, &fname, Box::new(field), None);

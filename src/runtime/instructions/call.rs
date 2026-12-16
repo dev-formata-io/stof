@@ -19,7 +19,8 @@ use arcstr::{literal, ArcStr};
 use imbl::Vector;
 use serde::{Deserialize, Serialize};
 use crate::model::seal::ConfineIns;
-use crate::{model::{DataRef, SPath, Param, ARROW_FUNC_ATTR, ASYNC_FUNC_ATTR, Field, Func, Graph, LibCall, NodeRef, PROTOTYPE_TYPE_ATTR, Prototype, SELF_STR_KEYWORD, SId, SUPER_STR_KEYWORD, UNSELF_FUNC_ATTR}, runtime::{Captured, Error, FnRef, Type, Val, ValRef, Variable, instruction::{flatten, Instruction, Instructions}, instructions::{func::ArrowScope, Base, CALL_RETURN_TAG, EXIT_CALL, POP_SELF, PUSH_FUNCTION_SCOPE, PUSH_SELF, PUSH_SYMBOL_SCOPE, PUSH_VAL_RET, PUSH_VOID_RET, SUSPEND, VALIDATE_FN_RET, YIELD}, proc::{CallRecord, ProcEnv}}};
+use crate::model::shape::{watch, Witness};
+use crate::{model::{DataRef, SPath, Param, ARROW_FUNC_ATTR, ASYNC_FUNC_ATTR, Field, Func, Graph, LibCall, NodeRef, PROTOTYPE_TYPE_ATTR, Prototype, SELF_STR_KEYWORD, SId, SUPER_STR_KEYWORD, UNSELF_FUNC_ATTR}, runtime::{Captured, Error, FnRef, Type, Val, ValRef, Variable, instruction::{flatten, InsKind, Instruction, Instructions}, instructions::{func::ArrowScope, Base, CALL_RETURN_TAG, EXIT_CALL, FINISH_SELF, POP_SELF, PUSH_FUNCTION_SCOPE, PUSH_SELF, PUSH_SYMBOL_SCOPE, PUSH_VAL_RET, PUSH_VOID_RET, SUSPEND, VALIDATE_FN_RET, YIELD}, proc::{CallRecord, ProcEnv}}};
 
 
 
@@ -87,10 +88,105 @@ pub struct CallSite {
     pub args: Vec<Vec<Arc<dyn Instruction>>>,
     /// A method on a variable (Ex. `items.push_back`): the variable's name and the method's.
     pub var_method: Option<(ArcStr, SId)>,
+    /// A call by one name (Ex. `max(a, b)`, `assert(x)`): a variable holding a function by that name, else the
+    /// standard library's function (see FuncCall::search_func).
+    pub(crate) std_name: Option<SId>,
+    /// Where this call's path starts, when what it finds can be kept (see CallCache): None for a path it can't be kept
+    /// for (one name, a library path `A::b`, a type `<T>`, a null check `?`, `super`, or `this`).
+    pub(crate) cache_start: Option<CacheStart>,
+    /// The last call's function and how it ran, kept for the next call while nothing could find another (see
+    /// CallCache).
+    pub(crate) cache: parking_lot::Mutex<Option<CallCache>>,
+    /// The shape count when a call here last found something that can't be kept (Ex. a method on a variable's
+    /// value), 0 for never: no lookup here is recorded again until the count changes (it may find something else).
+    pub(crate) not_kept_at: std::sync::atomic::AtomicU64,
+    /// A value library's function on a variable here (see `FuncCall::value_lib_call`): the function last found, and
+    /// the instructions a call to it makes (the same every time: its arguments, casts, and the function's own).
+    /// Also what the last call here to a library function it found by a kept lookup made (Ex. `Num::abs(x)`,
+    /// `Time::now()`), see FuncCall::made_again: each use checks it's for the same call.
+    pub(crate) value_lib: parking_lot::Mutex<Option<Box<KeptLib>>>,
 }
+
+/// What a call runs next (see `FuncCall::step`).
+pub enum CallStep {
+    /// A shared list (Ex. a kept call's instructions), run as a frame without making a list for it.
+    Shared(Arc<Vec<Arc<dyn Instruction>>>),
+    /// A shared list, then another (Ex. a check on what the call left): both run as frames, in that order.
+    Then(Arc<Vec<Arc<dyn Instruction>>>, Arc<Vec<Arc<dyn Instruction>>>),
+    /// The call's instructions, as `Instruction::exec` returns them.
+    Expand(Option<Instructions>),
+}
+
+/// Libraries for values (not objects or the document): their functions take their arguments from the stack, make no
+/// variables, loops, or tries, and make the same instructions for every call from one place.
+fn value_lib(name: &str) -> bool {
+    matches!(name, "List" | "Map" | "Set" | "Tup" | "Str" | "Num" | "Blob")
+}
+
+#[derive(Debug, Clone, PartialEq)]
+/// Where a call's path starts (see CallSite::cache_start).
+pub(crate) enum CacheStart {
+    /// `self.…`
+    SelfObj,
+    /// `name.…`: a local variable by that name (an object), or a root object when there's no such variable.
+    Name(ArcStr),
+    /// `Lib::func`: no object or variable.
+    Lib,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+/// What a call's path started from (part of what a kept call is kept for).
+pub(crate) enum StartKey {
+    SelfObj,
+    Var(NodeRef),
+    Root,
+}
+
+#[derive(Debug)]
+/// A call to a Stof function, kept from the last call at a call site (see `model::shape`): the instructions that
+/// call it (its arguments, then CallIns), shared by every call that finds the same function the same way. Kept for
+/// one document (`instance`), while nothing could change what the path finds (`shape`), from the same `self` and
+/// the same start (a variable's object can be another each time). Never kept in confined code.
+pub(crate) struct CallCache {
+    /// What the lookup read (see `Witness`). One named by its id that's gone since was only looked over (nothing looks
+    /// one up by its id), unless the call started from it.
+    pub(crate) witness: Witness,
+    pub self_ptr: Option<NodeRef>,
+    pub start: StartKey,
+    pub kept: Kept,
+}
+
+#[derive(Debug, Clone)]
+/// What a call site keeps (see CallCache).
+pub(crate) enum Kept {
+    /// A call to a Stof function: its instructions, shared by every call (run as a frame).
+    Native(Arc<Vec<Arc<dyn Instruction>>>),
+    /// A library function: its library and name, and what it's on.
+    Lib(ArcStr, SId, KeptArg),
+    /// A Stof function called the long way (async, or with parameter defaults): what the lookup found, made into
+    /// the call's instructions each time (they depend on the process).
+    Found(DataRef),
+}
+
+#[derive(Debug, Clone)]
+/// What a kept library call is on.
+pub(crate) enum KeptArg {
+    None,
+    /// An instruction that loads it (Ex. the object at the path).
+    Ins(Arc<dyn Instruction>),
+    /// A field's value, read again for each call (it's whatever the field holds now).
+    Field(DataRef),
+    /// The value of the variable the call's path starts with (Ex. `obj.get('a')` on a variable holding an object),
+    /// shared again for each call (the call is only kept for the object it holds, see cache_key).
+    Local,
+}
+
+/// The standard library's name (see CallSite::std_name).
+static STD_LIB: ArcStr = literal!("Std");
+
 impl std::fmt::Debug for StackArg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::Ins(ins) => ins.fmt(f), Self::Var(var) => var.fmt(f) }
+        match self { Self::Ins(ins) => ins.fmt(f), Self::Var(var) | Self::Field(_, var) => var.fmt(f) }
     }
 }
 impl std::fmt::Debug for FuncCall {
@@ -116,18 +212,66 @@ impl FuncCall {
     /// What every call from here shares (see CallSite).
     fn site(&self) -> &Arc<CallSite> {
         self.site.get_or_init(|| {
+            // an argument runs as a function's body does (see `fused::prepare`)
             let args = self.args.iter().map(|arg| match arg.as_dyn_any().downcast_ref::<NamedArg>() {
                 Some(named) => flatten([named.ins.clone()]),
                 None => flatten([arg.clone()]),
-            }).collect();
-            let var_method = self.search.as_ref().filter(|_| !self.stack).and_then(|path| {
+            }).map(super::fused::prepare).collect();
+            // a path with `?` in it (Ex. text?.trim()) is looked up without them (see get_func_context)
+            let unchecked = self.search.as_ref().map(|path| if path.contains('?') { ArcStr::from(path.replace('?', "")) } else { path.clone() });
+            let var_method = unchecked.as_ref().filter(|_| !self.stack).and_then(|path| {
                 let (first, method) = path.split_once('.')?;
                 let plain = !method.contains('.') && !first.is_empty() && !first.contains(':') && !first.starts_with('<')
                     && first != SELF_STR_KEYWORD.as_str() && first != SUPER_STR_KEYWORD.as_str() && first != "this";
                 plain.then(|| (ArcStr::from(first), SId::from(method)))
             });
-            Arc::new(CallSite { args, var_method })
+            let std_name = unchecked.as_ref().filter(|path| self.func.is_none() && !self.stack && !path.is_empty()
+                && !path.contains('.') && !path.contains(':') && !path.starts_with('<') && path.as_str() != "this").map(|path| SId::from(path.as_str()));
+            let cache_start = unchecked.as_ref().filter(|_| self.func.is_none() && !self.stack).and_then(|path| {
+                // an explicit library function (Ex. Time::now()): what it finds reads no object or variable
+                if let Some((lib, func)) = path.split_once("::") {
+                    return (!lib.is_empty() && !func.is_empty() && !func.contains(':')).then_some(CacheStart::Lib);
+                }
+                if path.contains(':') { return None; }
+                // a path from a type (Ex. <Ai>.plain()) starts at no variable: what it reads is recorded like any lookup
+                let (first, rest) = path.split_once('.')?;
+                if first.is_empty() || rest.is_empty() || first == SUPER_STR_KEYWORD.as_str() || first == "this" { return None; }
+                Some(if first == SELF_STR_KEYWORD.as_str() { CacheStart::SelfObj } else { CacheStart::Name(ArcStr::from(first)) })
+            });
+            Arc::new(CallSite { args, var_method, std_name, cache_start, cache: Default::default(), not_kept_at: Default::default(), value_lib: Default::default() })
         })
+    }
+
+    /// What a call from here would be kept for now (see CallCache), or None when it can't be kept. `found`: what the
+    /// variable the path starts with held, when value_lib_call has just looked (its object, or None: no variable).
+    fn cache_key(&self, env: &ProcEnv, graph: &Graph, found: Option<Option<NodeRef>>) -> Option<(Option<NodeRef>, StartKey)> {
+        let site = self.site();
+        let start = site.cache_start.as_ref()?;
+        if !env.confines.is_empty() || !graph.confined.is_empty() { return None; }
+        let start = match start {
+            CacheStart::SelfObj => StartKey::SelfObj,
+            CacheStart::Lib => StartKey::Root,
+            CacheStart::Name(name) => match found.filter(|_| site.var_method.as_ref().is_some_and(|(first, _)| first == name)) {
+                Some(Some(obj)) => StartKey::Var(obj),
+                Some(None) => StartKey::Root,
+                None => match env.table.get(name) {
+                    Some(var) => StartKey::Var(var.try_obj()?), // a variable that isn't an object: a library call
+                    None => StartKey::Root,
+                },
+            },
+        };
+        Some((env.self_stack.last().cloned(), start))
+    }
+
+    /// The call kept from the last one here, if it's still what this call finds (see CallCache).
+    fn cached(&self, key: &(Option<NodeRef>, StartKey), graph: &Graph) -> Option<Kept> {
+        let cache = self.site().cache.lock();
+        let kept = cache.as_ref()?;
+        if kept.self_ptr == key.0 && kept.start == key.1
+            && kept.witness.holds_unless(graph, |nref| key.0.as_ref() != Some(nref) && !matches!(&key.1, StartKey::Var(start) if start == nref)) {
+            return Some(kept.kept.clone());
+        }
+        None
     }
 
     /// Find function (Or library name & function).
@@ -325,7 +469,7 @@ impl FuncCall {
                 let libname = value.read().lib_name(&graph);
                 return Ok(CallContext {
                     lib: Some(libname),
-                    stack_arg: Some(StackArg::Var(Variable::refval(value))),
+                    stack_arg: Some(StackArg::Field(field_ref.clone(), Variable::refval(value))),
                     prototype_self: None,
                     func: SId::from(func_name),
                     captured: None,
@@ -410,7 +554,7 @@ impl FuncCall {
                 let libname = value.read().lib_name(&graph);
                 return Ok(CallContext {
                     lib: Some(libname),
-                    stack_arg: Some(StackArg::Var(Variable::refval(value))),
+                    stack_arg: Some(StackArg::Field(field_ref.clone(), Variable::refval(value))),
                     prototype_self: None,
                     func: SId::from(func_name),
                     captured: None,
@@ -560,7 +704,7 @@ impl FuncCall {
                         let libname = value.read().lib_name(&graph);
                         return Ok(CallContext {
                             lib: Some(libname),
-                            stack_arg: Some(StackArg::Var(Variable::refval(value))),
+                            stack_arg: Some(StackArg::Field(field_ref.clone(), Variable::refval(value))),
                             prototype_self: None,
                             func: SId::from(func_name),
                             captured: None,
@@ -635,8 +779,8 @@ impl FuncCall {
         match stack_arg {
             Some(StackArg::Ins(ins)) => args.push(Arg::Ins(ins)),
             // an async call runs in a process of its own (with a stack of its own): it loads the value there
-            Some(StackArg::Var(var)) if is_async => args.push(Arg::Ins(Arc::new(Base::Variable(var)))),
-            Some(StackArg::Var(var)) => { receiver = Some(var); args.push(Arg::Receiver); },
+            Some(StackArg::Var(var)) | Some(StackArg::Field(_, var)) if is_async => args.push(Arg::Ins(Arc::new(Base::Variable(var)))),
+            Some(StackArg::Var(var)) | Some(StackArg::Field(_, var)) => { receiver = Some(var); args.push(Arg::Receiver); },
             None => {},
         }
         for (position, arg) in self.args.iter().enumerate() {
@@ -700,7 +844,10 @@ impl FuncCall {
         if confined {
             instructions.push(Arc::new(ConfineIns::Args { count: args.len(), lib: func.library.clone(), func: func.name.as_str().into() }));
         }
-        instructions.push(PUSH_SYMBOL_SCOPE.clone());
+        // a value library's function (Ex. Map.get, List.at) takes its arguments from the stack and makes no
+        // variables, loops, or tries: it needs no scope of its own, nor the cleanup after it
+        let scoped = is_async || confined || func.args_to_symbol_table || !value_lib(func.library.as_str());
+        if scoped { instructions.push(PUSH_SYMBOL_SCOPE.clone()); }
         if func.args_to_symbol_table {
             // bind from the stack: the last argument is on top
             for index in (0..args.len().min(params.len())).rev() {
@@ -722,7 +869,7 @@ impl FuncCall {
         }
 
         // Cleanup stacks: back to the try, loop, and scope depths the call started at
-        instructions.push(Arc::new(Base::PopUntil(try_depth, while_depth, scope_depth)));
+        if scoped { instructions.push(Arc::new(Base::PopUntil(try_depth, while_depth, scope_depth))); }
 
         // The value the call is on, first on the stack (cast to the first parameter's type, as an argument is), now
         // that the library function's instructions are made: they run after it and the other arguments
@@ -747,6 +894,73 @@ impl FuncCall {
 }
 
 
+/// A value library's function a call site made instructions for (see FuncCall::value_lib_call): the function, its
+/// instructions, and whether they can run in place (see run_inline).
+pub(crate) struct KeptLib {
+    pub func: Arc<LibCall>,
+    pub run: Arc<Vec<Arc<dyn Instruction>>>,
+    pub inline: bool,
+    /// The instruction the call loaded its value with, when it was made with one (see KeptArg::Ins).
+    pub arg: Option<Arc<dyn Instruction>>,
+    /// The try, loop, and scope depths its last instruction goes back to, when it ends with one (a library
+    /// function with a scope of its own): it's only the same while the call starts at the same depths.
+    pub depths: Option<(usize, usize, usize)>,
+    /// Made with the value it's on pushed first, not run as an instruction (see KeptArg::Local).
+    pub receiver: bool,
+}
+impl std::fmt::Debug for KeptLib {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeptLib").field("func", &self.func).field("inline", &self.inline).finish()
+    }
+}
+impl KeptLib {
+    fn new(func: Arc<LibCall>, run: Arc<Vec<Arc<dyn Instruction>>>) -> Self {
+        // only instructions the process runs by calling exec alone (not calls, frames, jumps, or call bookkeeping)
+        let inline = run.iter().all(|ins| match ins.kind() {
+            InsKind::Other => true,
+            InsKind::Base(base) => matches!(base, Base::Literal(_) | Base::Cast(_) | Base::Variable(_) | Base::PushSymbolScope | Base::PopUntil(..)),
+            _ => false,
+        });
+        let depths = match run.last().map(|ins| ins.kind()) {
+            Some(InsKind::Base(Base::PopUntil(try_depth, loop_depth, scope_depth))) => Some((*try_depth, *loop_depth, *scope_depth)),
+            _ => None,
+        };
+        Self { func, run, inline, arg: None, depths, receiver: false }
+    }
+
+    /// Made for this call: the same function, its value loaded by the same instruction (or pushed first, or none),
+    /// starting at the depths its last instruction goes back to, when it has one.
+    fn matches(&self, call: &Arc<LibCall>, arg: Option<&Arc<dyn Instruction>>, receiver: bool, env: &ProcEnv) -> bool {
+        Arc::ptr_eq(&self.func, call)
+            && match (&self.arg, arg) { (None, None) => true, (Some(kept), Some(arg)) => Arc::ptr_eq(kept, arg), _ => false }
+            && self.receiver == receiver
+            && self.depths.is_none_or(|depths| depths == (env.try_stack.len(), env.loop_stack.len(), env.table.scopes.len()))
+    }
+}
+
+/// Run a value library function's instructions in place, as the process would run them one after another (each by
+/// its exec, a change a seal refused failing the instruction that made it), instead of as a frame of their own. One
+/// that expands (Ex. a list's map calling a function) stops it: its expansion and the rest are handed back to run
+/// next, as the frame would run them.
+fn run_inline(run: &[Arc<dyn Instruction>], env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+    for (index, ins) in run.iter().enumerate() {
+        let res = ins.exec(env, graph);
+        if graph.seals.violation.is_some() {
+            let why = graph.take_seal_violation().unwrap_or_default();
+            res?;
+            return Err(Error::Sealed(why));
+        }
+        if let Some(mut expansion) = res? {
+            // an empty expansion runs nothing (as exec_step treats it): keep going here
+            if expansion.instructions.is_empty() && expansion.frames.is_empty() { continue; }
+            expansion.instructions.extend(run[index + 1..].iter().cloned());
+            return Ok(Some(expansion));
+        }
+    }
+    Ok(None)
+}
+
+
 #[derive(Debug)]
 pub(self) struct CallContext {
     pub lib: Option<ArcStr>,
@@ -761,12 +975,202 @@ pub(self) struct CallContext {
 pub(self) enum StackArg {
     Ins(Arc<dyn Instruction>),
     Var(Variable),
+    /// A field's value (the field, then the value as a call gets it).
+    Field(DataRef, Variable),
 }
 
 
 #[typetag::serde(name = "FuncCall")]
 impl Instruction for FuncCall {
+    #[inline]
+    fn kind(&self) -> crate::runtime::instruction::InsKind<'_> { crate::runtime::instruction::InsKind::FuncCall(self) }
+
     fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        match self.step(env, graph)? {
+            CallStep::Shared(code) => Ok(Some(Instructions::from(Arc::new(Base::Run(code)) as Arc<dyn Instruction>))),
+            CallStep::Then(code, after) => {
+                let mut instructions = Instructions::from(Arc::new(Base::Run(code)) as Arc<dyn Instruction>);
+                instructions.push(Arc::new(Base::Run(after)));
+                Ok(Some(instructions))
+            },
+            CallStep::Expand(res) => Ok(res),
+        }
+    }
+}
+
+impl FuncCall {
+    /// Run this call: what `exec` does, with a call that runs a shared list (a kept call, or a value library's
+    /// function as the last call here made it) handing back that list, for the process to run as a frame.
+    pub fn step(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<CallStep, Error> {
+        // a value library's function on a variable (Ex. items.len()), as the last call here made it
+        let mut found = None;
+        if let Some(res) = self.value_lib_call(env, graph, &mut found)? { return Ok(res); }
+
+        // a standard library function by its name alone (Ex. max(a, b)), as the last call here made it: what the
+        // lookup finds when no variable by that name holds a function
+        if let Some(name) = &self.site().std_name {
+            match env.table.get(name.as_ref()).and_then(|var| var.try_func()) {
+                // a variable holding a function (Ex. an arrow): what the lookup finds, called as a call here is
+                // when it isn't kept (see below)
+                Some(func) => {
+                    let context = CallContext { lib: None, prototype_self: None, func: func.dref, captured: func.captured, stack_arg: None };
+                    return self.dispatch(context, env, graph).map(|(res, _)| CallStep::Expand(res));
+                },
+                None if env.confines.is_empty() => {
+                    if let Some(call) = graph.libfunc_ref(&STD_LIB, name.as_ref()).cloned() {
+                        if let Some(step) = self.made_again(&call, &KeptArg::None, env, graph)? { return Ok(step); }
+                    }
+                },
+                None => {},
+            }
+        }
+
+        // a call that finds what the last one here found (nothing that could change that has changed) runs as it did
+        let Some(key) = self.cache_key(env, graph, found) else { return self.call(env, graph).map(|(res, _)| CallStep::Expand(res)); };
+        match self.cached(&key, graph) {
+            Some(Kept::Native(run)) => return Ok(CallStep::Shared(run)),
+            Some(Kept::Found(func)) => {
+                return self.dispatch(CallContext { lib: None, stack_arg: None, prototype_self: None, func, captured: None }, env, graph).map(|(res, _)| CallStep::Expand(res));
+            },
+            Some(Kept::Lib(lib, func, arg)) => {
+                // a library that has lost the function since: the lookup again (it reports what's missing)
+                let Some(call) = graph.libfunc_ref(&lib, func.as_ref()).cloned() else { return self.call(env, graph).map(|(res, _)| CallStep::Expand(res)); };
+                // not on a field's value (Ex. Num::abs(x), Time::now()): as the last call from here made it
+                if let Some(step) = self.made_again(&call, &arg, env, graph)? { return Ok(step); }
+                let stack_arg = match arg {
+                    KeptArg::None => None,
+                    KeptArg::Ins(ins) => Some(StackArg::Ins(ins)),
+                    KeptArg::Local => {
+                        // the variable's value as the lookup shares it (no variable now: the lookup again)
+                        let Some((first, _)) = &self.site().var_method else { return self.call(env, graph).map(|(res, _)| CallStep::Expand(res)); };
+                        let Some(cell) = env.table.share(first) else { return self.call(env, graph).map(|(res, _)| CallStep::Expand(res)); };
+                        Some(StackArg::Var(Variable::refval(cell)))
+                    },
+                    KeptArg::Field(field_ref) => {
+                        // the field's value now, as the lookup reads it (private fields read as null outside their object)
+                        let Some(field) = graph.get_stof_data::<Field>(&field_ref) else { return self.call(env, graph).map(|(res, _)| CallStep::Expand(res)); };
+                        let value = if field.is_private() && !field_ref.data_nodes(graph).contains(&env.self_ptr()) {
+                            ValRef::new(Val::Null)
+                        } else {
+                            graph.field_val(&field_ref, &field.value, false)
+                        };
+                        let lib = value.read().lib_name(&graph);
+                        // a value library's function on the field's value (Ex. self.customers.get(id)): as the last
+                        // call here made it
+                        if let Some(step) = self.value_lib_on(&lib, &func, &value, env, graph)? { return Ok(step); }
+                        return self.dispatch(CallContext { lib: Some(lib), stack_arg: Some(StackArg::Field(field_ref, Variable::refval(value))), prototype_self: None, func, captured: None }, env, graph).map(|(res, _)| CallStep::Expand(res));
+                    },
+                };
+                return self.dispatch(CallContext { lib: Some(lib), stack_arg, prototype_self: None, func, captured: None }, env, graph).map(|(res, _)| CallStep::Expand(res));
+            },
+            None => {},
+        }
+        if self.site().not_kept_at.load(std::sync::atomic::Ordering::Relaxed) == crate::model::shape::shape() { return self.call(env, graph).map(|(res, _)| CallStep::Expand(res)); }
+
+        // the lookup and the call's instructions, recording every object read, kept if nothing changed meanwhile
+        let (res, watched) = watch(|| self.call(env, graph));
+        let (res, keep) = res?;
+        if keep.is_none() { self.site().not_kept_at.store(crate::model::shape::shape(), std::sync::atomic::Ordering::Relaxed); }
+        if let Some(kept) = keep {
+            if let Some(witness) = watched.witness(graph, &[]) {
+                *self.site().cache.lock() = Some(CallCache { witness, self_ptr: key.0, start: key.1, kept });
+            }
+        }
+        Ok(CallStep::Expand(res))
+    }
+}
+
+impl FuncCall {
+    /// A call to a library function a kept lookup found, not on a field's value (see Kept::Lib), as the last call here
+    /// made it (see `kept_lib`): its value loaded by the same instruction, or the variable the path starts with. None
+    /// when it's anything else (it's then made as usual).
+    fn made_again(&self, call: &Arc<LibCall>, arg: &KeptArg, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<CallStep>, Error> {
+        let (arg, receiver) = match arg {
+            KeptArg::None => (None, None),
+            KeptArg::Ins(ins) => (Some(ins), None),
+            KeptArg::Local => {
+                // the variable's value as the lookup shares it (no variable now: the lookup again, see step)
+                let Some((first, _)) = &self.site().var_method else { return Ok(None); };
+                let Some(cell) = env.table.share(first) else { return Ok(None); };
+                (None, Some(cell))
+            },
+            KeptArg::Field(_) => return Ok(None),
+        };
+        self.kept_lib(call, arg, receiver, env, graph)
+    }
+
+    /// A method on a variable that holds a value (not an object) of a value library (Ex. `event.get('type')`,
+    /// `items.push_back(x)`): what the lookup finds (the variable's library, on its own value), as the last call here
+    /// made it (see `kept_lib`). None when it's anything else (it's then found and made as usual).
+    /// `found`: set to what the variable holds when it's an object (or None when there's no variable), for the
+    /// call's key (see cache_key), so it's looked up once.
+    fn value_lib_call(&self, env: &mut ProcEnv, graph: &mut Graph, found: &mut Option<Option<NodeRef>>) -> Result<Option<CallStep>, Error> {
+        if self.func.is_some() || !graph.confined.is_empty() { return Ok(None); }
+        let Some((first, method)) = &self.site().var_method else { return Ok(None); };
+        let Some(cell) = env.table.share(first) else { *found = Some(None); return Ok(None); };
+        let func = {
+            let val = cell.read();
+            if let Some(obj) = val.try_obj() { *found = Some(Some(obj)); return Ok(None); }
+            let lib = val.lib_name(graph);
+            if !value_lib(lib.as_str()) { return Ok(None); }
+            let Some(func) = graph.libfunc_ref(&lib, method.as_ref()) else { return Ok(None); };
+            func.clone()
+        };
+        self.kept_lib(&func, None, Some(cell), env, graph)
+    }
+
+    /// A value library's function on a value a kept lookup found (a field's, see Kept::Lib), as the last call here
+    /// made it (see `kept_lib`). None when it's anything else (it's then made as usual).
+    fn value_lib_on(&self, lib: &ArcStr, name: &SId, value: &ValRef<Val>, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<CallStep>, Error> {
+        if !value_lib(lib.as_str()) { return Ok(None); }
+        let Some(func) = graph.libfunc(lib, name.as_ref()) else { return Ok(None); };
+        self.kept_lib(&func, None, Some(value.clone()), env, graph)
+    }
+
+    /// A call to one of Stof's own library functions (see `LibCall::same_made`): what `call_libfunc` makes for it (what
+    /// `dispatch` makes), kept from the last call here while it's the same function, on the same kind of value (loaded
+    /// by the same instruction `arg`, or a `receiver` pushed first), starting at the same try, loop, and scope depths
+    /// when it has a scope of its own. Run in place when it can be (see run_inline). None for any other function (it's
+    /// then made as usual).
+    fn kept_lib(&self, call: &Arc<LibCall>, arg: Option<&Arc<dyn Instruction>>, receiver: Option<ValRef<Val>>, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<CallStep>, Error> {
+        if !call.same_made || call.is_async || call.args_to_symbol_table || !graph.confined.is_empty() { return Ok(None); }
+        let site = self.site();
+        let kept = site.value_lib.lock().as_ref()
+            .filter(|kept| kept.matches(call, arg, receiver.is_some(), env))
+            .map(|kept| (kept.run.clone(), kept.inline));
+        let Some((run, inline)) = kept else {
+            // made as dispatch makes it (a receiver goes onto the stack), then kept
+            let has_receiver = receiver.is_some();
+            let stack_arg = match receiver {
+                Some(cell) => Some(StackArg::Var(Variable::refval(cell))),
+                None => arg.map(|ins| StackArg::Ins(ins.clone())),
+            };
+            let Some(made) = self.call_libfunc(call.clone(), stack_arg, env, graph)? else { return Ok(Some(CallStep::Expand(None))); };
+            let run = Arc::new(flatten(made.instructions.iter().cloned()));
+            let mut kept = KeptLib::new(call.clone(), run.clone());
+            kept.arg = arg.cloned();
+            kept.receiver = has_receiver;
+            *site.value_lib.lock() = Some(Box::new(kept));
+            return Ok(Some(CallStep::Shared(run)));
+        };
+        // the value the call is on, first on the stack (cast to the first parameter's type unless it's already a
+        // value of that type), as call_libfunc does
+        if let Some(cell) = receiver {
+            let cast = call.params.first().filter(|param| !param.param_type.empty() && {
+                let val = cell.read();
+                val.obj() || !val.is_type(&param.param_type, graph)
+            }).map(|param| param.param_type.clone());
+            let mut receiver = Variable::refval(cell);
+            if let Some(param_type) = cast { receiver.cast(&param_type, graph, Some(env.self_ptr()))?; }
+            env.stack.push(receiver);
+        }
+        if inline { return run_inline(&run, env, graph).map(|res| Some(CallStep::Expand(res))); }
+        Ok(Some(CallStep::Shared(run)))
+    }
+
+    /// Find what this call calls and make its instructions. A native call to a Stof function (not async, no
+    /// defaults, no captures) is made as one shared list (`Base::Run`), returned again to be kept (see CallCache).
+    fn call(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<(Option<Instructions>, Option<Kept>), Error> {
         let func_context;
         match self.get_func_context(env, graph) {
             Ok(ctx) => func_context = ctx,
@@ -774,35 +1178,52 @@ impl Instruction for FuncCall {
                 if self.cnull {
                     let mut instructions = Instructions::default();
                     instructions.push(Arc::new(Base::Literal(Val::Null)));
-                    return Ok(Some(instructions));
+                    return Ok((Some(instructions), None));
                 }
                 return Err(err);
             }
         }
-        
+        self.dispatch(func_context, env, graph)
+    }
+
+    /// Make the instructions for a call to what a lookup found (and what to keep of it, see `call`).
+    fn dispatch(&self, func_context: CallContext, env: &mut ProcEnv, graph: &mut Graph) -> Result<(Option<Instructions>, Option<Kept>), Error> {
         // If this is a library function context, then make that call instead
         if let Some(libname) = func_context.lib {
             let name = func_context.func.as_ref();
             if let Some(func) = graph.libfunc(&libname, name) {
-                return self.call_libfunc(func, func_context.stack_arg, env, graph);
+                // kept: the library, and what the call is on (a field's value is read again each call), unless it's on
+                // a value the lookup made (a variable's, or the stack's)
+                let keep = match &func_context.stack_arg {
+                    None => Some(KeptArg::None),
+                    Some(StackArg::Ins(ins)) => Some(KeptArg::Ins(ins.clone())),
+                    Some(StackArg::Field(field_ref, _)) => Some(KeptArg::Field(field_ref.clone())),
+                    // the value of the variable the path starts with (see KeptArg::Local)
+                    Some(StackArg::Var(_)) if self.site().var_method.is_some() => Some(KeptArg::Local),
+                    Some(StackArg::Var(_)) => None,
+                }.filter(|_| func_context.captured.is_none() && func_context.prototype_self.is_none())
+                 .map(|arg| Kept::Lib(libname.clone(), func_context.func.clone(), arg));
+                return self.call_libfunc(func, func_context.stack_arg, env, graph).map(|res| (res, keep));
             }
             if self.cnull {
                 let mut instructions = Instructions::default();
                 instructions.push(Arc::new(Base::Literal(Val::Null)));
-                return Ok(Some(instructions));
+                return Ok((Some(instructions), None));
             }
             return Err(Error::FuncDne(format!("{libname}.{name}")));
         }
 
         let func = func_context.func;
         let context_captured = func_context.captured; // an arrow's, from the value the call came from
+        // a call made the long way keeps what the lookup found, when that's all it found (see Kept::Found)
+        let found = (context_captured.is_none() && func_context.prototype_self.is_none()).then(|| Kept::Found(func.clone()));
 
         // What the call needs from the function, read while it's borrowed from the graph (nothing is copied)
         let Some(func_data) = graph.get_stof_data::<Func>(&func) else {
             if self.cnull {
                 let mut instructions = Instructions::default();
                 instructions.push(Arc::new(Base::Literal(Val::Null)));
-                return Ok(Some(instructions));
+                return Ok((Some(instructions), None));
             }
             return Err(Error::FuncDne(format!("Data Ptr not Func")));
         };
@@ -855,6 +1276,7 @@ impl Instruction for FuncCall {
         let native = !is_async && !uses_defaults;
         let defaults = args.iter().enumerate().map(|(index, arg)| if arg.is_none() { params[index].default.clone() } else { None }).collect::<Vec<_>>();
         let (body, body_tags, epilogue) = if native { (Some(func_data.body_code()), Some(func_data.body_tags()), Some(func_data.epilogue())) } else { (None, None, None) };
+        let decls = if native { func_data.decls() } else { None };
         let func_instructions = func_data.body();
 
         // A self override (prototype self or oself) is evaluated first, in the caller's scope; it stays on the
@@ -879,9 +1301,11 @@ impl Instruction for FuncCall {
                     instructions.push(binds[index].0.clone());
                 }
             }
+            let keep = captured.is_none();
             instructions.push(Arc::new(CallIns {
                 func,
                 binds: Some(binds),
+                decls,
                 body,
                 body_tags,
                 epilogue,
@@ -891,7 +1315,12 @@ impl Instruction for FuncCall {
                 self_node,
                 returns_value: !rtype.empty(),
             }));
-            return Ok(Some(instructions));
+            if keep && self.site().cache_start.is_some() {
+                let code = Arc::new(flatten(instructions.instructions));
+                let run: Arc<dyn Instruction> = Arc::new(Base::Run(code.clone()));
+                return Ok((Some(Instructions::from(run)), Some(Kept::Native(code))));
+            }
+            return Ok((Some(instructions), None));
         }
 
         // An async call (spawned with its whole expansion) or one using parameter defaults (they run inside the
@@ -985,9 +1414,9 @@ impl Instruction for FuncCall {
             let mut async_instructions = Instructions::default();
             async_instructions.push(Arc::new(Base::Spawn(Arc::new((instructions, rtype))))); // adds a Promise<rtype> to the stack when executed!
             async_instructions.push(SUSPEND.clone()); // make sure to spawn the process right after with the runtime... this is not an await
-            Ok(Some(async_instructions))
+            Ok((Some(async_instructions), found))
         } else {
-            Ok(Some(instructions))
+            Ok((Some(instructions), found))
         }
     }
 }
@@ -1004,6 +1433,9 @@ pub struct CallIns {
     /// How each parameter is declared (Func::binds); the arguments were cast before this.
     #[serde(skip)]
     pub binds: Option<Arc<Vec<(Arc<dyn Instruction>, Arc<dyn Instruction>)>>>,
+    /// Each parameter's name and type, when they can be declared at once (Func::decls), in place of `binds`.
+    #[serde(skip)]
+    pub decls: Option<crate::model::ParamDecls>,
     #[serde(skip)]
     pub body: Option<Arc<Vec<Arc<dyn Instruction>>>>,
     /// Where each tag is in the body (see Func::body_tags).
@@ -1029,7 +1461,7 @@ impl CallIns {
 
         // the call stack (and sealed parts), as EnterCall does
         env.call_stack.push(self.func.clone());
-        if !env.confines.is_empty() || !graph.seals.confines.is_empty() {
+        if !env.confines.is_empty() || graph.confining() {
             if let Err(error) = env.enter_confined(&self.func, graph) {
                 env.call_stack.pop();
                 return Err(error);
@@ -1039,7 +1471,16 @@ impl CallIns {
 
         // the function's own scope, then its parameters from the stack (the last argument is on top)
         if self.arrow { env.table.push_captured(self.captured.clone()); } else { env.table.push_boundary(); }
-        if let Some(binds) = &self.binds {
+        if let Some(decls) = &self.decls {
+            // as each DeclareVar does (the last argument is on top), without its checks: the names are plain and
+            // different, and the scope is new
+            for (name, vtype) in decls.iter().rev() {
+                let Some(mut var) = env.stack.pop() else { return Err(Error::StackError); };
+                var.mutable = true;
+                var.vtype = vtype.clone();
+                env.table.declare_new(name.clone(), var);
+            }
+        } else if let Some(binds) = &self.binds {
             for (_, declare) in binds.iter().rev() {
                 declare.exec(env, graph)?; // a declaration never expands
             }
@@ -1067,6 +1508,9 @@ impl CallIns {
 }
 #[typetag::serde(name = "CallIns")]
 impl Instruction for CallIns {
+    #[inline]
+    fn kind(&self) -> crate::runtime::instruction::InsKind<'_> { crate::runtime::instruction::InsKind::Call(self) }
+
     /// The process runs a call with `enter` and frames (see Instructions::exec); this is the same as instructions.
     fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
         self.enter(env, graph)?;
@@ -1093,5 +1537,159 @@ impl Instruction for NamedArg {
         let mut instructions = Instructions::default();
         instructions.push(self.ins.clone());
         Ok(Some(instructions))
+    }
+}
+
+
+/// An object's cast to a type, kept from the last one at a cast (see CastKept::cast).
+#[derive(Debug)]
+struct KeptCast {
+    /// What the cast read (see `Witness`), the object and the context included.
+    witness: Witness,
+    context: NodeRef,
+    obj: NodeRef,
+}
+
+#[derive(Debug, Default)]
+/// What a cast to a type (a parameter's, or a function's return type) keeps of the last object it cast, so casting
+/// the same object again (the usual case: a method's `self` object, a policy passed down) is a check of a few stamps
+/// instead of resolving the type's name and walking the object's prototypes. Kept for one document (`instance`),
+/// while nothing could change what a type name finds (`shape`), from the same `self`, and while every object the
+/// cast read is the same (its stamp: an object's stamps are never reused, never stored, and a new one comes with any
+/// change to the object, its prototype included, so an object merged or parsed in with the same id is another).
+/// Never kept in confined code. A copy keeps nothing.
+pub(crate) struct CastKept(parking_lot::Mutex<Option<KeptCast>>);
+impl Clone for CastKept {
+    fn clone(&self) -> Self { Self::default() }
+}
+impl CastKept {
+    /// Cast a variable to a type from `context` (self): what Variable::cast does. An object already of the type (a
+    /// cast that changed nothing) is kept for the next cast here.
+    pub fn cast(&self, var: &mut Variable, target: &Type, graph: &mut Graph, context: NodeRef) -> Result<(), Error> {
+        let obj = if graph.confined.is_empty() { var.try_obj() } else { None };
+        let Some(obj) = obj else { return var.cast(target, graph, Some(context)); };
+        {
+            let kept = self.0.lock();
+            if let Some(kept) = kept.as_ref() {
+                if kept.obj == obj && kept.context == context && kept.witness.holds(graph) {
+                    return Ok(());
+                }
+            }
+        }
+        let stamp_of = |graph: &Graph| graph.nodes.get(&obj).map(|node| node.stamp);
+        let obj_before = stamp_of(graph);
+        let (res, watched) = watch(|| var.cast(target, graph, Some(context.clone())));
+        res?;
+        // kept only when the cast changed nothing (the object was already of the type), and nothing else did
+        if stamp_of(graph) == obj_before && graph.seals.violation.is_none() && var.try_obj().as_ref() == Some(&obj) {
+            if let Some(witness) = watched.witness(graph, &[&obj, &context]) {
+                *self.0.lock() = Some(KeptCast { witness, context, obj });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A cast of the value on top of the stack to a type that can be an object's (Ex. a parameter `policy: Limitr`):
+/// what Base::Cast does, with the last object it cast kept (see CastKept). Made by functions on their first call
+/// (see `Func::binds`), never stored in documents.
+pub struct TypeCast {
+    pub target: Type,
+    #[serde(skip)]
+    pub(crate) kept: CastKept,
+}
+impl TypeCast {
+    /// Does a cast to this type need one (a type an object can be cast to)? Else Base::Cast does.
+    pub fn wanted(target: &Type) -> bool {
+        match target {
+            Type::Obj(_) => true,
+            Type::NotNull(inner) | Type::Promise(inner) => Self::wanted(inner),
+            Type::Union(types) | Type::Tup(types) => types.iter().any(Self::wanted),
+            _ => false,
+        }
+    }
+}
+#[typetag::serde(name = "TypeCast")]
+impl Instruction for TypeCast {
+    fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        // as Base::Cast
+        if let Some(mut var) = env.stack.pop() {
+            self.kept.cast(&mut var, &self.target, graph, env.self_ptr())?;
+            env.stack.push(var);
+        } else if !self.target.empty() {
+            return Err(Error::CastStackError);
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The end of a call to a Stof function, right after its return tag (see `Func::epilogue`): in one step, what
+/// ValidateFuncRet, Cast (to the return type), FinishScopes, ExitCall, and FinishSelf do, in that order. When ending
+/// the call's scopes has `using` values to drop, the drops run first, then ExitCall and FinishSelf as instructions,
+/// as they would. Made by functions on their first call, never stored in documents.
+pub struct CallEnd {
+    /// The function's return type (empty: no cast).
+    pub returns: Type,
+    /// The last object the return cast cast (see CastKept), when the return type can be an object's.
+    #[serde(skip)]
+    pub(crate) kept: CastKept,
+}
+#[typetag::serde(name = "CallEnd")]
+impl Instruction for CallEnd {
+    #[inline]
+    fn kind(&self) -> crate::runtime::instruction::InsKind<'_> { crate::runtime::instruction::InsKind::CallEnd(self) }
+
+    fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
+        // ValidateFuncRet: the body left one value (or none)
+        if let Some(size) = env.ret_valid_stack.pop() {
+            if env.stack.len() != size { return Err(Error::FuncInvalidReturn); }
+        }
+        // Cast to the return type (in place: the value stays where it is)
+        if !self.returns.empty() {
+            match env.stack.last_mut() {
+                Some(var) => {
+                    // a failed cast leaves nothing in its place, as Cast does
+                    let context = env.self_stack.last().unwrap().clone();
+                    let cast = if TypeCast::wanted(&self.returns) { self.kept.cast(var, &self.returns, graph, context) } else { var.cast(&self.returns, graph, Some(context)) };
+                    if let Err(error) = cast {
+                        env.stack.pop();
+                        return Err(error);
+                    }
+                },
+                None => return Err(Error::CastStackError),
+            }
+            // a seal refused a change the cast made: the cast fails (the process reports it), and nothing after it runs
+            if graph.seals.violation.is_some() { return Ok(None); }
+        }
+        // FinishScopes (PopUntil the call record's depths): `using` values to drop run first, then the rest as
+        // instructions
+        let Some(record) = env.call_records.last() else { return Err(Error::CallStackError); };
+        let (try_depth, loop_depth, scope_depth) = (record.try_depth, record.loop_depth, record.scope_depth);
+        env.try_stack.truncate(try_depth);
+        let mut owned = Vec::new();
+        while env.loop_stack.len() > loop_depth {
+            env.loop_stack.pop();
+            owned.append(&mut env.table.pop());
+        }
+        while env.table.scopes.len() > scope_depth {
+            owned.append(&mut env.table.pop());
+        }
+        if !owned.is_empty() {
+            if let Some(mut instructions) = Base::using_drops(owned, env) {
+                instructions.push(EXIT_CALL.clone());
+                instructions.push(FINISH_SELF.clone());
+                return Ok(Some(instructions));
+            }
+        }
+        // ExitCall
+        env.call_stack.pop();
+        if !env.confines.is_empty() || !env.suspended.is_empty() { env.leave_confined(graph); }
+        env.return_stack.pop();
+        // FinishSelf
+        let Some(record) = env.call_records.pop() else { return Err(Error::CallStackError); };
+        if record.pushed_self { env.self_stack.pop(); }
+        Ok(None)
     }
 }

@@ -17,7 +17,6 @@
 use std::ops::Deref;
 use colored::Colorize;
 use imbl::vector;
-use nanoid::nanoid;
 use nom::{branch::alt, bytes::complete::{tag, take_until}, character::complete::{char, multispace0, multispace1, space0}, combinator::{map, opt, peek, recognize}, error::ParseError, sequence::{delimited, pair, preceded, terminated}, IResult, Parser};
 use rustc_hash::FxHashMap;
 use crate::{model::{Field, FieldDoc, SId, NOFIELD_FIELD_ATTR}, parser::{context::ParseContext, info::{Def, DefKind, DefSpan}, source, doc::{document_statement, err_fail, StofParseError}, expr::expr, ident::ident, parse_attributes, string::{double_string, single_string}, types::parse_type, whitespace::{doc_comment, whitespace}}, runtime::{Val, Variable}};
@@ -242,7 +241,7 @@ fn array_value<'a>(input: &'a str, _name: &str, context: &mut ParseContext) -> I
     let mut values = vector![];
     let mut default_attrs = FxHashMap::default();
     loop {
-        let res = value(input, &nanoid!(17), context, &mut default_attrs, false);
+        let res = value(input, &crate::model::random_string(17), context, &mut default_attrs, false);
         match res {
             Ok((rest, var)) => {
                 input = rest;

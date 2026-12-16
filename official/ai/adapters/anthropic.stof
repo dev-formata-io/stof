@@ -292,8 +292,8 @@ AnthropicAdapter: {
         if (type == 'content_block_delta') {
             const delta = data.get('delta') ?? map();
             const kind = delta.get('type');
+            if (kind == 'text_delta') return [{'type': 'text', 'text': delta.get('text')}]; // most events: first
             const block = blocks.get(data.get('index'));
-            if (kind == 'text_delta') return [{'type': 'text', 'text': delta.get('text')}];
             if (kind == 'thinking_delta') {
                 const thinking = delta.get('thinking') ?? '';
                 return thinking == '' ? [] : [{'type': 'thinking', 'text': thinking}];

@@ -176,6 +176,47 @@ fn confinement_only_narrows() {
 }
 
 
+/// A tool given a record to change (writes), and one only to read.
+writer: {
+    record: { first: 'CJ', last: 'Cummings', inner: { n: 1 } }
+    lookup: { title: 'Dr.' }
+    tool: {
+        fn clean() {
+            const record = super.record;
+            record.name = `${super.lookup.title} ${record.first} ${record.last}`;
+            Obj.remove(record, 'first');
+            Obj.remove(record, 'last');
+            record.inner.n += 1;
+        }
+        fn retitle() { super.lookup.title = 'Mx.'; }
+        fn key() -> unknown { super.super.secrets.key }
+        fn steal() { super.super.secrets.key = 'stolen'; }
+    }
+}
+
+#[test]
+fn confined_writes() {
+    seal(self.writer.tool, reads = [self.writer.lookup], writes = [self.writer.record]);
+    self.writer.tool.clean();
+    assert_eq(self.writer.record.name, 'Dr. CJ Cummings', 'it changes what it writes');
+    assert_null(self.writer.record.first, 'removes fields from it');
+    assert_null(self.writer.record.last);
+    assert_eq(self.writer.record.inner.n, 2, 'and everything under it');
+    assert(self.refused(() => self.writer.tool.retitle()).contains('sealed'), 'what it only reads stays read-only');
+    assert_eq(self.writer.lookup.title, 'Dr.');
+    assert_null(self.writer.tool.key(), 'the rest is out of reach');
+    self.refused(() => self.writer.tool.steal()); // a path out of reach finds nothing to change
+    assert_eq(self.secrets.key, 'abc');
+    const confined = sealed(self.writer.tool).get('confined');
+    assert(confined[0].get('writes')[0].ends_with('writer.record'), 'sealed tells what it writes');
+
+    // writes alone confine it to itself and them, and sealing again never widens what it writes
+    seal(self.writer.tool, writes = []);
+    assert(self.refused(() => self.writer.tool.clean()).contains('sealed'), 'narrowed');
+    assert_eq(self.writer.record.inner.n, 2);
+}
+
+
 fetcher: {
     fn get(url: str) -> unknown { await Http.fetch(url) }
 }

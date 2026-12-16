@@ -19,7 +19,6 @@ use crate::{model::{Field, Format, Graph, NodeRef, Profile}, runtime::{Error, Va
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 mod image;
-use nanoid::nanoid;
 use image::Image;
 
 pub mod imglib;
@@ -45,7 +44,7 @@ trait ImageFormat {
                 if let Some(nd) = node {
                     parse_node = nd;
                 }
-                if let Some(image_ref) = graph.insert_stof_data(&parse_node, &nanoid!(), Box::new(image), None) {
+                if let Some(image_ref) = graph.insert_stof_data(&parse_node, &crate::model::random_string(21), Box::new(image), None) {
                     if let Some(field_ref) = Field::direct_field(&graph, &parse_node, "image") {
                         let mut fvar = None;
                         if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {

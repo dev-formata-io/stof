@@ -21,7 +21,7 @@ use bytes::Bytes;
 use colored::Colorize;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use crate::{model::{INVALID_NODE_ATTRS, BstfFormat, BytesFormat, HtmlFormat, XmlFormat, Data, DataRef, Field, FieldHolders, Format, INVALID_NODE_NEW, JsonFormat, LibCall, LibFunc, MdDocsFormat, MdFormat, Node, NodeRef, Profile, Prototype, SId, SPath, StofData, StofFormat, TextFormat, TomlFormat, UrlEncodedFormat, YamlFormat, blob::insert_blob_lib, libraries::{data::insert_data_lib, function::insert_fn_lib}, libs::insert_lib_documentation, list::insert_list_lib, map::insert_map_lib, md::insert_md_lib, num::insert_number_lib, obj::insert_obj_lib, prompt::insert_prompt_lib, set::insert_set_lib, stof_std::stof_std_lib, string::insert_string_lib, time::insert_time_lib, tup::insert_tup_lib, ver::insert_semver_lib}, parser::context::ParseContext, runtime::{Error, FnRef, Runtime, Type, Val, Variable, proc::DEFAULT_MAX_EXECUTION_TIME, table::SymbolTable}};
+use crate::{model::{INVALID_NODE_ATTRS, BstfFormat, BytesFormat, HtmlFormat, XmlFormat, Data, DataRef, Field, FieldHolders, Format, INVALID_NODE_NEW, JsonFormat, LibCall, LibFunc, MdDocsFormat, MdFormat, Node, NodeRef, Profile, Prototype, PROTOTYPE_TYPE_ATTR, SId, SPath, StofData, StofFormat, TextFormat, TomlFormat, UrlEncodedFormat, YamlFormat, blob::insert_blob_lib, libraries::{data::insert_data_lib, function::insert_fn_lib}, libs::insert_lib_documentation, list::insert_list_lib, map::insert_map_lib, md::insert_md_lib, num::insert_number_lib, obj::insert_obj_lib, prompt::insert_prompt_lib, set::insert_set_lib, stof_std::stof_std_lib, string::insert_string_lib, time::insert_time_lib, tup::insert_tup_lib, ver::insert_semver_lib}, parser::context::ParseContext, runtime::{Error, FnRef, Runtime, Type, Val, Variable, proc::DEFAULT_MAX_EXECUTION_TIME, table::SymbolTable}};
 
 #[cfg(feature = "system")]
 use crate::model::{filesys::fs_library};
@@ -53,6 +53,10 @@ pub const ROOT_NODE_NAME: ArcStr = literal!("root");
 /// This is the data store for stof.
 pub struct Graph {
     pub id: SId,
+
+    /// Which document this is (a copy is another): see `model::shape`.
+    #[serde(skip)]
+    pub(crate) instance: crate::model::shape::GraphInstance,
     pub roots: FxHashSet<NodeRef>,
 
     #[serde(deserialize_with = "deserialize_nodes")]
@@ -188,6 +192,7 @@ impl Default for Graph {
     fn default() -> Self {
         let mut graph = Self {
             id: Default::default(),
+            instance: Default::default(),
             roots: Default::default(),
             nodes: Default::default(),
             data: Default::default(),
@@ -434,8 +439,11 @@ impl Graph {
      *****************************************************************************/
     
     /// Insert a type by typename.
+    /// The node gets a `#[type]` attribute when it has none (as the parser and `Obj.create_type` give it), so
+    /// dropping an object without one never needs to search the types (see `remove_node_tree`).
     pub fn insert_type(&mut self, name: &str, node: &NodeRef) {
         if !self.may_insert_type(name, node) { return; }
+        crate::model::shape::shape_changed(); // what a type name finds
         if let Some(types) = self.typemap.get_mut(name) {
             types.insert(node.clone());
         } else {
@@ -443,14 +451,20 @@ impl Graph {
             types.insert(node.clone());
             self.typemap.insert(name.to_string(), types);
         }
+        if node.node(self).is_some_and(|obj| !obj.attributes.contains_key(PROTOTYPE_TYPE_ATTR.as_str())) {
+            if let Some(obj) = node.node_mut(self) {
+                obj.insert_attribute(PROTOTYPE_TYPE_ATTR.to_string(), Val::Str(name.into()));
+            }
+        }
     }
 
     /// Remove an object from types.
     pub fn remove_type(&mut self, node: &NodeRef) {
         let mut to_remove = Vec::new();
         for (id, types) in &mut self.typemap {
-            if types.remove(node) && types.is_empty() {
-                to_remove.push(id.clone());
+            if types.remove(node) {
+                crate::model::shape::shape_changed(); // what a type name finds
+                if types.is_empty() { to_remove.push(id.clone()); }
             }
         }
         for id in to_remove {
@@ -484,9 +498,11 @@ impl Graph {
     /// The candidate type nearest to the context (the main root when there's no context).
     /// Ties (and anything without a distance) are broken by path name, then id, so the choice is deterministic.
     fn nearest_type(&self, candidates: impl Iterator<Item = NodeRef>, context: Option<NodeRef>) -> Option<NodeRef> {
-        // Fast path: one candidate (the common case) needs no distance or path work
-        let candidates = candidates.filter(|ty| ty.node_exists(self)).collect::<Vec<_>>();
-        if candidates.len() < 2 { return candidates.into_iter().next(); }
+        // Fast path: one candidate (the common case) needs no distance or path work (or list)
+        let mut existing = candidates.filter(|ty| ty.node_exists(self));
+        let first = existing.next()?;
+        let Some(second) = existing.next() else { return Some(first); };
+        let candidates = [first, second].into_iter().chain(existing);
 
         let origin = context.or_else(|| self.main_root());
         let mut best: Option<(i32, String, String, NodeRef)> = None;
@@ -508,6 +524,11 @@ impl Graph {
     
     /// Insert standard library functions.
     pub fn insert_std_lib(&mut self) {
+        crate::model::libraries::builtin(|| self.insert_std_libs());
+    }
+
+    /// The standard library functions (see insert_std_lib).
+    fn insert_std_libs(&mut self) {
         // Std libs
         #[cfg(feature = "stof_std")]
         {
@@ -653,6 +674,12 @@ impl Graph {
         self.libfuncs.get(library).is_some_and(|lib| lib.contains_key(name))
     }
 
+    #[inline]
+    /// A library function, borrowed (see libfunc).
+    pub(crate) fn libfunc_ref(&self, library: &ArcStr, name: &str) -> Option<&Arc<LibCall>> {
+        self.libfuncs.get(library)?.get(name)
+    }
+
     /// Get a library function (shared, not copied).
     pub fn libfunc(&self, library: &ArcStr, name: &str) -> Option<Arc<LibCall>> {
         if let Some(lib) = self.libfuncs.get(library) {
@@ -686,6 +713,7 @@ impl Graph {
     
     /// Insert a root node directly.
     pub fn insert_root(&mut self, name: impl Into<SId>) -> NodeRef {
+        crate::model::shape::shape_changed();
         // reported (the call fails): it's made for the call to finish, then removed (see take_seal_violation)
         let refused = !self.confined.is_empty() && !self.may_add_root();
         let mut node = Node::new(name.into(), SId::default(), false);
@@ -749,7 +777,7 @@ impl Graph {
         // under an object sealed with its fields (or a new root, from confined code): reported (the call fails), and
         // made for the call to finish, then removed (see take_seal_violation)
         let refused = match &parent {
-            Some(parent) => !self.seals.nodes.is_empty() && !self.may_add_child(parent),
+            Some(parent) => self.guarding() && !self.may_add_child(parent),
             None => !self.confined.is_empty() && !self.may_add_root(),
         };
         if let Some(parent) = &parent {
@@ -766,17 +794,23 @@ impl Graph {
         }
 
         let nref = node.id.clone();
+        // an object named by its own new id (Ex. `new {}`) can't change what any name found before: its parent keeps
+        // its stamp (see model::shape)
+        let anonymous = node.name == node.id;
         node.invalidate(INVALID_NODE_NEW);
         self.nodes.insert(nref.clone(), node);
 
         if let Some(parent) = parent {
-            if let Some(parent) = parent.node_mut(self) {
+            let parent = if anonymous { self.nodes.get_mut(&parent) } else { parent.node_mut(self) };
+            if let Some(parent) = parent {
                 parent.add_child(nref.clone());
             } else {
                 self.roots.insert(nref.clone());
+                crate::model::shape::shape_changed(); // a new root
             }
         } else {
             self.roots.insert(nref.clone());
+            crate::model::shape::shape_changed(); // a new root
         }
         if refused { Arc::make_mut(&mut self.seals).refused.push(nref.clone()); }
         nref
@@ -787,7 +821,7 @@ impl Graph {
     pub(crate) fn discard_refused_node(&mut self, nref: &NodeRef) {
         let mut removed = Vec::new();
         if !self.remove_node_tree(nref, &mut removed) { return; }
-        if !self.seals.nodes.is_empty() {
+        if self.guarding() {
             let ids = removed.iter().map(|node| node.id.clone()).collect::<Vec<_>>();
             self.forget_seals(&ids);
         }
@@ -825,14 +859,15 @@ impl Graph {
     /// With gc, fields anywhere in the graph that hold the node (or one of its children) are removed too.
     /// Note: if you pass gc and also are managing a symbol table, you have to do gc on that table as well.
     pub fn remove_node(&mut self, nref: &NodeRef, gc: bool) -> bool {
-        if !self.seals.nodes.is_empty() && !self.may_remove_node(nref) { return false; }
+        if self.guarding() && !self.may_remove_node(nref) { return false; }
         let mut removed = Vec::new();
         if !self.remove_node_tree(nref, &mut removed) {
             return false;
         }
-        if !self.seals.nodes.is_empty() {
+        if self.guarding() {
             let ids = removed.iter().map(|node| node.id.clone()).collect::<Vec<_>>();
             self.forget_seals(&ids);
+            self.forget_held();
         }
         if gc {
             // Fields holding a removed node: listed on the nodes (most objects), else found by searching the graph.
@@ -905,22 +940,26 @@ impl Graph {
                 }
             }
 
-            // Remove from parent if any
+            // Remove from parent if any (one named by its id keeps the parent's stamp: see insert_stof_node; a
+            // lookup that found it read it, and finds it gone)
             if let Some(parent) = &node.parent {
-                if let Some(parent) = parent.node_mut(self) {
+                let parent = if node.name == node.id { self.nodes.get_mut(parent) } else { parent.node_mut(self) };
+                if let Some(parent) = parent {
                     parent.remove_child(&node.id);
                 }
             }
 
             // Make sure its not in the roots..
-            self.roots.remove(&node.id);
+            if self.roots.remove(&node.id) { crate::model::shape::shape_changed(); }
 
             // Remove all children
             for child in &node.children {
                 self.remove_node_tree(child, removed);
             }
 
-            self.remove_type(&node.id);
+            // only a type (an object with a `#[type]` attribute, see insert_type) is in the typemap: most dropped
+            // objects aren't, and don't search every type
+            if node.attributes.contains_key(PROTOTYPE_TYPE_ATTR.as_str()) { self.remove_type(&node.id); }
             removed.push(node);
             return true;
         }
@@ -933,6 +972,7 @@ impl Graph {
     /// Used before importing into a document that already has some of these IDs (Ex. a BSTF export of the same
     /// document), so the import adds new objects instead of overwriting existing ones.
     pub fn reassign_ids_used_in(&mut self, other: &Self) {
+        crate::model::shape::shape_changed();
         let node_ids: FxHashMap<NodeRef, NodeRef> = self.nodes.keys().filter(|id| other.nodes.contains_key(*id)).map(|id| (id.clone(), SId::default())).collect();
         let data_ids: FxHashMap<DataRef, DataRef> = self.data.keys().filter(|id| other.data.contains_key(*id)).map(|id| (id.clone(), SId::default())).collect();
         if node_ids.is_empty() && data_ids.is_empty() {
@@ -1023,7 +1063,7 @@ impl Graph {
         if source == dest || !source.node_exists(&self) || !dest.node_exists(&self) || dest.child_of(&self, source) {
             return false;
         }
-        if !self.seals.nodes.is_empty() && (!self.may_move_node(source) || !self.may_add_child(dest)) { return false; }
+        if self.guarding() && (!self.may_move_node(source) || !self.may_add_child(dest)) { return false; }
         if source.node_parent(&self).as_ref() == Some(dest) {
             // Already there: the steps below would add it to dest, then remove it from its old parent (dest),
             // leaving a node whose parent no longer lists it (unreachable, and never dropped).
@@ -1050,7 +1090,7 @@ impl Graph {
             }
         } else {
             // Remove from the roots of the graph if no parent
-            self.roots.remove(source);
+            if self.roots.remove(source) { crate::model::shape::shape_changed(); }
         }
 
         true
@@ -1146,7 +1186,7 @@ impl Graph {
     /// Data in the graph must be associated with a node.
     /// Will overwrite data with the same ID if already in the graph.
     pub fn insert_data(&mut self, node: &NodeRef, mut data: Data) -> Option<DataRef> {
-        if !self.seals.nodes.is_empty() {
+        if self.guarding() {
             let name = data.name.to_string();
             if !self.may_insert(node, &name, &data) { return None; }
         }
@@ -1185,7 +1225,13 @@ impl Graph {
     /// Attach an existing data ref to a node in this graph.
     pub fn attach_data(&mut self, node: &NodeRef, data: &DataRef) -> bool {
         if !node.node_exists(&self) { return false; }
-        if !self.seals.nodes.is_empty() && self.seals.nodes.contains_key(node) {
+        // sealed data (or a function from untrusted source not sealed yet) stays where it is: on another object, that
+        // object's own scans (Ex. other.funcs()) would list code from somewhere else
+        if self.guarding() && (self.seals.held.contains_key(data) || self.sealed_anywhere(data)) {
+            let name = data.data_name(self).map(|name| name.to_string()).unwrap_or_default();
+            return self.refuse(format!("'{name}' is sealed and can't be attached to another object"));
+        }
+        if self.guarding() && self.seals.nodes.contains_key(node) {
             let Some(existing) = data.data(self).cloned() else { return false };
             let name = existing.name.to_string();
             let mut probe = existing;
@@ -1230,7 +1276,7 @@ impl Graph {
     /// Otherwise, it will be removed from the entire graph.
     /// If a node is given and it is the only one referencing the data, the data will be removed completely.
     pub fn remove_data(&mut self, data: &DataRef, node: Option<NodeRef>) -> bool {
-        if !self.seals.nodes.is_empty() && !self.may_remove(data, node.as_ref()) { return false; }
+        if self.guarding() && !self.may_remove(data, node.as_ref()) { return false; }
         let mut remove_all = true;
         let mut res = false;
 
@@ -1277,7 +1323,7 @@ impl Graph {
     /// Will change the name of the data, but also all of the names in each node (for fast search by name).
     pub fn rename_data(&mut self, data: &DataRef, name: impl Into<SId>) -> bool {
         let new_name: SId = name.into();
-        if !self.seals.nodes.is_empty() {
+        if self.guarding() {
             if !self.may_change(data) { return false; }
             // renaming onto a sealed name would replace it
             let nodes = data.data(self).map(|d| d.nodes.clone()).unwrap_or_default();
@@ -1335,7 +1381,7 @@ impl Graph {
         match target {
             Ok(node) => {
                 if !node.node_exists(self) { return Ok(false); }
-                if !self.seals.nodes.is_empty() && !self.may_change_node(&node) {
+                if self.guarding() && !self.may_change_node(&node) {
                     return Err(Error::Sealed(self.take_seal_violation().unwrap_or_default()));
                 }
                 let Some(node) = node.node_mut(self) else { return Ok(false) };
@@ -1348,7 +1394,7 @@ impl Graph {
             },
             Err(dref) => {
                 if !dref.data_exists(self) { return Ok(false); }
-                if !self.seals.nodes.is_empty() {
+                if self.guarding() {
                     let sealed = dref.data(self).is_some_and(|data| data.nodes.iter().any(|node| self.seals.nodes.contains_key(node)));
                     if sealed {
                         let what = dref.data_name(self).map(|name| name.to_string()).unwrap_or_default();
@@ -1388,7 +1434,7 @@ impl Graph {
     #[inline]
     /// Set Stof data.
     pub fn set_stof_data(&mut self, data: &DataRef, stof_data: Box<dyn StofData>) -> bool {
-        if !self.seals.nodes.is_empty() && !self.may_change(data) { return false; }
+        if self.guarding() && !self.may_change(data) { return false; }
         if let Some(existing) = data.data_mut(self) {
             existing.set(stof_data);
             if let Some(obj) = Self::held_obj(existing) { self.add_field_holder(&obj, Some(data)); }
@@ -1406,7 +1452,8 @@ impl Graph {
     /// Record that a field holds this object (None when the holder isn't known, Ex. a variable that may be a field).
     /// Dropping the object then removes the field directly instead of searching the whole graph.
     pub fn add_field_holder(&mut self, obj: &NodeRef, holder: Option<&DataRef>) {
-        if let Some(node) = obj.node_mut(self) {
+        // bookkeeping for drops, which never changes what a name finds (so the object keeps its stamp)
+        if let Some(node) = self.nodes.get_mut(obj) {
             node.holders.add(holder);
         }
     }
@@ -1422,9 +1469,23 @@ impl Graph {
     }
 
     #[inline]
+    /// A field to give a new value, for an assignment (which counts the change itself, see `Variable::set` and
+    /// `model::shape`): the same checks as `get_mut_stof_data`, without counting a change to what names find.
+    pub(crate) fn field_mut_quiet(&mut self, data: &DataRef) -> Option<&mut crate::model::Field> {
+        if self.guarding() && !self.may_change(data) { return None; }
+        data.data_mut_quiet(self).and_then(|data| data.get_mut::<crate::model::Field>())
+    }
+
+    #[inline]
+    /// Mark a field's value changed (dirty), which never changes what a name finds.
+    pub(crate) fn invalidate_field_value(&mut self, data: &DataRef) {
+        if let Some(data) = data.data_mut_quiet(self) { data.invalidate_value(); }
+    }
+
+    #[inline]
     /// Get mutable Stof data.
     pub fn get_mut_stof_data<T: Any>(&mut self, data: &DataRef) -> Option<&mut T> {
-        if !self.seals.nodes.is_empty() && !self.may_change(data) { return None; }
+        if self.guarding() && !self.may_change(data) { return None; }
         if let Some(data) = data.data_mut(self) {
             data.get_mut::<T>()
         } else {
@@ -1549,6 +1610,7 @@ impl Graph {
     /// Flush join.
     /// Joins another graph with this one via flushed nodes and data.
     pub fn flush_join(&mut self, other: &Self, gc_removed_nodes: bool) {
+        crate::model::shape::shape_changed();
         // Delete nodes that have been deleted in other first
         for (id, _) in &other.node_deadpool {
             self.remove_node(id, gc_removed_nodes);
@@ -1998,6 +2060,7 @@ impl Graph {
     /// Set a field value by path.
     /// Meant to be a quick helper - does not create nodes, fields, etc.
     pub fn set_field(&mut self, var: Variable, path: &str, start: Option<NodeRef>) -> bool {
+        crate::model::shape::shape_changed();
         let pth;
         if start.is_none() && !path.contains('.') { pth = format!("root.{path}"); }
         else { pth = path.to_string(); }
@@ -2013,7 +2076,7 @@ impl Graph {
                 if start.is_some() { context = start; }
                 else { context = Some(self.ensure_main_root()); }
                 // a seal may refuse this change: check first (a list or map value is set in place)
-                if !self.seals.nodes.is_empty() && !self.may_change(&field_ref) { return false; }
+                if self.guarding() && !self.may_change(&field_ref) { return false; }
                 let res = fvar.set(&var, self, context);
                 if res.is_err() { return false; } // const field
 
@@ -2173,6 +2236,28 @@ fn deserialize_nodes<'de, D>(deserializer: D) -> Result<FxHashMap<NodeRef, Node>
 #[cfg(test)]
 mod tests {
     use crate::{model::{Data, Field, Graph, ROOT_NODE_NAME, SPath, StofData}, runtime::{Val, Variable}};
+
+    #[test]
+    /// A copy of a document shares its instructions, and with them what each call keeps (see model::shape): a call
+    /// in one finds what that document has, whatever the other has changed.
+    fn kept_calls_stay_with_their_document() {
+        let mut a = Graph::default();
+        a.parse_stof_src(r#"
+            Inner: { fn f() -> str { 'a' } }
+            fn g() -> str { self.Inner.f() }
+            fn change() { parse("fn f() -> str { 'b' }", self.Inner); }
+        "#, None, crate::model::Profile::prod()).unwrap();
+        assert_eq!(a.call("g", None, vec![]).unwrap(), Val::from("a"));
+        assert_eq!(a.call("g", None, vec![]).unwrap(), Val::from("a")); // kept
+
+        let mut b = a.clone();
+        assert_ne!(a.instance, b.instance);
+        b.call("change", None, vec![]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(b.call("g", None, vec![]).unwrap(), Val::from("b"));
+            assert_eq!(a.call("g", None, vec![]).unwrap(), Val::from("a"));
+        }
+    }
 
     #[test]
     /// Calling a function from source runs it on the root (or a given object) without adding anything.

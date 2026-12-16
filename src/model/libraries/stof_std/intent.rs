@@ -185,7 +185,7 @@ pub fn intent_executor(graph: &mut Graph, func: &DataRef) -> Result<Option<Varia
     }
 
     // find it: fields declared with #[intents] (a confined sealed part can't declare itself the executor)
-    let confined = !graph.seals.confines.is_empty();
+    let confined = graph.confining();
     let mut found = Vec::new();
     for (dref, data) in &graph.data {
         if let Some(field) = data.data.as_dyn_any().downcast_ref::<Field>() {

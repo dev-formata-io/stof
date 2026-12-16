@@ -137,3 +137,22 @@ fn string_value(text: &str) -> Val {
         _ => Val::from(text),
     }
 }
+
+
+/// A JSON value as a plain Stof value (objects as maps), as parsing it into an object and reading that object's
+/// fields back as a map would give (see Std.from_json).
+pub(crate) fn json_value_to_val(value: Value) -> Val {
+    match value {
+        Value::Null => Val::Null,
+        Value::Bool(v) => Val::from(v),
+        Value::Number(v) => {
+            if let Some(int) = v.as_i64() { int.into() }
+            else if let Some(int) = v.as_u64() { int.into() }
+            else if let Some(float) = v.as_f64() { float.into() }
+            else { Val::Null }
+        },
+        Value::String(v) => string_value(&v),
+        Value::Array(vals) => Val::List(Box::new(vals.into_iter().map(|val| Item::new(json_value_to_val(val))).collect())),
+        Value::Object(map) => Val::Map(map.into_iter().map(|(key, val)| (Item::new(Val::from(key.as_str())), Item::new(json_value_to_val(val)))).collect()),
+    }
+}

@@ -1,5 +1,125 @@
 # Changelog
 
+## 0.14.6
+
+Stof runs about 1.5x to 2.2x faster than 0.14.5 with no change in what code does (calls, field paths, and casts keep
+what they found; Limitr's `allow` is about 1.3x faster and `check` 1.45x), and the AI package's streams about 2x faster
+per chunk. `Std::from_json` and `Std::to_json` turn JSON into plain values and back without the document. Seals are
+tighter: untrusted source is held (confined to nothing, unseen by scans) until it's sealed, copies of sealed parts are
+sealed, sealed functions can't be attached elsewhere, untrusted source can't declare `#[main]`, and what a model wrote
+for an intent is sealed again after a load. A seal can grant objects to change (`writes`), and intents can too
+(`#[writes]`), or skip the sandbox (`#[trusted]`); an intent's model is told where it runs. The `nanoid` dependency is
+gone: ids and random values come from the OS through `getrandom`.
+
+### New
+
+- **`Std::from_json(source)`:** JSON text (or a blob) as a plain value, without putting anything in the document:
+  objects become maps, arrays lists, and numbers, strings, booleans, and null their own values, the same values as
+  parsing into an object and reading its fields back. About 20x faster than that for a small object. The AI package
+  uses it for every streamed event (`<Ai>.parse_json`, and OpenAI Chat Completions chunks), so a forwarded stream does
+  about 30% less work per chunk.
+- **`Std::to_json(value)`:** a value as compact JSON text, the counterpart of `from_json`: maps and objects become JSON
+  objects (an object's fields, keys in order, functions left out), lists and sets arrays, and whole floats integers
+  (JSON has one kind of number). The AI package's `<Ai>.json` is now this call (same text as before), about 17x faster
+  for a small event, so an encoded stream chunk (the router with budget caps) does about a third less work.
+- **`seal(.., writes = [objects])`:** a confined part may change these objects too (and everything under them), not
+  only itself. They're kept as paths and looked up each time the part is entered, like `reads`, and `sealed()` lists
+  them. Writes alone confine the part to itself and them, and sealing again never widens them.
+- **Intents that change the document, and trusted intents (AI package):** `#[writes(obj or list)]` gives an intent's
+  code objects it may read and change, as `self.<name>` (Ex. `#[writes(root)] intent fn clean() { 'combine first and
+  last into a name field' }`). `#[trusted]` skips the sandbox: the code is parsed as the document's own and runs with
+  everything the document has, still checked by its examples and checks before it's kept.
+- **An intent's model is told where it is:** its task now says the path of the object the intent is declared on, that
+  `self` is the code's own object and not that one, the document path of each object it's given (and whether it may
+  read, change, or call it), and that any other path, `root` included, finds nothing. Models wrote `root.x = ..` from
+  inside the sandbox before, which finds nothing there.
+
+### Changed
+
+- **Faster (no change in what code does):** compared with 0.14.5 on bench/ (median of 5 runs, wall time): fib 2.2x
+  faster, lists 2.2x, methods 1.9x, strings 1.75x, loop 1.6x, maps 1.6x, sort 1.5x, fields 1.5x, and closures 1.3x.
+  A Limitr `allow` is about 1.3x faster, and a `check` about 1.45x. The main changes:
+  - **Calls, field paths, and object casts keep what they found.** A call keeps its function or library function,
+    including library calls (Ex. `Time::now()`), calls through a type (Ex. `<Ai>.plain()`), optional paths
+    (Ex. `text?.trim()`), and async calls or ones with parameter defaults. A field path in a function's body keeps its
+    field (Ex. `self.count`, `user.name = x`). A parameter or return typed with an object type keeps the last object
+    that was already of that type. Each is used again only while nothing it read has changed. Every object has a
+    change stamp, and anything that could change what a name finds clears them all: roots, types, seals, a value
+    becoming or stopping being an object or function, and objects added, removed, moved, or renamed. Nothing kept is
+    stored or travels with a document, so merging, splitting, importing, and parsing documents work as before
+    (`lang/kept.stof`).
+  - **Calls cost less.** A Stof function runs its shared, flattened body directly, binds plain parameters straight into
+    its scope, and ends with one instruction instead of five. A library call reuses the instructions it made last time
+    from the same place: Stof's own library functions make the same ones for the same call, and a host's own are still
+    made each time. Value library calls (Ex. `list.len()`, `map.get(k)`) run in place without a scope of their own. A
+    cast to the type a value already has is skipped.
+  - **Less work per instruction.**
+    - Statement locations and jump tags skip the full instruction step.
+    - Two numbers in `+`, `-`, `*`, `<`, `>` take a direct path, with the same results (overflow, units, int and
+      float).
+    - Common runs in a function's body run as one instruction: `i < 10`, `let x = 0`, `i += 1`, and a loop going back
+      to its top.
+    - A `for (x in ..)` loop over a list, map, set, tuple, or string steps natively.
+    - A process counts fewer steps for the same code, so it yields to other processes a little less often.
+  - **Local variables are found faster.** Each scope keeps a 64-bit set of the names it has, so a lookup skips scopes
+    without the name, and a plain-name load or assignment goes to the local first.
+  - **Objects are cheaper to make and drop.**
+    - New ids are made in place from a per-thread buffer of random bytes: the same 14 URL-safe characters, and a
+      forked process draws its own. `Std::nanoid`, `Std::random`, and the names Stof makes while parsing draw from it
+      too (same alphabet and lengths). Seal keys still come straight from the OS.
+    - `new` looks for constructors only when the object has a prototype.
+    - Dropping an object that isn't a type no longer searches every type.
+    - Making an object of a type lists the fields without building maps.
+- **Router streams about 2x faster per chunk (AI package, same events and text):** a forwarded Anthropic stream that
+  is re-encoded (the router with budget caps) went from about 380 to 180 us per chunk, a passed-through one from about
+  260 to 150 us, and a plain stream from about 115 to 90 us (vs 0.14.5, sandbox build). `forward_next` looks up the
+  adapter only when it encodes, `parse_json` trims the text once, `absorb` sets a text run's kind and phase only when they
+  change, and the Anthropic adapter returns a text delta before looking up its block.
+- **AI package: a call's events are read without spawning processes:** `next`, `read`, `pull`, and `absorb` are plain
+  functions now (were `async`), so each streamed event no longer starts and awaits four processes. With the faster
+  calls above, a forwarded stream went from about 138 to 108 us per chunk, a passed-through one about 20% faster, and a
+  plain stream about 14%. `await ai.next(call)` works as before (awaiting a value gives the value); code that started
+  `next` without awaiting it to run it alongside other work now runs it right away. An error thrown while a call is
+  read carries fewer "awaited process failed:" prefixes, and a long stream yields to other processes less often.
+- **Rust API:**
+  - `Instruction` has a new provided method, `kind()` (keep the default for your own instructions), and `InsKind` has
+    new variants (`FuncCall`, `CallEnd`, `Value`, `Empty`, `LoopBack`).
+  - `ValRef<Val>::write()` returns a guard that records a change of an object or function value. It derefs like the
+    `RwLock` guard, and `ValWrite` and `ItemWrite` hold it too.
+  - `CallEnd` and `TypeCast` are new instructions. `Func` has a skipped `param_decls` field. `SymbolTable::declare_new`
+    and `Variable::is_type_of` are new. `Scope` has a skipped name-bit field (a deserialized scope starts with every
+    bit).
+  - `Graph::insert_type` gives the object a `#[type]` attribute when it has none, as parsing and `Obj.create_type` do,
+    so dropping an object without one doesn't search the typemap.
+  - What the caches keep (`Node` stamps, `Graph` instances, and the kept-lookup types) is crate-private.
+  - `nanoid` is no longer a dependency: random bytes come straight from the OS through `getrandom` (already used by
+    the wasm build).
+  - `Seals` has a new `held` field (functions from untrusted source not sealed yet), and `Graph` has `guarding()` and
+    `confining()`, the checks that replace `seals.nodes.is_empty()` and `seals.confines.is_empty()`.
+
+### Fixed
+
+- **`drop(a, b)` runs each object's own `#[dropped]` functions:** when several objects were dropped at once, the
+  `#[dropped]` functions of each one were called on the last one (an error when it didn't have them, or the wrong
+  object changed when it did).
+- **Untrusted source is held until it's sealed:** between `parse(src, obj, 'stof', 'untrusted')` and `seal(obj, ..)`,
+  its functions were plain ones, so code that ran in between (Ex. another process sending an event with
+  `funcs(attributes = ..)`) could find them and run them with the document's access. Now, until a seal covers them,
+  they run confined to nothing (their own object, no libraries, no network, no gates) and document scans skip them;
+  the seal then decides what they reach. Untrusted source can't declare `#[main]` functions either (a host runs them
+  by scanning the document).
+- **A copy of a sealed part is sealed:** `copy(part)` (or a copy of an object inside one, or holding one) made a plain
+  object, so its code ran unconfined and document scans found it. The copy is now sealed and confined the same way,
+  as a removable part of its own. That covers the objects a sealed type gives each new instance too.
+- **What a model wrote for an intent is sandboxed after a load (AI package):** seals are never stored in a document,
+  so an intent's code in a saved document (Ex. built in CI with `build_intents`, then shipped) ran unsealed once it was
+  loaded. It's sealed again, with its intent's grants, before it runs or is checked.
+- **A sealed function can't be attached to another object:** `Data::attach` put it there, where that object's own
+  scans (Ex. `other.funcs()`) listed code from somewhere else. It's refused, like moving it.
+- **`instance_of` on a prototype chain that loops:** an object whose prototypes come back around (Ex. `a`'s prototype
+  is `b`, and `b`'s is `a`) made `Obj::instance_of` overflow the stack. It now ends the chain and returns false when
+  the type isn't on it.
+
 ## 0.14.5
 
 Hosts can see and act on what a document throws: a failed call carries the thrown value, as `StofError` in Python

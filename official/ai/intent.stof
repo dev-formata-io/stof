@@ -26,8 +26,9 @@ Intent: {
     /// What its writing depends on, hashed (see `Ai.intent_key`): the same key, the same code.
     str key: '';
 
-    /// Where the intent is declared (its function's path).
+    /// Where the intent is declared (its function's path), and the object it's declared on (its path).
     str at: '';
+    str home: '';
 
     /// The function's name, and what it should do.
     str name: '';
@@ -43,14 +44,18 @@ Intent: {
     list examples: [];
     list checks: [];
 
-    /// What the code may use, as its own fields by their names: objects to read, and functions (or objects whose
-    /// functions, their children's included) to call, which reads them too. Then its libraries (null for any the document has), hosts, and time
-    /// for each call.
+    /// What the code may use, as its own fields by their names: objects to read, objects to read and change, and
+    /// functions (or objects whose functions, their children's included) to call, which reads them too. Then its
+    /// libraries (null for any the document has), hosts, and time for each call.
     list reads: [];
+    list writes: [];
     list calls: [];
     libs: null;
     list hosts: [];
     ms time: 1s;
+
+    /// Not sandboxed: the code is parsed as the document's own and runs with everything the document has.
+    bool trusted: false;
 
     /// The code it was given last, whether it passed, and why not.
     str source: '';
@@ -111,7 +116,7 @@ Intent: {
         out
     }
 
-    /// The objects the code may read: its reads, and the objects it may call functions of.
+    /// The objects the code may read (besides what it may change): its reads, and the objects it may call functions of.
     fn readable() -> list {
         const out = <Ai>.items(self.reads);
         for (const item in self.calls) if (typeof item == 'obj') out.push_back(item);
@@ -142,8 +147,9 @@ Intent: {
 
     #[tool({'description': 'Define the function, as Stof source: the whole function (helper functions next to it are fine). It replaces what you defined before, and is checked: the signature, then the examples and checks, which must pass.', 'params': {'code': 'the Stof source'}})]
     /**
-     * Take the model's code: parse it (as untrusted: declarations only) into a new object, check the function's
-     * signature, give it what it may use, seal it, and check it. Returns what the model should know.
+     * Take the model's code: parse it (as untrusted: declarations only, unless the intent is trusted) into a new
+     * object, check the function's signature, give it what it may use, seal it, and check it. Returns what the model
+     * should know.
      */
     fn define(code: str) -> str {
         if (self.code != null) drop(self.code);
@@ -152,7 +158,8 @@ Intent: {
         self.source = code;
         const made = new {} on self;
         try {
-            parse(code, made, 'stof', 'untrusted');
+            if (self.trusted) parse(code, made);
+            else parse(code, made, 'stof', 'untrusted');
         } catch (e, message) {
             drop(made);
             self.failure = `it didn't parse: ${<Ai>.reason(message)}`;
@@ -173,9 +180,10 @@ Intent: {
 
         // what it may use, as its own fields; then it's sealed: confined to them, its libraries, hosts, and time
         for (const item in self.reads) made[item.name()] = item;
+        for (const item in self.writes) made[item.name()] = item;
         for (const item in self.calls) made[item.name()] = item;
-        seal(made, removable = true, reads = self.readable(), hosts = self.hosts, libs = self.libs, time = self.time, calls = self.gates());
         self.code = made;
+        self.sandbox();
 
         const failed = await self.check(func);
         if (failed != null) {
@@ -185,6 +193,15 @@ Intent: {
         self.accepted = true;
         self.failure = null;
         'defined, and it passed: reply that you are done.'
+    }
+
+    /**
+     * Seal the code in its sandbox (not a trusted intent's), when it isn't sealed: when it's defined, and again when
+     * it runs after the document was loaded (seals are the host's, never stored in a document).
+     */
+    fn sandbox() {
+        if (self.trusted || sealed(self.code) != null) return;
+        seal(self.code, removable = true, reads = self.readable(), writes = self.writes, hosts = self.hosts, libs = self.libs, time = self.time, calls = self.gates());
     }
 
     #[tool({'description': 'Call the function you defined last, with these arguments, and see what it gives.', 'params': {'args': 'its arguments, in order'}})]
@@ -223,6 +240,7 @@ Intent: {
 
     /// Run the written code.
     fn call(args: list) -> unknown {
+        self.sandbox();
         let result = null;
         result = await self.code.get(self.name).call_expanded(args);
         result
@@ -243,7 +261,9 @@ Intent: {
             for (const check in self.checks) names.push_back(check.name());
             text += `\nThese checks must pass (each is given your function, and throws when it's wrong): ${names.join(', ')}\n`;
         }
-        for (const item in self.reads) text += `\nIt can read self.${item.name()}, an object (its fields, as JSON): ${stringify('json', item)}\n`;
+        text += `\n${self.location()}\n`;
+        for (const item in self.reads) text += `\nIt can read self.${item.name()} (${item.path()} in the document), an object (its fields, as JSON): ${stringify('json', item)}\n`;
+        for (const item in self.writes) text += `\nIt can read and change self.${item.name()} (${item.path()} in the document; changes to it are kept), an object (its fields, as JSON): ${stringify('json', item)}\n`;
         for (const item in self.calls) {
             if (item == <Intent>.call_given) {
                 text += '\nCall a function you are given (a parameter of type fn) with self.call_given(f, [its arguments]): calling it directly is refused.\n';
@@ -252,7 +272,7 @@ Intent: {
             } else {
                 const funcs = [];
                 for (const (at, func, on) in <Intent>.functions_in(item)) funcs.push_back(`\`${<Ai>.intent_signature(func)}\` as self.${item.name()}.${at}${func.name()}(..)`);
-                text += `\nIt can call self.${item.name()}'s functions: ${funcs.join(', ')}. And read its fields (as JSON): ${stringify('json', item)}\n`;
+                text += `\nIt can call self.${item.name()}'s functions (${item.path()} in the document): ${funcs.join(', ')}. And read its fields (as JSON): ${stringify('json', item)}\n`;
             }
         }
         if (self.libs == null) {
@@ -270,6 +290,24 @@ Intent: {
         text += `\nEach call runs for at most ${self.time}.\n\n`;
         text += "Define it with the define tool: it checks the code and tells you what failed. attempt runs it with arguments you choose. When define says it passed, reply that you're done.";
         text
+    }
+
+    /**
+     * Where the code runs, for the model: what `self` is (its own object, not the one the intent is declared on), and
+     * what it reaches.
+     */
+    fn location() -> str {
+        const given = self.reads.len() > 0 || self.writes.len() > 0 || self.calls.len() > 0;
+        if (self.trusted) {
+            let text = `The intent is declared on ${self.home}. Your function runs in an object of its own, so \`self\` is that object (not ${self.home}), with the document's full access: reach anything by its path from root (Ex. ${self.home})`;
+            if (given) text += ', or what you are given below as self.<name>';
+            return text + '.';
+        }
+        let text = `The intent is declared on ${self.home}. Your function runs in a sandbox, an object of its own: \`self\` is that object (not ${self.home}). It reaches only itself`;
+        if (given) text += ' and what you are given below, as self.<name> (the path in the document is only to tell you what it is)';
+        text += ': any other path, root included, finds nothing';
+        if (self.writes.len() == 0) text += ", and it can't change the document (only its own object)";
+        text + '.'
     }
 
     #[static]

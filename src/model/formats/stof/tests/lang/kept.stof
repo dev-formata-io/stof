@@ -1,0 +1,1466 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * A call keeps what its path found (the function, or the library function and what it's on) for the next call from
+ * the same place, while nothing that lookup read has changed (see `model::shape`). Every test here calls from the
+ * same place before and after a change, so the second lookup has something kept to get wrong: it must find what a
+ * fresh lookup finds.
+ * Each test object is its own: tests run at the same time, and these change their objects.
+ */
+
+Replaced: {
+    Inner: {
+        fn f() -> str { 'first' }
+    }
+
+    #[test]
+    fn a_function_redefined_by_a_parse() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            seen.push_back(self.Inner.f());
+            if (i == 0) parse("fn f() -> str { 'second' }", self.Inner);
+            if (i == 1) parse("fn f() -> str { 'third' }", self.Inner);
+        }
+        assert_eq(seen, ['first', 'second', 'third']);
+    }
+}
+
+Dropped: {
+    Inner: {
+        fn f() -> str { 'here' }
+    }
+
+    #[test]
+    fn a_function_dropped_between_calls() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            try { seen.push_back(self.Inner.f()); } catch { seen.push_back('gone'); }
+            if (i == 1) drop(self.Inner.f);
+        }
+        assert_eq(seen, ['here', 'here', 'gone']);
+    }
+}
+
+Holding: {
+    a: (): str => 'a'
+    b: (): str => 'b'
+    f: (): str => 'start'
+
+    #[test]
+    fn a_field_given_another_function() {
+        const seen = [];
+        for (let i = 0; i < 4; i += 1) {
+            seen.push_back(self.f());
+            self.f = i % 2 == 0 ? self.a : self.b;
+        }
+        assert_eq(seen, ['start', 'a', 'b', 'a']);
+    }
+}
+
+Linked: {
+    A: { fn who() -> str { 'A' } }
+    B: { fn who() -> str { 'B' } }
+    link: null
+
+    #[test]
+    fn a_field_given_another_object() {
+        const seen = [];
+        self.link = self.A;
+        for (let i = 0; i < 4; i += 1) {
+            seen.push_back(self.link.who());
+            self.link = i % 2 == 0 ? self.B : self.A;
+        }
+        assert_eq(seen, ['A', 'B', 'A', 'B']);
+        self.link = null;
+        try { self.link.who(); seen.push_back('found'); } catch { seen.push_back('null'); }
+        assert_eq(seen[seen.len() - 1], 'null');
+    }
+}
+
+Shadowed: {
+    Base: {
+        #[type]
+        Speaker: { fn speak() -> str { 'type' } }
+    }
+    Pet: { }
+
+    #[test]
+    fn a_function_added_before_a_prototypes() {
+        Obj::set_prototype(self.Pet, self.Base.Speaker);
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            seen.push_back(self.Pet.speak());
+            if (i == 0) parse("fn speak() -> str { 'own' }", self.Pet);
+        }
+        assert_eq(seen, ['type', 'own', 'own']);
+    }
+
+    Other: { }
+
+    #[test]
+    fn a_prototype_set_and_removed() {
+        const seen = [];
+        for (let i = 0; i < 4; i += 1) {
+            try { seen.push_back(self.Other.speak()); } catch { seen.push_back('none'); }
+            if (i == 0) Obj::set_prototype(self.Other, self.Base.Speaker);
+            if (i == 2) Obj::remove_prototype(self.Other);
+        }
+        assert_eq(seen, ['none', 'type', 'type', 'none']);
+    }
+}
+
+Renamed: {
+    Box: {
+        One: { fn f() -> str { 'one' } }
+        Two: { fn f() -> str { 'two' } }
+    }
+
+    #[test]
+    fn a_child_renamed_between_calls() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            try { seen.push_back(self.Box.Current.f()); } catch { seen.push_back('none'); }
+            if (i == 0) Obj::move_field(self.Box, 'One', 'Current');
+            if (i == 1) {
+                Obj::move_field(self.Box, 'Current', 'Old');
+                Obj::move_field(self.Box, 'Two', 'Current');
+            }
+        }
+        assert_eq(seen, ['none', 'one', 'two']);
+    }
+}
+
+Moved: {
+    Here: { Item: { fn f() -> str { 'item' } } }
+    There: { }
+
+    #[test]
+    fn an_object_moved_away_and_back() {
+        const seen = [];
+        const item = self.Here.Item;
+        for (let i = 0; i < 4; i += 1) {
+            try { seen.push_back(self.There.Item.f()); } catch { seen.push_back('not there'); }
+            if (i == 0) Obj::move(item, self.There);
+            if (i == 2) Obj::move(item, self.Here);
+        }
+        assert_eq(seen, ['not there', 'item', 'item', 'not there']);
+    }
+}
+
+Values: {
+    v: [1, 2, 3]
+
+    #[test]
+    fn a_library_call_on_a_field_whose_value_changes() {
+        const seen = [];
+        for (let i = 0; i < 4; i += 1) {
+            seen.push_back(self.v.len());
+            if (i == 0) self.v = 'hello';
+            if (i == 1) self.v = {'a': 1};
+            if (i == 2) self.v.insert('b', 2); // in place
+        }
+        assert_eq(seen, [3, 5, 1, 2]);
+        Obj::unset(self, 'v');
+        let after = 'failed';
+        try { after = self.v.len(); } catch {}
+        assert_eq(after, 'failed');
+    }
+}
+
+Many: {
+    A: { fn f() -> str { 'A' } }
+    B: { fn f() -> str { 'B' } }
+
+    #[test]
+    fn one_call_on_different_objects() {
+        const seen = [];
+        for (const o in [self.A, self.B, self.A, self.B]) seen.push_back(o.f());
+        assert_eq(seen, ['A', 'B', 'A', 'B']);
+    }
+
+    #[type]
+    Named: {
+        name: ''
+        fn hello() -> str { self.greeting() } // one call place, a different self each time
+        fn greeting() -> str { `hi ${self.name}` }
+    }
+
+    #[test]
+    fn one_call_from_different_selves() {
+        const a = new Named { name: 'a' };
+        const b = new Named { name: 'b' };
+        parse("fn greeting() -> str { 'own' }", b);
+        assert_eq([a.hello(), b.hello(), a.hello(), b.hello()], ['hi a', 'own', 'hi a', 'own']);
+        drop(a); drop(b);
+    }
+}
+
+Midcall: {
+    Inner: {
+        fn f() -> str { 'old' }
+    }
+
+    fn rewrite() { parse("fn f() -> str { 'new' }", self.Inner); }
+
+    #[test]
+    fn a_call_that_changes_what_the_next_call_finds() {
+        // the change happens inside a call, between two calls from the same place in the same running function
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            seen.push_back(self.Inner.f());
+            if (i == 0) self.rewrite();
+        }
+        assert_eq(seen, ['old', 'new', 'new']);
+    }
+
+    Self: {
+        count: 0
+        fn step() -> int {
+            self.count += 1;
+            if (self.count == 2) parse("fn step() -> int { -1 }", self); // redefines itself while it runs
+            return self.count;
+        }
+    }
+
+    #[test]
+    fn a_function_that_redefines_itself() {
+        const seen = [];
+        for (let i = 0; i < 4; i += 1) seen.push_back(self.Self.step());
+        assert_eq(seen, [1, 2, -1, -1]);
+    }
+
+    Temp: {
+        fn f() -> str { 'temp' }
+    }
+
+    #[test]
+    fn an_object_dropped_while_calls_on_it_are_kept() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            try { seen.push_back(self.Temp.f()); } catch { seen.push_back('dropped'); }
+            if (i == 0) drop(self.Temp);
+        }
+        assert_eq(seen, ['temp', 'dropped', 'dropped']);
+    }
+}
+
+Anonymous: {
+    fn f() -> str { 'f' }
+
+    #[test]
+    fn new_objects_come_and_go_between_calls() {
+        // objects made and dropped under self never change what self's names find
+        const seen = [];
+        for (let i = 0; i < 4; i += 1) {
+            const tmp = new {};
+            parse("fn f() -> str { 'tmp' }", tmp);
+            seen.push_back(self.f());
+            seen.push_back(tmp.f());
+            drop(tmp);
+        }
+        assert_eq(seen, ['f', 'tmp', 'f', 'tmp', 'f', 'tmp', 'f', 'tmp']);
+    }
+}
+
+ValueCalls: {
+    // a call on a value (Ex. list.len()) keeps what its library made for the next call from the same place, while the
+    // value is the same kind and its library function is the same one
+
+    #[test]
+    fn the_value_changes_kind_between_calls() {
+        const values = [[1, 2, 3], {'a': 1}, 'four', set(1, 2), (1, 2), 'abcde' as blob, [], map(), ''];
+        const seen = [];
+        for (const value in values) {
+            const v = value;
+            seen.push_back(v.len());
+        }
+        assert_eq(seen, [3, 1, 4, 2, 2, 5, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_same_call_with_arguments_on_each_kind() {
+        const values = [['a', 'b'], {'a': 1}, 'xay', set('b'), 'zzz', ['q']];
+        const seen = [];
+        for (const v in values) seen.push_back(v.contains('a'));
+        assert_eq(seen, [true, true, true, false, false, false]);
+    }
+
+    #[test]
+    fn numbers_of_each_kind_cast_as_the_function_wants() {
+        const values = [-2, -2.5, -3s, 4, -1.5kg];
+        const seen = [];
+        for (const v in values) seen.push_back(v.abs());
+        assert_eq(seen, [2, 2.5, 3s, 4, 1.5kg]);
+        assert_eq(typeof seen[0], 'int');
+        assert_eq(typeof seen[1], 'float');
+    }
+
+    #[test]
+    fn a_value_becomes_an_object_and_back() {
+        const seen = [];
+        const o = new {};
+        parse("fn len() -> int { 99 }", o);
+        let v = [1];
+        for (let i = 0; i < 6; i += 1) {
+            if (i == 2) v = o;
+            if (i == 4) v = 'ab';
+            seen.push_back(v.len());
+        }
+        assert_eq(seen, [1, 1, 99, 99, 2, 2]);
+        drop(o);
+    }
+
+    #[test]
+    fn calls_change_the_value_they_are_on() {
+        const list = [];
+        const map = map();
+        for (let i = 0; i < 4; i += 1) {
+            list.push_back(i);
+            map.insert(i, i * 2);
+        }
+        assert_eq(list, [0, 1, 2, 3]);
+        assert_eq(map.get(3), 6);
+        assert_eq(map.len(), 4);
+    }
+
+    #[test]
+    fn calls_through_a_reference_change_the_original() {
+        const original = [1];
+        const other = [10];
+        const seen = [];
+        for (let i = 0; i < 4; i += 1) {
+            const r = i < 2 ? &original : &other;
+            r.push_back(i);
+            seen.push_back(r.len());
+        }
+        assert_eq(original, [1, 0, 1]);
+        assert_eq(other, [10, 2, 3]);
+        assert_eq(seen, [2, 3, 2, 3]);
+    }
+
+    #[test]
+    fn a_value_call_that_throws_still_throws_the_next_time() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            const v = [1];
+            try { v.set(5, 1); seen.push_back('set'); } catch { seen.push_back('threw'); }
+        }
+        assert_eq(seen, ['threw', 'threw', 'threw']);
+    }
+}
+
+Paths: {
+    #[type]
+    KeptPathType: {
+        fn f() -> str { 'type' }
+    }
+
+    #[test]
+    fn a_type_function_redefined_between_calls() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            seen.push_back(<KeptPathType>.f());
+            if (i == 0) parse("fn f() -> str { 'retyped' }", self.KeptPathType);
+        }
+        assert_eq(seen, ['type', 'retyped', 'retyped']);
+    }
+
+    Maybe: {
+        fn f() -> str { 'maybe' }
+    }
+
+    #[test]
+    fn an_optional_path_that_is_null_then_found_then_redefined() {
+        const seen = [];
+        for (let i = 0; i < 4; i += 1) {
+            let o = null;
+            if (i > 0) o = self.Maybe;
+            seen.push_back(o?.f() ?? 'none');
+            if (i == 1) parse("fn f() -> str { 'again' }", self.Maybe);
+        }
+        assert_eq(seen, ['none', 'maybe', 'again', 'again']);
+    }
+
+    #[test]
+    fn an_optional_path_on_self_redefined() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            seen.push_back(self.Maybe2?.f() ?? 'none');
+            if (i == 0) parse("Maybe2: { fn f() -> str { 'made' } }", self);
+            if (i == 1) drop(self.Maybe2);
+        }
+        assert_eq(seen, ['none', 'made', 'none']);
+    }
+
+    #[test]
+    fn a_library_call_from_the_same_place() {
+        const seen = [];
+        for (const v in [-2, 3, -4.5]) seen.push_back(Num::abs(v));
+        assert_eq(seen, [2, 3, 4.5]);
+    }
+}
+
+Async: {
+    Inner: {
+        async fn f() -> str { 'one' }
+    }
+
+    #[test]
+    async fn an_async_function_redefined_between_calls() {
+        const seen = [];
+        for (let i = 0; i < 4; i += 1) {
+            seen.push_back(await self.Inner.f());
+            if (i == 0) parse("async fn f() -> str { 'two' }", self.Inner);
+            if (i == 1) parse("fn f() -> str { 'sync' }", self.Inner);
+            if (i == 2) parse("async fn f() -> str { 'async again' }", self.Inner);
+        }
+        assert_eq(seen, ['one', 'two', 'sync', 'async again']);
+    }
+
+    Defaults: {
+        fn f(x: int = 1) -> int { x }
+    }
+
+    #[test]
+    fn a_function_with_defaults_redefined_between_calls() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            seen.push_back(self.Defaults.f());
+            if (i == 0) parse("fn f(x: int = 10) -> int { x * 2 }", self.Defaults);
+        }
+        assert_eq(seen, [1, 20, 20]);
+    }
+
+    Gone: {
+        async fn f() -> str { 'here' }
+    }
+
+    #[test]
+    async fn an_async_function_dropped_between_calls() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            try { seen.push_back(await self.Gone.f()); } catch { seen.push_back('gone'); }
+            if (i == 0) drop(self.Gone.f);
+        }
+        assert_eq(seen, ['here', 'gone', 'gone']);
+    }
+}
+
+Casts: {
+    // an object passed to (or returned from) a function typed with an object type keeps that it's already that type
+    // for the next call from the same place, while the object, its prototypes, and the type are unchanged
+
+    #[type]
+    Speaker: { name: 'speaker' }
+
+    #[type]
+    Robot: { beeps: true }
+
+    Thing: { }
+    Made: { }
+
+    fn kind(s: Speaker) -> str { typename s }
+    fn make() -> Speaker { self.Made }
+
+    #[test]
+    fn an_argument_cast_again_after_its_prototype_changes() {
+        const seen = [];
+        for (let i = 0; i < 5; i += 1) {
+            seen.push_back(self.kind(self.Thing));
+            if (i == 0) Obj::remove_prototype(self.Thing);
+            if (i == 1) Obj::set_prototype(self.Thing, self.Robot);
+            if (i == 3) Obj::set_prototype(self.Thing, self.Robot);
+        }
+        assert_eq(seen, ['Speaker', 'Speaker', 'Speaker', 'Speaker', 'Speaker']);
+        assert_eq(self.Thing.name, 'speaker');
+    }
+
+    #[test]
+    fn a_return_cast_again_after_its_prototype_changes() {
+        const seen = [];
+        for (let i = 0; i < 4; i += 1) {
+            seen.push_back(typename self.make());
+            if (i % 2 == 0) Obj::set_prototype(self.Made, self.Robot);
+        }
+        assert_eq(seen, ['Speaker', 'Speaker', 'Speaker', 'Speaker']);
+    }
+
+    #[test]
+    fn each_object_is_cast_on_its_own() {
+        const seen = [];
+        const objects = [new {}, new {}, new {}];
+        for (let i = 0; i < 6; i += 1) seen.push_back(self.kind(objects[i % 3]));
+        for (const o in objects) {
+            assert(o.instance_of(self.Speaker));
+            drop(o);
+        }
+        assert_eq(seen.len(), 6);
+    }
+}
+
+CallEnds: {
+    kept: null
+    n: 1
+
+    fn work() -> int {
+        self.kept = null;
+        using scratch = new {};
+        self.kept = scratch;
+        1
+    }
+
+    #[test]
+    fn a_using_value_is_dropped_when_each_call_ends() {
+        for (let i = 0; i < 3; i += 1) {
+            assert_eq(self.work(), 1);
+            assert_not(self.contains('kept')); // the field went with the dropped object
+        }
+    }
+
+    fn whole(v: float) -> int { v }
+
+    #[test]
+    fn each_return_is_cast_to_the_return_type() {
+        const seen = [];
+        for (const v in [1.5, 2, 3.9]) seen.push_back(self.whole(v));
+        assert_eq(seen, [1, 2, 3]);
+        assert_eq(typeof seen[0], 'int');
+    }
+
+    #[test]
+    fn a_field_value_call_casts_each_kind_of_number() {
+        const seen = [];
+        for (const v in [-2, -2.5, -3s]) {
+            self.n = v;
+            seen.push_back(self.n.abs());
+        }
+        assert_eq(seen, [2, 2.5, 3s]);
+    }
+}
+
+FieldPaths: {
+    // a field path in a function's body (Ex. `self.a.b`, `obj.x = 1`) keeps what it found for the next time it runs,
+    // while nothing its lookup read has changed: each load or assignment here runs from the same place before and
+    // after a change, and must find what a fresh lookup finds
+
+    A: { v: 'a' }
+    B: { v: 'b' }
+    link: null
+
+    #[test]
+    fn a_path_through_a_field_given_another_object() {
+        const seen = [];
+        self.link = self.A;
+        for (let i = 0; i < 5; i += 1) {
+            seen.push_back(self.link.v);
+            if (i == 0) self.link = self.B;
+            if (i == 1) self.link = self.A;
+            if (i == 2) self.link = 5; // not an object: no fields
+            if (i == 3) self.link = self.B;
+        }
+        assert_eq(seen, ['a', 'b', 'a', null, 'b']);
+        self.link = null;
+    }
+
+    Grows: { }
+
+    #[test]
+    fn a_field_added_and_removed_between_loads() {
+        const seen = [];
+        for (let i = 0; i < 4; i += 1) {
+            seen.push_back(self.Grows.v ?? 'none');
+            if (i == 0) self.Grows.v = 'added';
+            if (i == 1) Obj::unset(self.Grows, 'v');
+            if (i == 2) parse("v: 'parsed'", self.Grows);
+        }
+        assert_eq(seen, ['none', 'added', 'none', 'parsed']);
+    }
+
+    Swapped: {
+        Inner: { v: 1 }
+    }
+
+    #[test]
+    fn an_object_replaced_by_a_parse_with_the_same_name() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            seen.push_back(self.Swapped.Inner.v);
+            if (i == 0) parse("Inner: { v: 2 }", self.Swapped);
+            if (i == 1) {
+                drop(self.Swapped.Inner);
+                parse("Inner: { v: 3 }", self.Swapped);
+            }
+        }
+        assert_eq(seen, [1, 2, 3]);
+    }
+
+    Moving: {
+        One: { v: 'one' }
+        Two: { v: 'two' }
+    }
+
+    #[test]
+    fn a_child_moved_and_renamed_between_loads() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            seen.push_back(self.Moving.Current.v ?? 'none');
+            if (i == 0) Obj::move_field(self.Moving, 'One', 'Current');
+            if (i == 1) {
+                Obj::move_field(self.Moving, 'Current', 'Old');
+                Obj::move_field(self.Moving, 'Two', 'Current');
+            }
+        }
+        assert_eq(seen, ['none', 'one', 'two']);
+    }
+
+    target: null
+
+    #[test]
+    fn a_field_holding_an_object_that_is_dropped() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            if (i == 0) self.target = new { v: 'here' };
+            seen.push_back(self.target.v ?? 'gone');
+            if (i == 1) drop(self.target);
+        }
+        assert_eq(seen, ['here', 'here', 'gone']);
+    }
+
+    W1: { v: 0 }
+    W2: { v: 0 }
+    into: null
+
+    #[test]
+    fn assignments_follow_the_object_a_path_finds() {
+        self.into = self.W1;
+        for (let i = 1; i < 5; i += 1) {
+            self.into.v = i;
+            self.into = i % 2 == 0 ? self.W1 : self.W2;
+        }
+        assert_eq(self.W1.v, 3);
+        assert_eq(self.W2.v, 4);
+        self.into = null;
+    }
+
+    #[test]
+    fn a_path_from_a_local_variable_to_each_object() {
+        const objects = [new { v: 1 }, new { v: 2 }, new { v: 3 }];
+        const seen = [];
+        for (let i = 0; i < 6; i += 1) {
+            const o = objects[i % 3];
+            o.v = o.v * 10;
+            seen.push_back(o.v);
+        }
+        assert_eq(seen, [10, 20, 30, 100, 200, 300]);
+        for (const o in objects) drop(o);
+    }
+
+    Shapes: {
+        v: 'field'
+        Nested: { w: 'nested' }
+    }
+
+    #[test]
+    fn a_field_replaced_by_an_object_and_a_function() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            const found = self.Shapes.v;
+            seen.push_back(typeof found);
+            if (i == 0) self.Shapes.v = self.Shapes.Nested;
+            if (i == 1) self.Shapes.v = (): str => 'fn';
+        }
+        assert_eq(seen, ['str', 'obj', 'fn']);
+    }
+
+    #[type]
+    Peeker: {
+        fn peek(o: obj) -> unknown { o.secret }
+    }
+    Peeker Pa: { #[private] secret: 'a' }
+    Peeker Pb: { #[private] secret: 'b' }
+
+    #[test]
+    fn a_private_field_seen_only_from_its_own_object() {
+        const seen = [];
+        seen.push_back(self.Pa.peek(self.Pa));
+        seen.push_back(self.Pb.peek(self.Pa));
+        seen.push_back(self.Pa.peek(self.Pa));
+        seen.push_back(self.Pb.peek(self.Pb));
+        seen.push_back(self.Pa.peek(self.Pb));
+        assert_eq(seen, ['a', null, 'a', 'b', null]);
+    }
+
+    ReadOnly: { const v: 1 }
+
+    #[test]
+    fn an_assignment_to_a_const_field_throws_each_time() {
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            try { self.ReadOnly.v = 2; seen.push_back('set'); } catch { seen.push_back('threw'); }
+        }
+        assert_eq(seen, ['threw', 'threw', 'threw']);
+        assert_eq(self.ReadOnly.v, 1);
+    }
+}
+
+Fused: {
+    // common runs of instructions done as one (Ex. `i < 10`, `let x = 0`, `i += 1`): each must do exactly what the
+    // run does, including when its quick way doesn't apply
+
+    count: 10
+
+    #[test]
+    fn a_compound_assignment_to_a_typed_local_casts() {
+        let x: int = 1;
+        x += 2.7;
+        assert_eq(x, 3);
+        assert_eq(typeof x, 'int');
+        let f: float = 1;
+        f += 1;
+        assert_eq(typeof f, 'float');
+    }
+
+    #[test]
+    fn a_compound_assignment_to_a_name_that_is_not_local() {
+        // not a local variable (a bare name isn't a field): the long way, which finds nothing to add to
+        const seen = [];
+        for (let i = 0; i < 2; i += 1) {
+            try { count += 1; seen.push_back('added'); } catch { seen.push_back('threw'); }
+        }
+        assert_eq(seen, ['threw', 'threw']);
+        assert_eq(self.count, 10);
+    }
+
+    #[test]
+    fn a_compound_assignment_to_a_const_throws() {
+        const c = 1;
+        let threw = false;
+        try { c += 1; } catch { threw = true; }
+        assert(threw);
+        assert_eq(c, 1);
+    }
+
+    #[test]
+    fn numbers_of_each_kind_in_ops() {
+        let a = 1;
+        a += 1.5;
+        assert_eq(a, 2.5);
+        let u = 2kg;
+        u += 500g;
+        assert_eq(u, 2.5kg);
+        let big = 9223372036854775807;
+        big += 1; // overflow becomes a float
+        assert_eq(typeof big, 'float');
+        let s = 'a';
+        s += 1;
+        assert_eq(s, 'a1');
+        assert(1 < 1.5);
+        assert(2kg > 500g);
+        assert_not(null < 1 && false);
+    }
+
+    #[test]
+    fn a_comparison_with_a_name_that_is_not_local() {
+        // not a local variable: the long way (a bare name that isn't one is null, and null > 0 is false)
+        let seen = [];
+        if (count > 0) seen.push_back('found');
+        if (count < 1) seen.push_back('null');
+        assert_eq(seen, ['null']);
+    }
+
+    #[test]
+    fn a_declaration_that_shadows_throws_and_recovers() {
+        let x = 1;
+        let caught = false;
+        try {
+            parse("fn f() { let y = 1; let y = 2; }", self);
+            self.f();
+        } catch { caught = true; }
+        assert(caught);
+        assert_eq(x, 1);
+        drop(self.f);
+    }
+
+    #[test]
+    fn nested_loops_with_break_and_continue() {
+        let total = 0;
+        for (let i = 0; i < 5; i += 1) {
+            if (i == 1) continue;
+            for (let j = 0; j < 5; j += 1) {
+                if (j > 2) break;
+                total += 1;
+            }
+            if (i == 3) break;
+        }
+        assert_eq(total, 9);
+        let n = 0;
+        while (n < 10) { n += 2; }
+        assert_eq(n, 10);
+    }
+
+    #[test]
+    fn a_comparison_value_kept_as_a_bool() {
+        const lt = 1 < 2;
+        let i = 3;
+        const eq = i == 3;
+        assert_eq(typeof lt, 'bool');
+        assert_eq(typeof eq, 'bool');
+        assert(eq && lt);
+    }
+}
+
+Locals: {
+    // local variables are found by name, innermost scope first (a scope is skipped when it can't have the name):
+    // each lookup must find what a full search finds
+
+    field: 'field'
+
+    #[test]
+    fn many_variables_in_one_scope() {
+        // more names than a scope has bits for, so some share one: each still finds its own variable
+        let v0 = 'v0';
+        let v1 = 'v1';
+        let v2 = 'v2';
+        let v3 = 'v3';
+        let v4 = 'v4';
+        let v5 = 'v5';
+        let v6 = 'v6';
+        let v7 = 'v7';
+        let v8 = 'v8';
+        let v9 = 'v9';
+        let v10 = 'v10';
+        let v11 = 'v11';
+        let v12 = 'v12';
+        let v13 = 'v13';
+        let v14 = 'v14';
+        let v15 = 'v15';
+        let v16 = 'v16';
+        let v17 = 'v17';
+        let v18 = 'v18';
+        let v19 = 'v19';
+        let v20 = 'v20';
+        let v21 = 'v21';
+        let v22 = 'v22';
+        let v23 = 'v23';
+        let v24 = 'v24';
+        let v25 = 'v25';
+        let v26 = 'v26';
+        let v27 = 'v27';
+        let v28 = 'v28';
+        let v29 = 'v29';
+        let v30 = 'v30';
+        let v31 = 'v31';
+        let v32 = 'v32';
+        let v33 = 'v33';
+        let v34 = 'v34';
+        let v35 = 'v35';
+        let v36 = 'v36';
+        let v37 = 'v37';
+        let v38 = 'v38';
+        let v39 = 'v39';
+        let v40 = 'v40';
+        let v41 = 'v41';
+        let v42 = 'v42';
+        let v43 = 'v43';
+        let v44 = 'v44';
+        let v45 = 'v45';
+        let v46 = 'v46';
+        let v47 = 'v47';
+        let v48 = 'v48';
+        let v49 = 'v49';
+        let v50 = 'v50';
+        let v51 = 'v51';
+        let v52 = 'v52';
+        let v53 = 'v53';
+        let v54 = 'v54';
+        let v55 = 'v55';
+        let v56 = 'v56';
+        let v57 = 'v57';
+        let v58 = 'v58';
+        let v59 = 'v59';
+        let v60 = 'v60';
+        let v61 = 'v61';
+        let v62 = 'v62';
+        let v63 = 'v63';
+        let v64 = 'v64';
+        let v65 = 'v65';
+        let v66 = 'v66';
+        let v67 = 'v67';
+        let v68 = 'v68';
+        let v69 = 'v69';
+        let a = 'a';
+        let b = 'b';
+        let ab = 'ab';
+        let ba = 'ba';
+        let x1 = 'x1';
+        let x2 = 'x2';
+        let xx = 'xx';
+        let yy = 'yy';
+        let name = 'name';
+        let eman = 'eman';
+        let nm = 'nm';
+        assert_eq(v0, 'v0');
+        assert_eq(v1, 'v1');
+        assert_eq(v2, 'v2');
+        assert_eq(v3, 'v3');
+        assert_eq(v4, 'v4');
+        assert_eq(v5, 'v5');
+        assert_eq(v6, 'v6');
+        assert_eq(v7, 'v7');
+        assert_eq(v8, 'v8');
+        assert_eq(v9, 'v9');
+        assert_eq(v10, 'v10');
+        assert_eq(v11, 'v11');
+        assert_eq(v12, 'v12');
+        assert_eq(v13, 'v13');
+        assert_eq(v14, 'v14');
+        assert_eq(v15, 'v15');
+        assert_eq(v16, 'v16');
+        assert_eq(v17, 'v17');
+        assert_eq(v18, 'v18');
+        assert_eq(v19, 'v19');
+        assert_eq(v20, 'v20');
+        assert_eq(v21, 'v21');
+        assert_eq(v22, 'v22');
+        assert_eq(v23, 'v23');
+        assert_eq(v24, 'v24');
+        assert_eq(v25, 'v25');
+        assert_eq(v26, 'v26');
+        assert_eq(v27, 'v27');
+        assert_eq(v28, 'v28');
+        assert_eq(v29, 'v29');
+        assert_eq(v30, 'v30');
+        assert_eq(v31, 'v31');
+        assert_eq(v32, 'v32');
+        assert_eq(v33, 'v33');
+        assert_eq(v34, 'v34');
+        assert_eq(v35, 'v35');
+        assert_eq(v36, 'v36');
+        assert_eq(v37, 'v37');
+        assert_eq(v38, 'v38');
+        assert_eq(v39, 'v39');
+        assert_eq(v40, 'v40');
+        assert_eq(v41, 'v41');
+        assert_eq(v42, 'v42');
+        assert_eq(v43, 'v43');
+        assert_eq(v44, 'v44');
+        assert_eq(v45, 'v45');
+        assert_eq(v46, 'v46');
+        assert_eq(v47, 'v47');
+        assert_eq(v48, 'v48');
+        assert_eq(v49, 'v49');
+        assert_eq(v50, 'v50');
+        assert_eq(v51, 'v51');
+        assert_eq(v52, 'v52');
+        assert_eq(v53, 'v53');
+        assert_eq(v54, 'v54');
+        assert_eq(v55, 'v55');
+        assert_eq(v56, 'v56');
+        assert_eq(v57, 'v57');
+        assert_eq(v58, 'v58');
+        assert_eq(v59, 'v59');
+        assert_eq(v60, 'v60');
+        assert_eq(v61, 'v61');
+        assert_eq(v62, 'v62');
+        assert_eq(v63, 'v63');
+        assert_eq(v64, 'v64');
+        assert_eq(v65, 'v65');
+        assert_eq(v66, 'v66');
+        assert_eq(v67, 'v67');
+        assert_eq(v68, 'v68');
+        assert_eq(v69, 'v69');
+        assert_eq(a, 'a');
+        assert_eq(b, 'b');
+        assert_eq(ab, 'ab');
+        assert_eq(ba, 'ba');
+        assert_eq(x1, 'x1');
+        assert_eq(x2, 'x2');
+        assert_eq(xx, 'xx');
+        assert_eq(yy, 'yy');
+        assert_eq(name, 'name');
+        assert_eq(eman, 'eman');
+        assert_eq(nm, 'nm');
+        if (true) {
+            let v0 = 'v0!';
+            let v7 = 'v7!';
+            let v14 = 'v14!';
+            let v21 = 'v21!';
+            let v28 = 'v28!';
+            let v35 = 'v35!';
+            let v42 = 'v42!';
+            let v49 = 'v49!';
+            let v56 = 'v56!';
+            let v63 = 'v63!';
+            let a = 'a!';
+            let yy = 'yy!';
+            assert_eq(v0, 'v0!');
+            assert_eq(v7, 'v7!');
+            assert_eq(v14, 'v14!');
+            assert_eq(v21, 'v21!');
+            assert_eq(v28, 'v28!');
+            assert_eq(v35, 'v35!');
+            assert_eq(v42, 'v42!');
+            assert_eq(v49, 'v49!');
+            assert_eq(v56, 'v56!');
+            assert_eq(v63, 'v63!');
+            assert_eq(a, 'a!');
+            assert_eq(yy, 'yy!');
+        }
+        assert_eq(v0, 'v0');
+        assert_eq(v7, 'v7');
+        assert_eq(v14, 'v14');
+        assert_eq(v21, 'v21');
+        assert_eq(v28, 'v28');
+        assert_eq(v35, 'v35');
+        assert_eq(v42, 'v42');
+        assert_eq(v49, 'v49');
+        assert_eq(v56, 'v56');
+        assert_eq(v63, 'v63');
+        assert_eq(a, 'a');
+        assert_eq(yy, 'yy');
+    }
+
+    #[test]
+    fn shadowing_in_nested_scopes() {
+        let x = 1;
+        if (true) {
+            assert_eq(x, 1);
+            let x = 2;
+            assert_eq(x, 2);
+            x = 3;
+            if (true) { x += 1; assert_eq(x, 4); }
+            assert_eq(x, 4);
+        }
+        assert_eq(x, 1);
+        x = 5;
+        assert_eq(x, 5);
+    }
+
+    #[test]
+    fn the_same_load_finds_different_variables() {
+        // each pass is a new scope: before its declaration the load finds the outer variable, after it the inner one
+        let a = 'outer';
+        let seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            seen.push_back(a);
+            if (i == 1) { seen.push_back(a); }
+            let a = 'inner' + i;
+            seen.push_back(a);
+        }
+        seen.push_back(a);
+        assert_eq(seen, ['outer', 'inner0', 'outer', 'outer', 'inner1', 'outer', 'inner2', 'outer']);
+    }
+
+    #[test]
+    fn a_function_never_sees_its_callers_variables() {
+        let field = 'local';
+        assert_eq(field, 'local');
+        assert_eq(self.param('p'), 'p');
+        assert_eq(self.reads_before(), null);
+    }
+    fn param(field: str) -> str { field }
+    fn reads_before() -> unknown {
+        // a variable of its own by this name, not declared yet: the caller's isn't seen
+        const before = field;
+        let field = 'own';
+        before
+    }
+
+    #[test]
+    fn arrows_see_what_they_captured_first() {
+        let k = 'captured';
+        const get = (): str => k;
+        if (true) {
+            let k = 'caller';
+            assert_eq(get(), 'captured');
+            assert_eq(k, 'caller');
+        }
+        const set = () => { k = 'changed'; };
+        set();
+        assert_eq(k, 'changed');
+        assert_eq(get(), 'changed');
+    }
+
+    #[test]
+    fn a_name_that_is_not_local() {
+        // not a local variable: loads as null, and an assignment goes the long way
+        assert_eq(missing_name, null);
+        let threw = false;
+        try { missing_name = 1; } catch { threw = true; }
+        assert_eq(threw, true);
+        assert_eq(self.field, 'field');
+    }
+
+    #[test]
+    fn a_const_local_cannot_change() {
+        const c = 1;
+        let threw = false;
+        try { c = 2; } catch { threw = true; }
+        assert(threw);
+        assert_eq(c, 1);
+    }
+
+    #[test]
+    fn typed_locals_cast_on_assignment() {
+        let t: float = 1;
+        assert_eq(typeof t, 'float');
+        t = 2;
+        assert_eq(typeof t, 'float');
+        let v = 1;
+        let w = v;
+        w = 2;
+        assert_eq(v, 1);
+        let l = [1];
+        let m = l;
+        m.push_back(2);
+        assert_eq(l, [1, 2]);
+    }
+}
+
+LibCalls: {
+    // a value library's function on a variable, as the last call from the same place made it, runs in place: it
+    // must do what running it as its own instructions does
+
+    #[test]
+    fn the_same_call_on_values_of_each_kind() {
+        const seen = [];
+        const values = [[1, 2, 3], 'abcd', {'a': 1}, (1, 2)];
+        for (const v in values) {
+            const x = v;
+            seen.push_back(x.len());
+        }
+        assert_eq(seen, [3, 4, 1, 2]);
+    }
+
+    #[test]
+    fn a_call_that_calls_back_into_stof() {
+        // map and filter call a function: the rest of the call runs after it, then the value is checked
+        const items = [1, 2, 3, 4];
+        let total = 0;
+        for (let i = 0; i < 3; i += 1) {
+            const doubled = items.map((x: int): int => x * 2);
+            const big = doubled.filter((x: int): bool => x > 4);
+            total += big.len();
+        }
+        assert_eq(total, 6);
+    }
+
+    #[test]
+    fn a_call_that_fails_is_caught() {
+        const seen = [];
+        const values = [[1], true, [1, 2]];
+        for (const v in values) {
+            const x = v;
+            try { seen.push_back(x.len()); } catch { seen.push_back('threw'); }
+        }
+        assert_eq(seen, [1, 'threw', 2]);
+    }
+
+    #[test]
+    fn a_call_with_arguments_that_need_a_cast() {
+        const m = {'k': 1, 2: 'two'};
+        const seen = [];
+        for (let i = 0; i < 2; i += 1) {
+            seen.push_back(m.get('k'));
+            seen.push_back(m.get(2));
+            seen.push_back(m.get(2.0));
+        }
+        assert_eq(seen, [1, 'two', 'two', 1, 'two', 'two']);
+    }
+
+    #[test]
+    fn a_call_as_a_statement_leaves_nothing() {
+        const items = [];
+        for (let i = 0; i < 5; i += 1) { items.push_back(i); }
+        assert_eq(items, [0, 1, 2, 3, 4]);
+        const s = 'abc';
+        for (let i = 0; i < 3; i += 1) { s.len(); }
+        assert_eq(s.len(), 3);
+    }
+
+    #[test]
+    fn a_number_call_casts_its_value() {
+        const seen = [];
+        const values = [1.6, 2, 3.4kg];
+        for (const v in values) {
+            const n = v;
+            seen.push_back(n.round());
+        }
+        assert_eq(seen, [2, 2, 3kg]);
+    }
+}
+
+LibMade: {
+    // a library call keeps what it made for the next call from the same place (Stof's own library functions only):
+    // it must find and do what the call would without it
+
+    #[test]
+    fn a_call_by_name_alone_sees_a_variable_function() {
+        const seen = [];
+        for (let i = 0; i < 4; i += 1) {
+            seen.push_back(max(i, 1));
+            if (i % 2 == 1) {
+                const max = (a: int, b: int): str => 'mine';
+                seen.push_back(max(i, 1));
+            }
+        }
+        assert_eq(seen, [1, 1, 'mine', 2, 3, 'mine']);
+    }
+
+    #[test]
+    fn a_library_method_on_different_objects() {
+        const plain = new { a: 1 };
+        const own = new { a: 2 };
+        parse('fn get(name: str) -> str { "own " + name }', own);
+        const seen = [];
+        for (const o in [plain, own, plain, own]) {
+            const x = o;
+            seen.push_back(x.get('a'));
+        }
+        assert_eq(seen, [1, 'own a', 1, 'own a']);
+        drop(plain);
+        drop(own);
+    }
+
+    #[test]
+    fn a_library_method_after_the_object_changes() {
+        const o = new { a: 1 };
+        const seen = [];
+        for (let i = 0; i < 3; i += 1) {
+            seen.push_back(o.get('a'));
+            if (i == 0) o.a = 5;
+            if (i == 1) parse('fn get(name: str) -> str { "added" }', o);
+        }
+        assert_eq(seen, [1, 5, 'added']);
+        drop(o);
+    }
+
+    fn now_or_not(fail: bool) -> bool {
+        const t = Time::now();
+        if (fail) throw('fail');
+        t > 0
+    }
+
+    #[test]
+    fn a_library_call_at_different_depths() {
+        const seen = [];
+        for (let i = 0; i < 4; i += 1) {
+            if (i % 2 == 0) {
+                try { seen.push_back(self.now_or_not(i == 2)); } catch { seen.push_back('caught'); }
+            } else {
+                seen.push_back(self.now_or_not(false));
+            }
+        }
+        assert_eq(seen, [true, true, 'caught', true]);
+    }
+
+    #[test]
+    fn static_calls_with_changing_arguments() {
+        const seen = [];
+        for (let i = -2; i < 3; i += 1) {
+            seen.push_back(Num::abs(i));
+            seen.push_back(Str::len('x' * (i + 3)));
+        }
+        assert_eq(seen, [2, 1, 1, 2, 0, 3, 1, 4, 2, 5]);
+    }
+}
+
+Objects: {
+    #[type]
+    Base: {
+        order: []
+
+        #[constructor]
+        fn base_made() { self.order.push_back('base'); }
+
+        #[dropped]
+        fn base_dropped() { super.drops.push_back('base'); }
+    }
+
+    #[type]
+    #[extends('Base')]
+    Child: {
+        #[constructor]
+        fn child_made() { self.order.push_back('child'); }
+
+        #[dropped]
+        fn child_dropped() { super.drops.push_back('child'); }
+    }
+
+    #[test]
+    fn new_object_ids_are_url_safe_and_unique() {
+        const alphabet = '_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+        const ids = set();
+        for (let i = 0; i < 300; i += 1) {
+            const o = new {};
+            const id = o.id();
+            assert_eq(id.len(), 14);
+            for (let c = 0; c < 14; c += 1) assert(alphabet.contains(id.at(c)));
+            ids.insert(id);
+            drop(o);
+        }
+        assert_eq(ids.len(), 300);
+    }
+
+    #[test]
+    fn constructors_run_through_the_prototype_chain() {
+        const parent = new { drops: [] };
+        for (let i = 0; i < 3; i += 1) {
+            const plain = new { order: [] } on parent;
+            assert_eq(plain.order, []);
+            const child = new Child { order: [] } on parent;
+            assert_eq(child.order, ['base', 'child']);
+            const base = new Base { order: [] } on parent;
+            assert_eq(base.order, ['base']);
+            drop(plain, child, base);
+        }
+    }
+
+    #[test]
+    fn dropped_functions_run_for_each_object() {
+        const parent = new { drops: [] };
+        for (let i = 0; i < 3; i += 1) {
+            const plain = new { a: i } on parent;
+            drop(plain);
+            const child = new Child { order: [] } on parent;
+            drop(child);
+        }
+        assert_eq(parent.drops.len(), 6);
+        assert(parent.drops.contains('base'));
+        assert(parent.drops.contains('child'));
+    }
+
+    #[test]
+    fn drops_of_several_objects_at_once() {
+        const parent = new { drops: [] };
+        const a = new { x: 1 } on parent;
+        const b = new Child { order: [] } on parent;
+        const c = new { y: 2 } on parent;
+        assert_eq(drop(a, b, c), [true, true, true]);
+        assert_eq(parent.drops.len(), 2);
+        assert_not(a.exists());
+        assert_not(b.exists());
+        assert_not(c.exists());
+    }
+
+    #[test]
+    fn a_drop_inside_a_function() {
+        const parent = new { drops: [] };
+        for (let i = 0; i < 3; i += 1) {
+            const o = new Child { order: [] } on parent;
+            assert(self.drop_it(o));
+            assert_not(o.exists());
+        }
+        assert_eq(parent.drops.len(), 6);
+    }
+
+    fn drop_it(o: obj) -> bool { drop(o) }
+}
+
+TypedObjects: {
+    #[type]
+    Level1: { one: 1 }
+
+    #[type]
+    #[extends('Level1')]
+    Level2: { two: 2 }
+
+    #[type]
+    #[extends('Level2')]
+    Level3: { three: 3 }
+
+    #[type]
+    Wide: {
+        int f0: 0
+        int f1: 1
+        int f2: 2
+        int f3: 3
+        int f4: 4
+        int f5: 5
+        int f6: 6
+        int f7: 7
+        int f8: 8
+        int f9: 9
+    }
+
+    #[test]
+    fn instances_through_a_prototype_chain() {
+        for (let i = 0; i < 3; i += 1) {
+            const o = new Level3 {};
+            assert(o.instance_of('Level1'));
+            assert(o.instance_of('Level2'));
+            assert(o.instance_of('Level3'));
+            assert_eq(o.one + o.two + o.three, 6);
+            const plain = new { one: 1 };
+            assert_not(plain.instance_of('Level1'));
+            drop(o, plain);
+        }
+    }
+
+    #[test]
+    fn casts_to_a_type_with_many_fields() {
+        for (let i = 0; i < 3; i += 1) {
+            const o = new Wide { f2: 20, f9: 90, extra: true };
+            assert_eq(o.f0 + o.f1 + o.f3 + o.f4 + o.f5 + o.f6 + o.f7 + o.f8, 34);
+            assert_eq(o.f2, 20);
+            assert_eq(o.f9, 90);
+            assert(o.extra);
+            drop(o);
+        }
+    }
+
+    #[test]
+    fn types_made_and_dropped_at_run_time() {
+        for (let i = 0; i < 3; i += 1) {
+            const proto = new { x: i };
+            proto.create_type('MadeHere');
+            const a = new MadeHere {};
+            assert_eq(a.x, i);
+            drop(a); // not a type
+            drop(proto); // a type: gone with it
+            let failed = false;
+            try { const b = new MadeHere {}; } catch { failed = true; }
+            assert(failed);
+        }
+    }
+
+    #[test]
+    fn a_declared_type_dropped_is_no_longer_a_type() {
+        parse('#[type("Renamed")] Declared: { y: 2 }', self);
+        const a = new Renamed {};
+        assert_eq(a.y, 2);
+        drop(a);
+        drop(self.Declared);
+        let failed = false;
+        try { const b = new Renamed {}; } catch { failed = true; }
+        assert(failed);
+    }
+
+    #[test]
+    fn instance_of_ends_on_a_prototype_chain_that_loops() {
+        const a = new { a: 1 };
+        const b = new { b: 2 };
+        const other = new {};
+        Obj::set_prototype(a, b);
+        Obj::set_prototype(b, a);
+        // by the library (a method lookup on `a` would follow the loop itself)
+        assert(Obj::instance_of(a, b));
+        assert_not(Obj::instance_of(a, other));
+        Obj::remove_prototype(b);
+        drop(a, b, other);
+    }
+}

@@ -194,7 +194,7 @@ impl Deref for ItemRead<'_> {
 /// An item's value, to change in place: the value itself, or a write lock on its shared cell.
 pub enum ItemWrite<'a> {
     Inline(&'a mut Val),
-    Shared(RwLockWriteGuard<'a, Val>),
+    Shared(crate::model::shape::Shaped<RwLockWriteGuard<'a, Val>>),
 }
 impl Deref for ItemWrite<'_> {
     type Target = Val;

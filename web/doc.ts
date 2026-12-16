@@ -403,7 +403,7 @@ export interface SealInfo {
     /** It can be removed whole. */
     removable: boolean;
     /** The confinements its code runs under (empty: not confined). */
-    confined: { reads: string[] | null, hosts: string[] | null, libs: string[] | null, time: number | null, calls: string[] | null }[];
+    confined: { reads: string[] | null, writes: string[], hosts: string[] | null, libs: string[] | null, time: number | null, calls: string[] | null }[];
 }
 
 
@@ -440,7 +440,7 @@ export interface StofProcOptions {
  * Stof document.
  */
 export class StofDoc {
-    static readonly VERSION = '0.14.5';
+    static readonly VERSION = '0.14.6';
     private static initialized?: Promise<unknown>;
     /** The engine's WebAssembly memory, once initialized (crashedError looks at how full it is). */
     private static memory?: WebAssembly.Memory;
@@ -857,6 +857,7 @@ export class StofDoc {
      * - `reads` (paths, or types as "<Name>"): confine its code. While it runs, it finds only itself and the objects
      *   at these paths (looked up each time it's entered), changes only itself, and can't hand anything else to a
      *   library function. `[]`: only itself.
+     * - `writes` (paths, or types as "<Name>"): objects its code may change too (and read), looked up like `reads`.
      * - `hosts`: its Http.fetch reaches only these hosts (your allowHttp list still applies). `[]`: no network.
      * - `libs`: its code calls only these libraries (Ex. ['Std', 'Str', 'Http']), your own (doc.lib(...)) included,
      *   so code from somewhere else can't use a function you gave the document. `[]`: no library calls.
@@ -868,8 +869,8 @@ export class StofDoc {
      * Ex. doc.seal('<Engine>', { publicKey: ENGINE_KEY, signature: ENGINE_SIGNATURE })
      * Ex. doc.seal('plugins.weather', { removable: true, reads: ['inputs'], hosts: ['api.weather.example'], libs: ['Std', 'Str', 'Http'], time: 2000 })
      */
-    seal(path: string, options: { fields?: boolean, digest?: string, publicKey?: string, signature?: string, removable?: boolean, reads?: string[], hosts?: string[], libs?: string[], time?: number, calls?: string[] } = {}): string {
-        return this.stof.seal(path, options.fields ?? false, options.digest, options.publicKey, options.signature, options.removable ?? false, options.reads, options.hosts, options.libs, options.time, options.calls);
+    seal(path: string, options: { fields?: boolean, digest?: string, publicKey?: string, signature?: string, removable?: boolean, reads?: string[], writes?: string[], hosts?: string[], libs?: string[], time?: number, calls?: string[] } = {}): string {
+        return this.stof.seal(path, options.fields ?? false, options.digest, options.publicKey, options.signature, options.removable ?? false, options.reads, options.hosts, options.libs, options.time, options.calls, options.writes);
     }
 
 

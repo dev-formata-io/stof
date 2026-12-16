@@ -31,7 +31,7 @@ pub fn std_parse() -> LibFunc {
         docs: r#"# Std::parse(source: str | blob, context: str | obj = self, format: str = "stof", profile: str = "prod") -> bool
 Parse data into this document/graph at the given location (default context is the calling object), using the given format (default is Stof). Formats are extensible and replaceable in Stof, so use whichever formats you have loaded (json, stof, images, pdfs, docx, etc.).
 
-Profiles: "prod" (the default; #[test]s left out), "test", "docs", "prod_docs", and "untrusted": Stof source from somewhere else, declarations only. Nothing runs while it's parsed (field and attribute values must be literals; no #[init] or #[dropped] functions), it imports nothing, and it declares no #[type]s, roots, or binary data. Parse it into a fresh object (drop it if the parse fails), then seal that object confined before calling anything in it. Confined code's own parse is always "untrusted", and can't parse "bstf" or "pkg".
+Profiles: "prod" (the default; #[test]s left out), "test", "docs", "prod_docs", and "untrusted": Stof source from somewhere else, declarations only. Nothing runs while it's parsed (field and attribute values must be literals; no #[init], #[main], or #[dropped] functions), it imports nothing, and it declares no #[type]s, roots, or binary data. Until it's sealed, its functions run confined to nothing (their own object, no libraries, no network, no gates) and document scans (`funcs()`) skip them; its seal then decides what they reach. Parse it into a fresh object (drop it if the parse fails), then seal that object confined before calling anything in it. Confined code's own parse is always "untrusted", and can't parse "bstf" or "pkg".
 ```rust
 parse("fn hello() -> str { \"hello\" }");
 assert_eq(self.hello(), "hello"); // can now call it
@@ -342,6 +342,65 @@ assert_eq(sha256('what do ya want for nothing?', 'Jefe'), '5bdcc146bf60754e6a042
         func: Arc::new(|_as_ref, _arg_count, _env, _graph| {
             let mut instructions = Instructions::default();
             instructions.push(Arc::new(StdIns::Sha256));
+            Ok(instructions)
+        })
+    }
+}
+
+#[inline(always)]
+/// JSON text as a value.
+pub fn std_from_json() -> LibFunc {
+    LibFunc {
+        library: STD_LIB.clone(),
+        name: "from_json".into(),
+        is_async: false,
+        docs: r#"# Std::from_json(source: str | blob) -> unknown
+JSON text as a plain value, without putting anything in the document: objects become maps (keys in order), arrays lists, and numbers, strings, booleans, and null their own values (a whole number is an int). Throws when the text isn't JSON. To parse JSON into an object instead (fields, types, and schemas apply), use `parse(source, obj, 'json')`.
+```rust
+const value = from_json('{"type": "text", "index": 0, "tags": ["a", "b"]}');
+assert_eq(value.get('type'), 'text');
+assert_eq(value.get('tags'), ['a', 'b']);
+assert_eq(from_json('[1, 2.5, null]'), [1, 2.5, null]);
+```
+"#.into(),
+        params: crate::params![
+            Param { name: "source".into(), param_type: Type::Union(imbl::vector![Type::Str, Type::Blob]), default: None, },
+        ],
+        return_type: None,
+        unbounded_args: false,
+        args_to_symbol_table: false,
+        func: Arc::new(|_as_ref, _arg_count, _env, _graph| {
+            let mut instructions = Instructions::default();
+            instructions.push(Arc::new(StdIns::FromJson));
+            Ok(instructions)
+        })
+    }
+}
+
+#[inline(always)]
+/// To JSON.
+pub fn std_to_json() -> LibFunc {
+    LibFunc {
+        library: STD_LIB.clone(),
+        name: "to_json".into(),
+        is_async: false,
+        docs: r#"# Std::to_json(value: unknown) -> str
+A value as compact JSON text, without putting anything in the document (the counterpart of from_json): maps and objects become JSON objects (an object's fields, keys in order; functions are left out), lists and sets arrays, and whole floats integers (JSON has one kind of number, and APIs read a whole number as an integer). Other functions are null. To write an object as its format exports it instead (Ex. #[noexport] fields left out), use `stringify('json', obj)`.
+```rust
+assert_eq(to_json({'type': 'text', 'tags': ['a', 'b']}), '{"tags":["a","b"],"type":"text"}');
+assert_eq(to_json({'max_tokens': 100.0, 'temperature': 0.5}), '{"max_tokens":100,"temperature":0.5}');
+assert_eq(to_json('text'), '"text"');
+```
+"#.into(),
+        params: crate::params![
+            Param { name: "value".into(), param_type: Type::Void, default: None, },
+        ],
+        return_type: None,
+        unbounded_args: false,
+        args_to_symbol_table: false,
+        func: Arc::new(|_as_ref, _arg_count, _env, _graph| {
+            let mut instructions = Instructions::default();
+            instructions.push(Arc::new(StdIns::ToJson));
             Ok(instructions)
         })
     }

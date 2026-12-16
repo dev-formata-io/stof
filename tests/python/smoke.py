@@ -512,6 +512,12 @@ def confined():
     info = doc.sealed('tools.weather')
     assert info['removable'] and info['part'] == 'root.tools.weather' and info['confined'][0]['reads'] == ['inputs'], info
     assert doc.remove('tools.weather')
+    # writes: objects it may change too
+    doc.parse("results: {}\ntools: { writer: { fn save() { root.results.city = 'Austin'; } } }")
+    doc.seal('tools.writer', reads=['inputs'], writes=['results'])
+    doc.call('tools.writer.save')
+    assert doc.get('results.city') == 'Austin'
+    assert doc.sealed('tools.writer')['confined'][0]['writes'] == ['results']
 
 def untrusted():
     doc = Doc(); doc.quiet(True); doc.parse("secrets: { key: 'abc' }")

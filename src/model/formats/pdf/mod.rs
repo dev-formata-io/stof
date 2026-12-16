@@ -19,7 +19,6 @@ use crate::{model::{Field, Format, Graph, NodeRef, Profile}, runtime::{Error, Va
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 mod pdf;
-use nanoid::nanoid;
 use pdf::Pdf;
 
 pub mod lib;
@@ -42,7 +41,7 @@ impl Format for PdfFormat {
                 if let Some(nd) = node {
                     parse_node = nd;
                 }
-                if let Some(pdf_ref) = graph.insert_stof_data(&parse_node, &nanoid!(), Box::new(pdf), None) {
+                if let Some(pdf_ref) = graph.insert_stof_data(&parse_node, &crate::model::random_string(21), Box::new(pdf), None) {
                     if let Some(field_ref) = Field::direct_field(&graph, &parse_node, "pdf") {
                         let mut fvar = None;
                         if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {

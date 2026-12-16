@@ -25,19 +25,24 @@ impl NodeRef {
     #[inline(always)]
     /// Node exists at this ref?
     pub fn node_exists(&self, graph: &Graph) -> bool {
+        crate::model::shape::read_node(self);
         graph.nodes.contains_key(self)
     }
 
     #[inline(always)]
     /// Get a node.
     pub fn node<'a>(&self, graph: &'a Graph) -> Option<&'a Node> {
+        crate::model::shape::read_node(self);
         graph.nodes.get(self)
     }
 
     #[inline(always)]
     /// Get a mutable node.
     pub fn node_mut<'a>(&self, graph: &'a mut Graph) -> Option<&'a mut Node> {
-        graph.nodes.get_mut(self)
+        // anything about an object can change what a name finds through it
+        let node = graph.nodes.get_mut(self)?;
+        node.stamp = crate::model::shape::new_stamp();
+        Some(node)
     }
 
     /// Node name.
@@ -102,7 +107,7 @@ impl NodeRef {
 
     /// Set name of this node.
     pub fn rename_node(&self, graph: &mut Graph, name: impl Into<SId>) -> bool {
-        if !graph.seals.nodes.is_empty() && !graph.may_move_node(self) { return false; }
+        if graph.guarding() && !graph.may_move_node(self) { return false; }
         if let Some(node) = self.node_mut(graph) {
             node.set_name(name.into())
         } else {
@@ -234,6 +239,21 @@ impl DataRef {
     #[inline(always)]
     /// Get a mutable data.
     pub fn data_mut<'a>(&self, graph: &'a mut Graph) -> Option<&'a mut Data> {
+        // its objects, name, or definition can change what a name finds on the objects it's on
+        let data = graph.data.get(self)?;
+        if !data.nodes.is_empty() {
+            let nodes = data.nodes.iter().cloned().collect::<Vec<_>>();
+            for nref in nodes {
+                if let Some(node) = graph.nodes.get_mut(&nref) { node.stamp = crate::model::shape::new_stamp(); }
+            }
+        }
+        graph.data.get_mut(self)
+    }
+
+    #[inline]
+    /// Mutable data, for a change that can't change what a name finds (see `model::shape`): marking it dirty, or a
+    /// field's new value where the assignment itself counts the change (`Variable::set`).
+    pub(crate) fn data_mut_quiet<'a>(&self, graph: &'a mut Graph) -> Option<&'a mut Data> {
         graph.data.get_mut(self)
     }
 

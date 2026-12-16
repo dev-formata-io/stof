@@ -778,3 +778,103 @@ fn lib_funcs() {
     sorted.sort();
     assert_eq(funcs, sorted);
 }
+
+
+#[test]
+fn to_json_values() {
+    assert_eq(to_json({'type': 'text', 'tags': ['a', 'b'], 'n': null}), '{"n":null,"tags":["a","b"],"type":"text"}');
+    assert_eq(to_json('q"uote\n'), '"q\\"uote\\n"');
+    assert_eq(to_json([1, 2.5, true, null]), '[1,2.5,true,null]');
+    assert_eq(to_json(null), 'null');
+    assert_eq(to_json(set(2, 1)), '[1,2]', 'sets are arrays');
+    assert_eq(to_json((1, 'a')), '[1,"a"]', 'tuples are arrays');
+}
+
+#[test]
+fn to_json_whole_numbers() {
+    // JSON has one kind of number: a whole float is written as an integer (Ex. a JavaScript host's 100.0)
+    assert_eq(to_json({'max_tokens': 100.0, 'temperature': 0.5, 'n': [2.0, {'budget': 1024.0}]}), '{"max_tokens":100,"n":[2,{"budget":1024}],"temperature":0.5}');
+    assert_eq(to_json(-0.0), '0');
+    assert_eq(to_json(1e300), '1e+300', 'too big to be an exact integer');
+    assert_eq(to_json(9007199254740991.0), '9007199254740991');
+    assert_eq(to_json(Std::inf()), '"Infinity"');
+    assert_eq(to_json(Std::nan()), '"NaN"');
+    assert_eq(to_json((2.0, 1.5)), '[2.0,1.5]', 'tuples are written as they are');
+}
+
+TestToJson: {
+    #[noexport] hidden: 3.0
+    shown: 'yes'
+    inner: { z: 2.0, w: [1.0, 2.5] }
+    fn method() {}
+}
+
+#[test]
+fn to_json_objects_and_functions() {
+    assert_eq(to_json(self.TestToJson), '{"hidden":3,"inner":{"w":[1,2.5],"z":2},"shown":"yes"}', "an object's fields, functions left out");
+    const fnref = self.TestToJson.method;
+    assert_eq(to_json({'f': fnref, 'a': 1}), '{"a":1}', 'functions are left out of maps');
+    assert_eq(to_json([fnref, 1]), '[null,1]', 'and are null in lists');
+    assert_eq(to_json(fnref), 'null');
+    using made = new { b: 1.0, a: [new { c: 2.0 }] };
+    assert_eq(to_json(made), '{"a":[{"c":2}],"b":1}');
+}
+
+#[test]
+fn to_json_round_trips_through_from_json() {
+    const value = {'id': 'msg_1', 'usage': {'input_tokens': 10, 'output_tokens': 2}, 'content': [{'type': 'text', 'text': 'hi'}], 'neg': -3, 'x': 1.5};
+    assert_eq(from_json(to_json(value)), value);
+}
+
+#[test]
+fn to_json_adds_nothing_to_the_document() {
+    const before = self.children().len();
+    to_json({'a': {'b': {'c': 1}}});
+    assert_eq(self.children().len(), before);
+}
+
+#[test]
+fn from_json_values() {
+    const value = from_json('{"type": "text", "index": 0, "tags": ["a", "b"], "nested": {"x": 1.5, "none": null}}');
+    assert_eq(typeof value, 'map');
+    assert_eq(value.get('type'), 'text');
+    assert_eq(value.get('index'), 0);
+    assert_eq(typeof value.get('index'), 'int');
+    assert_eq(value.get('tags'), ['a', 'b']);
+    assert_eq(value.get('nested'), {'none': null, 'x': 1.5});
+    assert_eq(from_json('[1, 2.5, null, true, "s"]'), [1, 2.5, null, true, 's']);
+    assert_eq(from_json('42'), 42);
+    assert_eq(from_json('"Infinity"'), Std::inf(), 'as parsing JSON into an object reads it');
+    assert_eq(from_json('{"a": 1}' as blob), {'a': 1});
+}
+
+#[test]
+fn from_json_is_what_parsing_gives() {
+    // the same values as parsing into an object and reading its fields back
+    const text = '{"id": "msg_1", "usage": {"input_tokens": 10, "output_tokens": 2}, "content": [{"type": "text", "text": "hi"}], "big": 18446744073709551615, "neg": -3}';
+    using parsed = new {};
+    parse(text, parsed, 'json');
+    const value = from_json(text);
+    assert_eq(value.get('id'), parsed.id);
+    assert_eq(value.get('neg'), parsed.neg);
+    assert_eq(value.get('big'), parsed.big);
+    assert_eq(value.get('usage').get('input_tokens'), parsed.usage.input_tokens);
+    assert_eq(value.get('content')[0].get('text'), parsed.content[0].text);
+}
+
+#[test]
+fn from_json_adds_nothing_to_the_document() {
+    const before = self.children().len();
+    from_json('{"a": {"b": {"c": 1}}}');
+    assert_eq(self.children().len(), before);
+}
+
+#[test]
+fn from_json_refuses_what_isnt_json() {
+    let caught = false;
+    try { from_json('{not json'); } catch { caught = true; }
+    assert(caught);
+    caught = false;
+    try { from_json(''); } catch { caught = true; }
+    assert(caught, 'nothing is not JSON either');
+}

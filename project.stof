@@ -6,7 +6,7 @@ import pkg '@github' as GitHub;
 import pkg 'official/ai' as self.AiPackage; // built into the crate and the JavaScript SDK (generate_ai)
 
 /// Current version.
-const version: 0.14.5
+const version: 0.14.6
 
 /// Cargo.toml definition.
 Cargo cargo: {
@@ -112,7 +112,6 @@ Cargo cargo: {
             'dep:js-sys',
             'dep:wasm-bindgen',
             'dep:serde-wasm-bindgen',
-            'dep:getrandom',
             'dep:wasm-bindgen-futures',
             'dep:web-sys',
             'dep:console_error_panic_hook',
@@ -153,7 +152,6 @@ Cargo cargo: {
             version: 1.0.0
             features: ['serde']
         }
-        nanoid: 0.4.0
         sha2: 0.10.9
         ed25519-dalek: 2.2.0
         quick-xml: {
@@ -287,9 +285,9 @@ Cargo cargo: {
             version: 0.3.106
             optional: true
         }
+        /// random bytes from the OS (ids, Std.nanoid and Std.random, seal keys); 'js' for the wasm build
         getrandom: {
             version: 0.2.17
-            optional: true
             features: ['js']
         }
         web-sys: {

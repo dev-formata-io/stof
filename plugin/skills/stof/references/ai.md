@@ -642,6 +642,8 @@ intent fn total() -> int { 'The cost of all the fruit in the catalog: each count
 | `#[examples([([args], result), ..])]` | none | Arguments and the results they must give |
 | `#[checks(fn or list)]` | none | Functions given the written function, which throw when it's wrong. A check can be an intent too |
 | `#[reads(obj or list)]` | none | Objects its code may read (not change), as `self.<name>` |
+| `#[writes(obj or list)]` | none | Objects its code may read and change (everything under them too), as `self.<name>`. Ex. `#[writes(root)]` to change the document's root |
+| `#[trusted]` | | No sandbox: its code is parsed as the document's own and runs with everything the document has (still checked by its examples and checks) |
 | `#[calls(fn, obj, or a list)]` | none | Functions its code may call, as `self.<name>(..)`, or objects whose functions it may call (and fields read), as `self.<obj>.<name>(..)`. They run outside the sandbox, as themselves |
 | `#[libs([..])]` | the pure ones | Libraries its code may use besides the pure ones (Std, Str, Num, List, Map, Set, Tup, Time, Ver, Obj), Ex. `['Http']` or a host's library; `'all'` for any library the document has (for development) |
 | `#[hosts([..])]` | none | Hosts its code may reach with `Http` (add `'Http'` to `libs` too) |
@@ -663,6 +665,8 @@ through a gate, `self.call_given(f, [args])`, since the function is outside its 
   (a path to anything else finds nothing), and it changes only its own object.
 - **Reads:** the objects in `#[reads]` (and `#[calls]` objects), read only, as fields of its own object
   (`self.catalog`).
+- **Writes:** the objects in `#[writes]`, which it may read and change (and everything under them), as fields of its
+  own object too (`#[writes(root)]` is `self.root`). Grant what you'd let a stranger change.
 - **Calls:** the functions in `#[calls]` (and every function in a `#[calls]` object: its own, its type's, and its
   children's) are its only way to do anything else, and the only way it changes the document. They run unconfined,
   as themselves, so grant what you'd let a stranger call.
@@ -674,13 +678,28 @@ through a gate, `self.call_given(f, [args])`, since the function is outside its 
 - **Time:** `#[time(..)]` per call (1s by default), wall-clock from entering.
 
 It's a sealed, confined part (see `Std::seal`), parsed as untrusted (declarations only: nothing runs while it's
-parsed), and removable, so it's dropped when it's written again or forgotten.
+parsed), and removable, so it's dropped when it's written again or forgotten. Seals aren't stored in a document, so
+code written for an intent in a saved document is sealed again, with its intent's grants, before it runs.
+
+With `#[trusted]`, there's no sandbox: the code is parsed as the document's own, isn't sealed, and runs with
+everything the document has (any path, library, and host the document allows). Its examples and checks still have
+to pass. For code you'd write yourself (Ex. changing the document as a whole); a sandbox with `#[writes]` is the
+narrower grant.
+
+```stof
+#[intents] Ai writer: { intent_model: 'anthropic/claude-sonnet-5-5' }
+
+#[writes(root)]
+intent fn clean() { 'combine first and last into a name field, and remove the first and last fields' }
+```
 
 **What the model sees.** Writing an intent is an agent run (through the intent's `#[handlers]`, like any call). Its
 system prompt is a short guide to writing Stof well (`<Intent>.system()`: the language, its rules that trip people up,
 and the pure libraries' functions; there are no docs to send, since production builds don't have them). Its message is
-the task (`Intent.prompt()`): the signature, the intent's text, the examples, the checks' names, what it may read (as
-JSON) and call (as signatures), and its libraries, with the signatures of any beyond the pure ones (`Std::lib_funcs`).
+the task (`Intent.prompt()`): the signature, the intent's text, the examples, the checks' names, where it runs (the
+path of the object the intent is declared on, and that `self` is the code's own object, not that one), what it may
+read and change (as JSON) and call (as signatures), each with its path in the document, and its libraries, with the
+signatures of any beyond the pure ones (`Std::lib_funcs`).
 Its tools are `define` (the code: checked, sandboxed, and run against the examples and checks) and `attempt` (runs
 the last code with arguments it picks), plus the intent's `#[tools]`, and its `#[skills]` if any.
 

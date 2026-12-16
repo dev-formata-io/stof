@@ -19,7 +19,7 @@ use arcstr::{literal, ArcStr};
 use imbl::Vector;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use crate::{parser::source::SrcLoc, model::{DataRef, Graph, NodeRef, SId, SPath, StofData}, runtime::{instruction::{flatten, Instruction, Instructions}, instructions::{Base, CALL_RETURN_TAG}, Type, Val}};
+use crate::{parser::source::SrcLoc, model::{DataRef, Graph, NodeRef, SId, SPath, StofData, SELF_STR_KEYWORD, SUPER_STR_KEYWORD}, runtime::{instruction::{flatten, Instruction, Instructions}, instructions::{call::{CallEnd, TypeCast}, Base, CALL_RETURN_TAG}, Type, Val}};
 
 
 /// Attribute used to denote a main function.
@@ -88,6 +88,11 @@ pub struct Func {
     #[serde(skip)]
     pub param_binds: OnceLock<Arc<Vec<(Arc<dyn Instruction>, Arc<dyn Instruction>)>>>,
 
+    /// Each parameter's name and declared type, for a call to declare them all at once (see `decls`), made on the
+    /// first call. Never stored in documents.
+    #[serde(skip)]
+    pub param_decls: OnceLock<Option<ParamDecls>>,
+
     /// What runs after a call's body (see `epilogue`), made on the first call and shared by every call after. Never
     /// stored in documents.
     #[serde(skip)]
@@ -131,6 +136,9 @@ impl StofData for FuncDoc {
     }
 }
 
+/// Each parameter's name and declared type (see `Func::decls`).
+pub type ParamDecls = Arc<Vec<(ArcStr, Option<Arc<Type>>)>>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Parameter.
 pub struct Param {
@@ -143,29 +151,53 @@ impl Func {
     /// Each parameter's cast and declaration for a call (see `param_binds`).
     pub fn binds(&self) -> Arc<Vec<(Arc<dyn Instruction>, Arc<dyn Instruction>)>> {
         self.param_binds.get_or_init(|| Arc::new(self.params.iter().map(|param| (
-            Arc::new(Base::Cast(param.param_type.clone())) as Arc<dyn Instruction>,
+            // a type an object can be cast to keeps the last object it cast (see TypeCast)
+            if TypeCast::wanted(&param.param_type) {
+                Arc::new(TypeCast { target: param.param_type.clone(), kept: Default::default() }) as Arc<dyn Instruction>
+            } else {
+                Arc::new(Base::Cast(param.param_type.clone())) as Arc<dyn Instruction>
+            },
             Arc::new(Base::DeclareVar(ArcStr::from(param.name.as_ref()), param.param_type.clone().into())) as Arc<dyn Instruction>, // these must keep their type
         )).collect())).clone()
     }
 
+    /// Each parameter's name and declared type (None: untyped), for a call to declare them in its new scope without
+    /// the checks DeclareVar makes on each: None when one of them needs those (a name that isn't a plain variable
+    /// name, or two parameters with the same name), and a call then declares each with its DeclareVar.
+    pub fn decls(&self) -> Option<ParamDecls> {
+        self.param_decls.get_or_init(|| {
+            let mut names = FxHashSet::default();
+            let plain = self.params.iter().all(|param| {
+                let name = param.name.as_ref();
+                !name.contains('.') && name != SELF_STR_KEYWORD.as_str() && name != SUPER_STR_KEYWORD.as_str() && names.insert(name.to_string())
+            });
+            plain.then(|| Arc::new(self.params.iter().map(|param| (
+                ArcStr::from(param.name.as_ref()),
+                if param.param_type.empty() { None } else { Some(Arc::new(param.param_type.clone())) },
+            )).collect()))
+        }).clone()
+    }
+
     /// The function's body as one instruction that runs it as a frame (Base::Run): its instructions flattened on the
-    /// first call (see `instruction::flatten`), then shared, so a call never copies or expands them again.
+    /// first call (see `instruction::flatten`), with its field paths made into ones that keep what they find (see
+    /// `instructions::path::prepare`), then shared, so a call never copies or expands them again.
     pub fn body(&self) -> Arc<dyn Instruction> {
-        self.flat.get_or_init(|| Arc::new(Base::Run(Arc::new(flatten(self.instructions.iter().cloned()))))).clone()
+        self.flat.get_or_init(|| {
+            // field paths in the body keep what they find, and common runs of instructions are one (see `instructions::fused`)
+            let code = crate::runtime::instructions::fused::prepare(flatten(self.instructions.iter().cloned()));
+            Arc::new(Base::Run(Arc::new(code)))
+        }).clone()
     }
 
     /// What runs after a call's body, the same for every call (what differs per call is in its call record, see
-    /// `CallIns`): the tag a `return` goes to, the check that the body left one value (or none), the cast to the
-    /// return type, then putting back the stacks the call changed.
+    /// `CallIns`): the tag a `return` goes to, then one step (CallEnd) that checks the body left one value (or none),
+    /// casts it to the return type, and puts back the stacks the call changed.
     pub fn epilogue(&self) -> Arc<Vec<Arc<dyn Instruction>>> {
         self.call_end.get_or_init(|| {
-            let mut end: Vec<Arc<dyn Instruction>> = Vec::with_capacity(6);
-            end.push(Arc::new(Base::Tag(CALL_RETURN_TAG)));
-            end.push(Arc::new(Base::ValidateFuncRet));
-            if !self.return_type.empty() { end.push(Arc::new(Base::Cast(self.return_type.clone()))); }
-            end.push(Arc::new(Base::FinishScopes));
-            end.push(Arc::new(Base::ExitCall));
-            end.push(Arc::new(Base::FinishSelf));
+            let end: Vec<Arc<dyn Instruction>> = vec![
+                Arc::new(Base::Tag(CALL_RETURN_TAG)),
+                Arc::new(CallEnd { returns: self.return_type.clone(), kept: Default::default() }),
+            ];
             Arc::new(end)
         }).clone()
     }
@@ -199,6 +231,7 @@ impl Func {
             capture_names: None,
             flat: OnceLock::new(),
             param_binds: OnceLock::new(),
+            param_decls: OnceLock::new(),
             call_end: OnceLock::new(),
             tags: OnceLock::new(),
         }
@@ -268,7 +301,7 @@ impl Func {
     /// the functions found are then ordered, by where they are in the document.
     pub fn all_functions(graph: &Graph, attrs: &Option<FxHashSet<String>>) -> Vec<DataRef> {
         let mut keyed = Vec::new();
-        let confined = !graph.seals.confines.is_empty();
+        let confined = graph.confining();
         for (dref, data) in &graph.data {
             if let Some(func) = data.data.as_dyn_any().downcast_ref::<Self>() {
                 // a confined part's functions aren't found by a scan of the whole document (Ex. funcs(attributes = ..),

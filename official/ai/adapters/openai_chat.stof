@@ -204,12 +204,13 @@ OpenAIChatAdapter: {
         const data = sse.get('data');
         if (data == '[DONE]') return self.finish(state);
 
-        using chunk = new {};
+        let chunk = null;
         try {
-            parse(data, chunk, 'json');
+            chunk = from_json(data); // a map (it runs per streamed chunk: no object made and dropped for it)
         } catch {
             return events; // not JSON (Ex. a keep-alive): nothing to take from it
         }
+        if (typeof chunk != 'map') chunk = map(); // JSON that isn't an object has nothing to take from it
         if (chunk.get('error') != null) {
             state.insert('stopped', true);
             return [{'type': 'error', 'error': self.error_of(200, chunk.get('error'), data)}];

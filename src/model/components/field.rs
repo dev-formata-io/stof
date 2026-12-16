@@ -353,21 +353,36 @@ impl Field {
     /// Get all fields on a node.
     /// Will create object fields as needed.
     pub fn fields(graph: &mut Graph, node: &NodeRef) -> IndexMap<String, DataRef> {
-        let mut fields = IndexMap::default();
+        let list = Self::field_list(graph, node);
+        let mut fields = IndexMap::with_capacity(list.len());
+        for (name, dref) in list {
+            fields.insert(name, dref);
+        }
+        fields
+    }
+
+    /// The fields on a node, by name, in the same order as `fields` (each name once). Will create object fields as
+    /// needed, as `fields` does. A list, without a map to make (most callers go through them in order).
+    pub(crate) fn field_list(graph: &mut Graph, node: &NodeRef) -> Vec<(String, DataRef)> {
+        let mut fields = Vec::new();
         let mut to_create = Vec::new();
 
         if let Some(node) = node.node(&graph) {
+            // a field (not dangling) by this name on the node: the ones listed here
+            let is_field = |name: &str| node.data.get(name).is_some_and(|dref| {
+                graph.get_stof_data::<Self>(dref).is_some_and(|field| !field.value.dangling_obj(graph))
+            });
             for (name, dref) in &node.data {
                 if let Some(field) = graph.get_stof_data::<Self>(dref) {
                     if !field.value.dangling_obj(graph) {
-                        fields.insert(name.clone(), dref.clone());
+                        fields.push((name.clone(), dref.clone()));
                     }
                 }
             }
 
             for child in &node.children {
                 if let Some(child) = child.node(&graph) {
-                    if child.is_field() && !fields.contains_key(child.name.as_ref()) {
+                    if child.is_field() && !is_field(child.name.as_ref()) {
                         let mut attrs = child.attributes.clone();
                         attrs.insert(NOEXPORT_FIELD_ATTR.to_string(), Val::Null); // don't export these lazily created fields
                         let var = Variable::new(graph, true, Val::Obj(child.id.clone()), false);
@@ -377,9 +392,15 @@ impl Field {
             }
         }
 
+        let listed = fields.len();
         for (name, field) in to_create {
             if let Some(dref) = graph.insert_stof_data(node, name.clone(), Box::new(field), None) {
-                fields.insert(name.to_string(), dref);
+                // two children by one name: the last one made is the field, where the first was listed
+                if let Some(existing) = fields[listed..].iter_mut().find(|(existing, _)| existing.as_str() == name.as_ref()) {
+                    existing.1 = dref;
+                } else {
+                    fields.push((name.to_string(), dref));
+                }
             }
         }
         

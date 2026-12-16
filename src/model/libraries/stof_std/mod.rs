@@ -19,12 +19,11 @@ use std::{mem::swap, ops::{Deref, DerefMut}, sync::Arc, time::Duration};
 use arcstr::{literal, ArcStr};
 use imbl::{vector, OrdSet, Vector};
 use lazy_static::lazy_static;
-use nanoid::nanoid;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "log")]
 use crate::model::stof_std::print::{std_log_debug, std_log_error, std_log_info, std_log_trace, std_log_warn};
-use crate::{model::{Field, Func, Graph, Profile, Prototype, SELF_STR_KEYWORD, SPath, SUPER_STR_KEYWORD, stof_std::{assert::{assert, assert_eq, assert_neq, assert_not, assert_not_null, assert_null, throw}, containers::{std_copy, std_drop, std_funcs, std_list, std_map, std_set, std_shallow_drop, std_swap}, exit::stof_exit, ops::{std_blobify, std_callstack, std_format_content_type, std_formats, std_graph_id, std_has_format, std_has_lib, std_libs, std_max, std_min, std_inf, std_nan, std_nanoid, std_random, std_sha256, std_parse, std_peek, std_stringify, std_trace, std_tracestack}, print::{dbg, err, pln, prompt, string, xmltag}, sleep::stof_sleep}}, runtime::{Error, Prompt, Type, Units, Val, Variable, instruction::{Instruction, Instructions}, instructions::{Base, DUPLICATE, EXIT, call::FuncCall, list::{NEW_LIST, PUSH_LIST}, map::{NEW_MAP, PUSH_MAP}, set::{NEW_SET, PUSH_SET}}, memory, proc::ProcEnv}};
+use crate::{model::{Field, Func, Graph, Profile, Prototype, SELF_STR_KEYWORD, SPath, SUPER_STR_KEYWORD, stof_std::{assert::{assert, assert_eq, assert_neq, assert_not, assert_not_null, assert_null, throw}, containers::{std_copy, std_drop, std_funcs, std_list, std_map, std_set, std_shallow_drop, std_swap}, exit::stof_exit, ops::{std_blobify, std_callstack, std_format_content_type, std_formats, std_graph_id, std_has_format, std_has_lib, std_libs, std_max, std_min, std_inf, std_nan, std_nanoid, std_random, std_sha256, std_parse, std_peek, std_stringify, std_trace, std_tracestack}, print::{dbg, err, pln, prompt, string, xmltag}, sleep::stof_sleep}}, runtime::{Error, Prompt, Type, Units, Val, Variable, instruction::{Instruction, Instructions}, instructions::{Base, EXIT, call::FuncCall, list::{NEW_LIST, PUSH_LIST}, map::{NEW_MAP, PUSH_MAP}, set::{NEW_SET, PUSH_SET}}, memory, proc::ProcEnv}};
 
 #[cfg(feature = "system")]
 use crate::model::stof_std::ops::{std_env, std_set_env, std_remove_env, std_env_vars};
@@ -86,6 +85,8 @@ pub fn stof_std_lib(graph: &mut Graph) {
     graph.insert_libfunc(std_nanoid());
     graph.insert_libfunc(std_random());
     graph.insert_libfunc(std_sha256());
+    graph.insert_libfunc(ops::std_from_json());
+    graph.insert_libfunc(ops::std_to_json());
     graph.insert_libfunc(sealing::std_seal());
     graph.insert_libfunc(sealing::std_digest());
     graph.insert_libfunc(sealing::std_sealed());
@@ -126,6 +127,8 @@ pub(crate) const STD_LIB: ArcStr = literal!("Std");
 
 // Static instructions.
 lazy_static! {
+    /// The attributes of a #[dropped] function (Func::functions filter), made once.
+    pub(self) static ref DROPPED_ATTRS: Option<FxHashSet<String>> = Some(FxHashSet::from_iter(["dropped".to_string()]));
     pub(self) static ref XMLTAG: Arc<dyn Instruction> = Arc::new(StdIns::XmlTag);
     pub(self) static ref SLEEP: Arc<dyn Instruction> = Arc::new(StdIns::Sleep);
     pub(crate) static ref THROW: Arc<dyn Instruction> = Arc::new(StdIns::Throw);
@@ -248,7 +251,59 @@ pub enum StdIns {
     DebugLog(usize),
     #[cfg(feature = "log")]
     TraceLog(usize),
+
+    FromJson,
+    ToJson,
 }
+/// A value as plain data for to_json: objects become maps of their fields (keys in order), sets lists, functions
+/// are left out of maps and objects (null elsewhere), and whole floats become integers (JSON has one kind of number,
+/// and APIs read a whole number as an integer). Tuples are written as they are.
+fn json_plain(graph: &mut Graph, val: Val) -> Result<Val, Error> {
+    let keep = |val: &Val| !matches!(val, Val::Fn(_));
+    match val {
+        Val::Num(num) => {
+            match num {
+                crate::runtime::Num::Float(v) | crate::runtime::Num::Units(v, _) if v == v.floor() && v.abs() < 9007199254740992. => {
+                    Ok(Val::Num(crate::runtime::Num::Int(v as i64)))
+                },
+                num => Ok(Val::Num(num)),
+            }
+        },
+        Val::Fn(_) => Ok(Val::Null),
+        Val::Obj(nref) => {
+            if !graph.confined_reaches(&nref) { return Err(Error::FuncArgsInfo("to_json can't read an object out of this code's reach".into())); }
+            let mut out = imbl::OrdMap::default();
+            for (name, dref) in Field::fields(graph, &nref) {
+                let value = match graph.get_stof_data::<Field>(&dref) {
+                    Some(field) => graph.field_val(&dref, &field.value, false).read().clone(),
+                    None => continue,
+                };
+                if keep(&value) { out.insert(Item::new(Val::Str(name.into())), Item::new(json_plain(graph, value)?)); }
+            }
+            Ok(Val::Map(out))
+        },
+        Val::Map(map) => {
+            let mut out = imbl::OrdMap::default();
+            for (key, item) in map {
+                let value = item.read().clone();
+                if keep(&value) { out.insert(key, Item::new(json_plain(graph, value)?)); }
+            }
+            Ok(Val::Map(out))
+        },
+        Val::List(items) => {
+            let mut out = Vector::default();
+            for item in items.into_iter() { out.push_back(Item::new(json_plain(graph, item.read().clone())?)); }
+            Ok(Val::List(Box::new(out)))
+        },
+        Val::Set(items) => {
+            let mut out = Vector::default();
+            for item in items.into_iter() { out.push_back(Item::new(json_plain(graph, item.read().clone())?)); }
+            Ok(Val::List(Box::new(out)))
+        },
+        val => Ok(val),
+    }
+}
+
 /// Write a line to standard output (the browser or Node console with the js feature, where stdout goes nowhere).
 fn print_line(line: &str) {
     #[cfg(feature = "js")]
@@ -691,31 +746,28 @@ impl Instruction for StdIns {
                 return Err(Error::StdFunctions);
             },
             Self::ObjDropped(arg_count) => {
-                let mut vars = Vec::new();
-                for _ in 0..*arg_count {
-                    vars.push(env.stack.pop().unwrap());
-                }
+                // the values stay on the stack (Drop takes them next): read them in place, last argument first
+                let Some(start) = env.stack.len().checked_sub(*arg_count) else { return Err(Error::StackError); };
 
                 // If the variable is an object, call all #[dropped] on that object
                 let mut instructions = Instructions::default();
-                for var in vars.iter() {
+                for var in env.stack[start..].iter().rev() {
                     if let Some(obj) = var.try_obj() {
-                        let mut objects = vec![obj.clone()];
-                        objects.append(&mut Prototype::prototype_nodes(&graph, &obj, true));
-                        
-                        let mut attrs = FxHashSet::default();
-                        attrs.insert("dropped".to_string());
-                        let attrs = Some(attrs);
-
                         let mut names = FxHashSet::default();
-                        for obj in objects {
-                            let funcs = Func::functions(&graph, &obj, &attrs, false);
-                            for func in funcs {
-                                names.insert(func.data_name(graph).unwrap());
+                        for func in Func::functions(&graph, &obj, &DROPPED_ATTRS, false) {
+                            names.insert(func.data_name(graph).unwrap());
+                        }
+                        if Prototype::prototype_node(graph, &obj).is_some() {
+                            for obj in Prototype::prototype_nodes(&graph, &obj, true) {
+                                for func in Func::functions(&graph, &obj, &DROPPED_ATTRS, false) {
+                                    names.insert(func.data_name(graph).unwrap());
+                                }
                             }
                         }
                         for name in names {
-                            instructions.push(DUPLICATE.clone());
+                            // the call is on this object (not the value on top of the stack, which is the last one
+                            // when several are dropped at once)
+                            instructions.push(Arc::new(Base::Literal(Val::Obj(obj.clone()))));
                             instructions.push(Arc::new(FuncCall {
                                 func: None,
                                 search: Some(name.as_ref().into()),
@@ -730,9 +782,7 @@ impl Instruction for StdIns {
                     }
                 }
 
-                for var in vars.into_iter().rev() {
-                    env.stack.push(var);
-                }
+                if instructions.instructions.is_empty() { return Ok(None); }
                 return Ok(Some(instructions));
             },
             Self::Drop(arg_count) => {
@@ -1029,6 +1079,26 @@ impl Instruction for StdIns {
                 env.stack.push(Variable::val(Val::Set(libs)));
             },
 
+            Self::ToJson => {
+                let Some(var) = env.stack.pop() else { return Err(Error::StackError); };
+                let value = json_plain(graph, var.get())?;
+                let text = crate::model::formats::json::export::json_string(graph, value);
+                env.stack.push(Variable::val(Val::Str(text.into())));
+                return Ok(None);
+            },
+            Self::FromJson => {
+                let Some(var) = env.stack.pop() else { return Err(Error::StackError); };
+                let parsed = match var.read().deref() {
+                    Val::Str(text) => serde_json::from_str::<serde_json::Value>(text),
+                    Val::Blob(bytes) => serde_json::from_slice::<serde_json::Value>(bytes),
+                    _ => return Err(Error::FuncArgsInfo("from_json takes text or a blob".into())),
+                };
+                match parsed {
+                    Ok(value) => env.stack.push(Variable::val(crate::model::formats::json::import::json_value_to_val(value))),
+                    Err(error) => return Err(Error::FuncArgsInfo(format!("from_json: {error}"))),
+                }
+                return Ok(None);
+            },
             Self::Sha256 => {
                 use sha2::{Digest, Sha256};
                 let key = match env.stack.pop().map(|var| var.get()) {
@@ -1055,13 +1125,13 @@ impl Instruction for StdIns {
                 if let Some(length_var) = env.stack.pop() {
                     match length_var.read().deref() {
                         Val::Num(num) => {
-                            // nanoid loops forever on a length of 0 (or a negative one, as a huge usize)
+                            // one draw of random bytes at most (and at least one character)
                             let length = num.int();
                             if !(1..=4096).contains(&length) {
                                 return Err(Error::FuncArgsInfo(format!("nanoid length must be from 1 to 4096 (got {length})")));
                             }
                             let size = length as usize;
-                            env.stack.push(Variable::val(Val::Str(nanoid!(size).into())));
+                            env.stack.push(Variable::val(Val::Str(crate::model::random_string(size).into())));
                         },
                         _ => {}
                     }
@@ -1078,9 +1148,8 @@ impl Instruction for StdIns {
                 if !(min.is_finite() && max.is_finite() && min <= max) {
                     return Err(Error::FuncArgsInfo(format!("random needs min <= max, both finite (got {min} and {max})")));
                 }
-                // 53 random bits from the OS's secure generator (nanoid's, in every build): a float in [0, 1)
-                let bytes = nanoid::rngs::default(8);
-                let bits = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| Error::StackError)?) >> 11;
+                // 53 random bits from the OS's secure generator (through the id buffer): a float in [0, 1)
+                let bits = u64::from_le_bytes(crate::model::random_bytes::<8>()) >> 11;
                 let unit = bits as f64 / (1u64 << 53) as f64;
                 env.stack.push(Variable::val(Val::Num(crate::runtime::Num::Float(min + unit * (max - min)))));
                 return Ok(None);

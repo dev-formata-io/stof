@@ -20,7 +20,6 @@ use std::{cell::RefCell, ops::Deref, sync::Arc};
 
 use bytes::Bytes;
 use js_sys::Uint8Array;
-use nanoid::nanoid;
 use rustc_hash::{FxHashMap, FxHashSet};
 use wasm_bindgen::prelude::*;
 use crate::{js::{func::StofFunc, value::to_graph_value}, model::{Graph, NodeRef, Profile, http::sse::SseState, import::parse_json_object_value, seal::SealOptions}, runtime::{CallToken, HostTask, Runtime, Val, Variable, instruction::Instruction, instructions::Base, proc::ProcEnv}};
@@ -235,7 +234,7 @@ pub struct StofTask {
 impl From<Graph> for Stof {
     fn from(graph: Graph) -> Self {
         Self {
-            docid: nanoid!(10),
+            docid: crate::model::random_string(10),
             graph: RefCell::new(graph),
             calls: Default::default(),
         }
@@ -291,7 +290,7 @@ impl Stof {
         let mut graph = Graph::default();
         graph.ensure_main_root();
         Self {
-            docid: nanoid!(10),
+            docid: crate::model::random_string(10),
             graph: RefCell::new(graph),
             calls: Default::default(),
         }
@@ -592,8 +591,8 @@ impl Stof {
     /// its code reaches only itself and those objects; with `hosts`, its Http.fetch reaches only those hosts; with
     /// `libs`, it calls only those libraries (host libraries included); with `time` (ms), it runs for at most that
     /// long each time it's entered; with `calls` (function paths), those functions are its gates: it may call them,
-    /// and they run unconfined (see `model::seal::Confine`).
-    pub fn seal(&self, path: &str, fields: Option<bool>, expected: Option<String>, public_key: Option<String>, signature: Option<String>, removable: Option<bool>, reads: Option<Vec<String>>, hosts: Option<Vec<String>>, libs: Option<Vec<String>>, time: Option<f64>, calls: Option<Vec<String>>) -> Result<String, String> {
+    /// and they run unconfined (see `model::seal::Confine`); with `writes` (paths), it may change those objects too.
+    pub fn seal(&self, path: &str, fields: Option<bool>, expected: Option<String>, public_key: Option<String>, signature: Option<String>, removable: Option<bool>, reads: Option<Vec<String>>, hosts: Option<Vec<String>>, libs: Option<Vec<String>>, time: Option<f64>, calls: Option<Vec<String>>, writes: Option<Vec<String>>) -> Result<String, String> {
         let mut graph = self.graph_mut()?;
         let calls = match calls {
             Some(paths) => Some(graph.seal_calls(&paths).map_err(|error| error.to_string())?),
@@ -604,7 +603,7 @@ impl Stof {
             Some(ms) => Some(web_time::Duration::from_micros((ms * 1000.0) as u64)),
             None => None,
         };
-        let options = SealOptions { fields: fields.unwrap_or(false), removable: removable.unwrap_or(false), reads, hosts, libs, time, calls };
+        let options = SealOptions { fields: fields.unwrap_or(false), removable: removable.unwrap_or(false), reads, writes, hosts, libs, time, calls };
         let res = match (public_key, signature) {
             (Some(key), Some(signature)) => {
                 if let Some(expected) = &expected {

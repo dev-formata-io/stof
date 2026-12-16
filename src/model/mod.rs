@@ -46,6 +46,8 @@ pub mod cautious;
 
 pub mod seal;
 
+pub(crate) mod shape;
+
 #[cfg(feature = "ai")]
 /// Packages built into the crate (Ex. the AI package, with the "ai" feature).
 pub mod builtin;

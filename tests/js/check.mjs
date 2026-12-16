@@ -444,6 +444,14 @@ await check('seal: confined parts reach only what they read (by path); removable
     assert(info.removable && !info.fields && info.part === 'root.tools.weather', JSON.stringify(info));
     assert(info.confined.length === 1 && info.confined[0].reads[0] === 'inputs' && info.confined[0].hosts[0] === 'api.weather.example', JSON.stringify(info));
     assert(doc.remove('tools.weather'), 'removable');
+
+    // writes: objects it may change too
+    doc.parse(`results: {}\ntools: { writer: { fn save() { root.results.city = 'Austin'; } fn poke() { root.inputs.city = 'x'; } } }`);
+    doc.seal('tools.writer', { reads: ['inputs'], writes: ['results'] });
+    await doc.call('tools.writer.save');
+    assert(doc.get('results.city') === 'Austin', 'it changed what it writes');
+    await rejects(doc.call('tools.writer.poke'), /sealed/);
+    assert(doc.sealed('tools.writer').confined[0].writes[0] === 'results', 'sealed lists writes');
 });
 await check('parse: untrusted source is declarations only, then sealed confined', async () => {
     const doc = await StofDoc.new(`secrets: { key: 'abc' }\ntool: {}`);

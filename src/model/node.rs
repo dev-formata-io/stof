@@ -62,6 +62,11 @@ pub struct Node {
     /// search the whole graph for them. Not serialized: a loaded node is `Many` (unknown).
     #[serde(skip)]
     pub holders: FieldHolders,
+
+    /// Changes whenever this object does (its fields, functions, children, parent, name, or attributes, or the
+    /// definition of data on it): what a lookup found through it is kept while it's the same (see `model::shape`).
+    #[serde(skip, default = "crate::model::shape::new_stamp")]
+    pub(crate) stamp: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -105,6 +110,7 @@ impl Node {
             dirty: Default::default(),
             attributes,
             holders: FieldHolders::None, // a new object: nothing holds it yet
+            stamp: crate::model::shape::new_stamp(),
         }
     }
 

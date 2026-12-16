@@ -220,7 +220,7 @@ class Doc:
     def seal(self, path: str, fields: bool = False, digest: Optional[str] = None, public_key: Optional[str] = None,
              signature: Optional[str] = None, removable: bool = False, reads: Optional[List[str]] = None,
              hosts: Optional[List[str]] = None, libs: Optional[List[str]] = None, time: Optional[float] = None,
-             calls: Optional[List[str]] = None) -> str:
+             calls: Optional[List[str]] = None, writes: Optional[List[str]] = None) -> str:
         """
         Seal an object (path, or a type as '<Name>') and everything under it: its functions can be called but not
         changed. With fields, its fields are frozen too. With digest, only if its digest is that; with public_key and
@@ -228,7 +228,7 @@ class Doc:
         removable, it can still be removed whole. With reads, its code reaches only itself and those objects; with
         hosts, its Http.fetch reaches only those hosts; with libs, it calls only those libraries; with time (ms), it
         runs for at most that long each time it's entered; with calls (function paths), those functions are its
-        gates. Returns the digest.
+        gates; with writes (paths), it may change those objects too. Returns the digest.
         """
 
     def unseal(self, path: str) -> None:

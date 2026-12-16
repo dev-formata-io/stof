@@ -104,7 +104,27 @@ pub struct LibCall {
     /// For each parameter, its declaration (when the function takes its arguments as variables).
     pub declares: Vec<Arc<dyn Instruction>>,
     pub return_cast: Option<Arc<dyn Instruction>>,
+    /// Stof's own library function (inserted with the standard library, see `builtin`): its function makes the same
+    /// instructions for the same call (they depend only on `as_ref` and the argument count), so a call site can
+    /// keep what it made. A function inserted any other way (a host's own) is made for every call.
+    pub(crate) same_made: bool,
 }
+
+thread_local! {
+    static BUILTIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Insert Stof's own library functions (see LibCall::same_made).
+pub(crate) fn builtin<R>(insert: impl FnOnce() -> R) -> R {
+    // back to what it was when this ends, even by a panic
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { BUILTIN.with(|flag| flag.set(self.0)); }
+    }
+    let _restore = Restore(BUILTIN.with(|flag| flag.replace(true)));
+    insert()
+}
+
 impl LibCall {
     pub fn new(func: LibFunc) -> Self {
         let arg_casts = func.params.iter()
@@ -114,7 +134,7 @@ impl LibCall {
             .map(|param| Arc::new(Base::DeclareVar(ArcStr::from(param.name.as_ref()), param.param_type.clone().into())) as Arc<dyn Instruction>)
             .collect();
         let return_cast = func.return_type.as_ref().map(|rtype| Arc::new(Base::Cast(rtype.clone())) as Arc<dyn Instruction>);
-        Self { libfunc: func, arg_casts, declares, return_cast }
+        Self { libfunc: func, arg_casts, declares, return_cast, same_made: BUILTIN.with(|flag| flag.get()) }
     }
 }
 impl Deref for LibCall {
@@ -141,5 +161,45 @@ impl Debug for LibFunc {
         let mut rtype = String::from("Void");
         if let Some(ty) = &self.return_type { rtype = ty.type_of().to_string(); }
         write!(f, "{}.{}({:?}) -> {};", self.library, self.name, self.params, &rtype)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use std::ops::Deref;
+    use crate::{model::Graph, runtime::{proc::ProcEnv, Val, Variable}};
+
+    #[test]
+    /// A call site keeps what one of Stof's own library functions made and uses it again (see LibCall::same_made), so
+    /// each one has to make the same instructions for the same call (by reference or not, and its argument count),
+    /// whatever the process and the document are like. A new library function that reads either when it makes its
+    /// instructions fails here.
+    fn builtin_functions_make_the_same_instructions_for_the_same_call() {
+        let mut plain = Graph::default();
+        let mut other = Graph::default();
+        other.insert_root("extra");
+        let mut quiet = ProcEnv::default();
+        let mut busy = ProcEnv::default();
+        busy.table.push();
+        busy.table.push();
+        busy.stack.push(Variable::val(Val::Null));
+        busy.stack.push(Variable::val(Val::Bool(true)));
+
+        let mut checked = 0;
+        for (lib, funcs) in plain.libfuncs.clone() {
+            for (name, call) in funcs {
+                if !call.same_made { continue; }
+                checked += 1;
+                for as_ref in [false, true] {
+                    for count in 0..=call.params.len() + 1 {
+                        let first = format!("{:?}", call.func.deref()(as_ref, count, &mut quiet, &mut plain).map(|made| made.instructions));
+                        let again = format!("{:?}", call.func.deref()(as_ref, count, &mut busy, &mut other).map(|made| made.instructions));
+                        assert_eq!(first, again, "{lib}.{name} (by ref: {as_ref}, {count} arguments) made other instructions");
+                    }
+                }
+            }
+        }
+        assert!(checked > 300, "only {checked} built-in library functions are marked same_made");
     }
 }

@@ -203,7 +203,7 @@ Ai: {
      * maps with a `type`: start, text, thinking, thinking_signature, tool_call_start, tool_call_args, tool_call, part
      * (a whole part, Ex. a provider's own block), usage, and stop, whose `response` is the whole response. An error is thrown (after the error hooks ran), like chat's.
      */
-    async fn next(call: obj) -> map {
+    fn next(call: obj) -> map {
         const event = await self.read(call);
         if (event?.get('type') == 'error') throw(event.get('error'));
         event
@@ -313,7 +313,6 @@ Ai: {
         // a call that's over gives null: it's dropped, and from JavaScript a dropped object comes back as its ID
         const forward = typeof call == 'obj' ? call.forward : null;
         if (forward == null) return null;
-        const adapter = <Ai>.adapters.get(forward.get('format'));
         let event = null;
         let failed = false;
         try { event = await self.next(call); }
@@ -327,17 +326,17 @@ Ai: {
             drop(forward.get('request'));
             return rest == '' ? null : rest; // the last call gives null
         }
-        let frames = [];
-        if (call.raw_frames != null) {
-            // passed through: the provider's own events, as they came (an error it didn't send is encoded)
-            for (const frame in call.raw_frames) frames.push_back(frame);
-            call.raw_frames = [];
-            if (frames.len() < 1 && event.get('type') == 'error') frames = adapter.encode_event(forward.get('state'), event);
-        } else {
-            frames = adapter.encode_event(forward.get('state'), event);
-        }
         let text = '';
-        for (const frame in frames) text += <Ai>.sse_text(frame);
+        const raw = call.raw_frames;
+        if (raw != null && (raw.len() > 0 || event.get('type') != 'error')) {
+            // passed through: the provider's own events, as they came
+            for (const frame in raw) text += <Ai>.sse_text(frame);
+            call.raw_frames = [];
+        } else {
+            // encoded (and an error the provider didn't send, when passed through)
+            const adapter = <Ai>.adapters.get(forward.get('format'));
+            for (const frame in adapter.encode_event(forward.get('state'), event)) text += <Ai>.sse_text(frame);
+        }
         if (failed) drop(forward.get('request')); // the call is over (and dropped with its request)
         else {
             // events already received with these frames (Ex. the usage and the stop from a [DONE] frame) are taken
@@ -587,8 +586,9 @@ Ai: {
      * With `#[each]`, a model does it on every call instead, and its answer is the result.
      *
      * An intent's attributes: `#[each]`, `#[examples([([args], result), ..])]`, `#[checks(fn or list)]` (functions
-     * given the written function, which throw when it's wrong), `#[reads(obj or list)]` and `#[calls(fn or list)]`
-     * (what its code may use, as `self.<name>`), `#[libs([..])]`, `#[hosts([..])]`, `#[time(2s)]`, `#[model('..')]`,
+     * given the written function, which throw when it's wrong), `#[reads(obj or list)]`, `#[writes(obj or list)]`, and
+     * `#[calls(fn or list)]` (what its code may use, as `self.<name>`), `#[trusted]` (no sandbox: the code runs with
+     * the document's full access), `#[libs([..])]`, `#[hosts([..])]`, `#[time(2s)]`, `#[model('..')]`,
      * `#[skills([..])]`, `#[tools(obj or list)]` (tools for its model), `#[handlers(obj or list)]` (hooks for its
      * model's calls, Ex. a meter), `#[turns(12)]`, and `#[intent_with(obj)]` (defaults for any of these, from an
      * object's fields, Ex. one of a type that has your house defaults).
@@ -656,6 +656,7 @@ Ai: {
         for (const work in self.intents.children()) {
             if (!work.accepted || work.code == null || !work.at.starts_with(prefix)) continue;
             checked += 1;
+            work.sandbox();
             const failed = await work.check(work.code.get(work.name));
             if (failed != null) failures.push_back(`${work.at}: ${failed}`);
         }
@@ -1122,9 +1123,7 @@ Ai: {
      * A value as JSON text (objects and maps as JSON objects, lists as arrays).
      */
     fn json(value: unknown) -> str {
-        using wrapper = Obj::from_map({'v': <Ai>.whole(<Ai>.plain(value))});
-        const text = stringify('json', wrapper);
-        text.substring(5, text.len() - 1)
+        to_json(value) // as whole(plain(value)) written as JSON, natively (it runs for each streamed event)
     }
 
     #[static]
@@ -1154,15 +1153,16 @@ Ai: {
      * JSON text as a plain value (objects as maps), or null when it isn't a JSON object.
      */
     fn parse_json(text: str) -> map {
-        if (text == null || text.trim() == '') return map();
-        if (!text.trim().starts_with('{')) return null;
-        using parsed = new {};
+        const trimmed = text?.trim();
+        if (trimmed == null || trimmed == '') return map();
+        if (!trimmed.starts_with('{')) return null;
+        let parsed = null;
         try {
-            parse(text, parsed, 'json');
+            parsed = from_json(text); // a map, without making (and dropping) an object for it: this runs per streamed event
         } catch {
             return null;
         }
-        <Ai>.plain(parsed)
+        parsed
     }
 
     #[static]
@@ -1457,7 +1457,7 @@ Ai: {
     /**
      * The next event of a call (an error is an event too), or null once it's over. Reads the stream as needed.
      */
-    async fn read(ctx: obj) -> map {
+    fn read(ctx: obj) -> map {
         loop {
             if (ctx.finished) return null;
             if (ctx.run?.cancel == true) {
@@ -1491,7 +1491,7 @@ Ai: {
      * Queue the next events from an adapter that streams them itself (its `next`): null means it's done, and an
      * error it throws is an error event.
      */
-    async fn pull(ctx: obj) {
+    fn pull(ctx: obj) {
         let events = null;
         try {
             events = await ctx.source.next(ctx);
@@ -1511,7 +1511,7 @@ Ai: {
      * Take in one event: add it to the response being built, run the hooks it calls for, and give it back. The stop
      * event finishes the call (the after hooks run, then it carries the response); an error event fails it.
      */
-    async fn absorb(ctx: obj, event: map) -> map {
+    fn absorb(ctx: obj, event: map) -> map {
         const type = event.get('type');
         const acc = ctx.acc;
         const heard = ctx.hooks.get('event').len() > 0; // event hooks to give it to (most calls have none)
@@ -1520,9 +1520,12 @@ Ai: {
             acc.insert('id', event.get('id'));
             acc.insert('model', event.get('model'));
         } else if (type == 'text' || type == 'thinking') {
-            if (acc.get('kind') != type || acc.get('phase') != event.get('phase')) <Ai>.flush(acc);
-            acc.insert('kind', type);
-            acc.insert('phase', event.get('phase')); // a message's phase (Ex. OpenAI's commentary or final_answer)
+            const phase = event.get('phase'); // a message's phase (Ex. OpenAI's commentary or final_answer)
+            if (acc.get('kind') != type || acc.get('phase') != phase) {
+                <Ai>.flush(acc);
+                acc.insert('kind', type);
+                acc.insert('phase', phase);
+            }
             acc.get('buffer').push_back(event.get('text'));
         } else if (type == 'thinking_signature') {
             acc.insert('signature', event.get('signature')); // the thinking being collected
@@ -1960,20 +1963,21 @@ Ai: {
 
     #[static]
     /**
-     * An intent's settings, from its attributes, over its #[intent_with(obj)] object's fields: each, examples, checks,
-     * reads, calls, libs, hosts, time, model, skills, tools, handlers, turns.
+     * An intent's settings, from its attributes, over its #[intent_with(obj)] object's fields: each, trusted, examples,
+     * checks, reads, writes, calls, libs, hosts, time, model, skills, tools, handlers, turns.
      */
     fn intent_spec(func: fn) -> map {
         const attrs = func.attributes();
         const spec = map();
         const defaults = attrs.get('intent_with');
-        for (const name in ['examples', 'checks', 'reads', 'calls', 'libs', 'hosts', 'time', 'model', 'skills', 'tools', 'handlers', 'turns']) {
+        for (const name in ['examples', 'checks', 'reads', 'writes', 'calls', 'libs', 'hosts', 'time', 'model', 'skills', 'tools', 'handlers', 'turns']) {
             let value = defaults?.get(name);
             if (attrs.contains(name)) value = attrs.get(name);
             if (value != null) spec.insert(name, value);
         }
         if (attrs.contains('each') || defaults?.get('each') == true) spec.insert('each', true);
-        for (const name in ['examples', 'checks', 'reads', 'calls', 'skills', 'tools', 'handlers']) spec.insert(name, <Ai>.many(spec.get(name)));
+        if (attrs.contains('trusted') || defaults?.get('trusted') == true) spec.insert('trusted', true);
+        for (const name in ['examples', 'checks', 'reads', 'writes', 'calls', 'skills', 'tools', 'handlers']) spec.insert(name, <Ai>.many(spec.get(name)));
         spec
     }
 
@@ -2008,7 +2012,9 @@ Ai: {
             'examples': examples,
             'checks': paths(spec.get('checks')),
             'reads': paths(spec.get('reads')),
+            'writes': paths(spec.get('writes')),
             'calls': paths(spec.get('calls')),
+            'trusted': spec.get('trusted') == true,
             'libs': spec.get('libs'),
             'hosts': spec.get('hosts'),
             'time': str(spec.get('time')),
@@ -2087,6 +2093,7 @@ Ai: {
         const work = new Intent {
             key: key,
             at: at,
+            home: func.obj().path(),
             name: func.name(),
             goal: text,
             signature: <Ai>.intent_signature(func),
@@ -2095,7 +2102,9 @@ Ai: {
             examples: spec.get('examples'),
             checks: spec.get('checks'),
             reads: spec.get('reads'),
+            writes: spec.get('writes'),
             calls: calls,
+            trusted: spec.get('trusted') == true,
             libs: <Intent>.libs_for(spec.get('libs')),
             hosts: spec.get('hosts') ?? [],
             time: spec.get('time') ?? 1s,

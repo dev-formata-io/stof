@@ -892,3 +892,54 @@ fn names_that_start_with_keywords() {
     assert_eq(newList, [5]);
     assert_eq(breakfast, 6);
 }
+
+
+#[test]
+fn plain_sets_keep_their_rules() {
+    let n = 1;
+    n = 2.5; // no declared type: takes the new value's
+    assert_eq(n, 2.5);
+    let typed: int = 1;
+    typed = 2.9; // a declared type: cast to it
+    assert_eq(typed, 2);
+    assert_eq(typeof typed, 'int');
+    let flag: bool = true;
+    flag = false;
+    assert_eq(flag, false);
+    let text: str = 'a';
+    text = 'b';
+    assert_eq(text, 'b');
+    let maybe = 'x';
+    maybe = null;
+    assert_null(maybe);
+
+    const fixed = 1;
+    let caught = false;
+    try { fixed = 2; } catch { caught = true; }
+    assert(caught, 'a const stays');
+    assert_eq(fixed, 1);
+}
+
+#[test]
+fn sets_seen_by_closures_and_references() {
+    let count = 0;
+    const read = (): int => count;
+    count = 5;
+    assert_eq(read(), 5, 'an arrow sees the variable it captured change');
+    const bump = () => { count = count + 1; };
+    bump();
+    assert_eq(count, 6, 'and changes it');
+
+    let a = 1;
+    let b = &a;
+    b = 2;
+    assert_eq(a, 2, 'a reference sets what it refers to');
+
+    let shadowed = 1;
+    {
+        let shadowed = 2;
+        shadowed = 3;
+        assert_eq(shadowed, 3);
+    }
+    assert_eq(shadowed, 1, 'an inner variable of the same name is its own');
+}

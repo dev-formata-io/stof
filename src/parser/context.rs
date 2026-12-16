@@ -19,7 +19,6 @@ use bytes::Bytes;
 use colored::Colorize;
 use imbl::vector;
 use lazy_static::lazy_static;
-use nanoid::nanoid;
 use rustc_hash::{FxHashMap, FxHashSet};
 use arcstr::literal;
 use crate::{parser::{info::{ParseInfo, Warning}, source::{self, SrcLoc}}, model::{DataRef, Graph, NodeRef, PROTOTYPE_EXTENDS_ATTR, PROTOTYPE_TYPE_ATTR, Profile, SId, libraries::prof::insert_profile_lib}, runtime::{Error, Runtime, Type, Val, Variable, instruction::Instruction, instructions::call::FuncCall, proc::Process}};
@@ -450,7 +449,7 @@ impl<'ctx> ParseContext<'ctx> {
 
     /// Push a new root node to the self stack.
     pub fn push_root(&mut self, name: Option<String>, cid: Option<SId>) {
-        let mut obj_name = nanoid!(12);
+        let mut obj_name = crate::model::random_string(12);
         if let Some(name) = name {
             obj_name = name;
         }
@@ -522,7 +521,7 @@ impl<'ctx> ParseContext<'ctx> {
             merged.insert(key, value);
         }
         *attributes = merged;
-        if !attributes.is_empty() && !self.graph.seals.nodes.is_empty() && !self.graph.may_change_node(&nref) {
+        if !attributes.is_empty() && self.graph.guarding() && !self.graph.may_change_node(&nref) {
             return self.enter_self(name, nref, attributes); // reported when the parse ends
         }
         if let Some(node) = nref.node_mut(&mut self.graph) {
@@ -853,7 +852,7 @@ mod tests {
     /// Real files: nested relative imports, "..", a folder with a space, an "@" in a file name, and the same
     /// file imported twice through different spellings (imported once).
     fn relative_imports_on_disk() {
-        let root = std::env::temp_dir().join(format!("stof_imports_{}", nanoid::nanoid!(8)));
+        let root = std::env::temp_dir().join(format!("stof_imports_{}", crate::model::random_string(8)));
         let write = |rel: &str, src: &str| {
             let path = root.join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -895,7 +894,7 @@ mod tests {
     /// Explicit formats must exist; implied formats come from the file's own extension, with text (or bytes
     /// when the file isn't text) for unknown extensions.
     fn import_formats() {
-        let root = std::env::temp_dir().join(format!("stof_formats_{}", nanoid::nanoid!(8)));
+        let root = std::env::temp_dir().join(format!("stof_formats_{}", crate::model::random_string(8)));
         std::fs::create_dir_all(root.join("v1.2")).unwrap();
         std::fs::write(root.join("v1.2/mod.stof"), "from_dotted_dir: 1").unwrap();
         std::fs::write(root.join("notes.log"), "hello log").unwrap();

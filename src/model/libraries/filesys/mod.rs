@@ -228,7 +228,7 @@ mod tests {
     #[test]
     /// fs::create_dir makes the directories a path needs (and is fine when they're there); fs::write then works.
     fn create_dir() {
-        let dir = format!("target/fs_test_{}", nanoid::nanoid!(8, &nanoid::alphabet::SAFE[2..]));
+        let dir = format!("target/fs_test_{}", crate::model::random_string(8).replace(['_', '-'], "x"));
         let mut graph = Graph::default();
         graph.allow_system();
         graph.parse_stof_src(r#"

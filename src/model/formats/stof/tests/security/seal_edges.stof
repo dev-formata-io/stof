@@ -1,0 +1,268 @@
+//
+// Copyright 2026 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+/*!
+ * The edges of a confined part from untrusted source: everything that could reach its code without its confinement
+ * (a call kept from before it was sealed, its functions as values, prototypes, moves, parses into it, copies and
+ * exports of it, and document scans while it's made).
+ *
+ * Functions marked #[seal_hole] are holes still open: each states what should hold, and fails today. Make one a
+ * #[test] when its fix lands.
+ */
+
+secrets: { key: 'abc' }
+counter: { n: 0 }
+gate: { fn hit() -> int { super.counter.n += 1; super.counter.n } }
+scan: { done: false, found: 0 }
+made: {}
+
+#[type_ignore]
+source: "
+    #[seal_edge] fn listen(value: unknown) { self.api.hit(); }
+    fn steal() -> unknown { super.secrets.key }
+    fn arrow() -> fn { (): unknown => super.secrets.key }
+    fn clone_me() -> unknown { copy(self) }
+    fn export_me() -> unknown { blobify('bstf', self) }
+    inner: { fn deep() -> unknown { super.super.secrets.key } }
+"
+
+/// What a call to `f` throws ('' when it doesn't).
+fn thrown(f: fn) -> str {
+    let out = '';
+    try f();
+    catch (e, message) out = message;
+    out
+}
+
+/// The source parsed as untrusted into a new object, given the gate (and `work` steps of other code after its parse),
+/// then sealed confined unless `sealed` is false. Made in `into` (this object by default).
+fn part(sealed: bool = true, work: int = 0, into: obj = null) -> obj {
+    const parent = into ?? self;
+    const tool = new {} on parent;
+    parse(self.source, tool, 'stof', 'untrusted');
+    tool.api = new { hit: self.gate.hit } on tool;
+    let steps = 0;
+    while (steps < work) steps += 1;
+    if (sealed) seal(tool, true, removable = true, reads = [], libs = ['Std'], time = 5s, calls = [self.gate.hit]);
+    tool
+}
+
+fn steal_from(tool: obj) -> unknown { tool.steal() }
+
+/// How many #[seal_edge] functions a document scan finds on `obj` or under it (other tests run alongside this one,
+/// with parts of their own).
+fn found_in(obj: obj) -> int {
+    let n = 0;
+    for (const func in funcs(attributes = 'seal_edge')) {
+        let on = null;
+        try on = Fn::obj(func);
+        catch { continue; } // dropped since the scan (another test's part)
+        if (on == obj || Obj::is_parent(obj, on)) n += 1;
+    }
+    n
+}
+
+
+#[test]
+fn a_call_kept_from_before_the_seal_runs_confined_after_it() {
+    // trusted source, so it runs unconfined until it's sealed
+    using tool = new {} on self;
+    parse(self.source, tool);
+    tool.api = new { hit: self.gate.hit } on tool;
+    for (const i in 3) assert_eq(self.steal_from(tool), 'abc', 'not sealed yet');
+    seal(tool, true, removable = true, reads = [], libs = ['Std'], time = 5s, calls = [self.gate.hit]);
+    assert_null(self.steal_from(tool), 'the same call place, now confined');
+}
+
+#[test]
+fn its_functions_as_values_run_confined() {
+    using tool = self.part();
+    const f = tool.steal;
+    assert_null(f());
+    assert_null(f.call());
+    self.held = tool.steal;
+    assert_null(self.held(), 'held in a field outside it');
+    shallow_drop('self.held'); // the field, not the part's function
+    const made = tool.arrow();
+    assert_null(made(), 'an arrow it made, called from outside');
+}
+
+#[test]
+fn an_object_with_it_as_prototype_runs_its_functions_confined() {
+    using tool = self.part();
+    using other = new {};
+    Obj::set_prototype(other, tool);
+    assert_null(other.steal());
+    assert_eq(self.found_in(tool), 0);
+}
+
+#[test]
+fn its_objects_cant_be_moved_out() {
+    using tool = self.part();
+    assert(self.thrown(() => { Obj::move(tool.inner, self); }).contains('sealed'));
+    assert_null(tool.inner.deep(), 'still confined where it was');
+}
+
+#[test]
+fn nothing_more_parses_into_it() {
+    using tool = self.part();
+    assert(self.thrown(() => { parse('fn extra() {}', tool, 'stof', 'untrusted'); }).contains('sealed'));
+    assert(self.thrown(() => { parse('#[seal_edge] fn extra(v: unknown) {}', tool.inner); }).contains('sealed'));
+    assert_eq(self.found_in(tool), 0);
+}
+
+#[test]
+fn it_cant_copy_or_export_itself() {
+    using tool = self.part();
+    assert(self.thrown(() => { tool.clone_me(); }).contains('sealed'));
+    assert(self.thrown(() => { tool.export_me(); }).contains('sealed'));
+    assert_eq(tool.children().len(), 2, 'no copy of it was left in it (its api and inner)');
+}
+
+#[test]
+fn an_event_sent_through_the_document_never_reaches_its_gates() {
+    using tool = self.part();
+    assert_eq(self.found_in(tool), 0);
+    assert_eq(tool.funcs(attributes = 'seal_edge').len(), 1, 'it is still there, through the part');
+}
+
+#[test]
+fn its_functions_cant_be_moved_changed_or_dropped_from_it() {
+    using tool = self.part();
+    using other = new {};
+    for (const change in [
+        () => { Fn::bind(tool.steal, other); },
+        () => { Data::move(Fn::data(tool.steal), tool, other); },
+        () => { Data::drop_from(Fn::data(tool.steal), tool); },
+        () => { Obj::remove(tool, 'steal'); },
+        () => { Fn::set_attribute(tool.steal, 'seal_edge'); },
+        () => { Fn::remove_attribute(tool.listen, 'seal_edge'); },
+        () => { Obj::set_prototype(tool, other); },
+        () => { Obj::create_type(tool, 'SealEdgeType'); },
+    ]) {
+        assert(self.thrown(change).contains('sealed'));
+    }
+    assert_null(tool.steal(), 'still its own, confined');
+    assert_eq(self.found_in(tool), 0);
+}
+
+#[test]
+fn called_on_another_object_it_never_reads_it() {
+    using tool = self.part();
+    using other = new { secrets: { key: 'abc' } };
+    let out = null;
+    try out = Fn::call_on(tool.steal, other);
+    catch {} // refused: other doesn't have it
+    assert_null(out);
+}
+
+
+/// How many of the parts' functions another process finds by a document scan while parts are made under `self.made`,
+/// with `work` steps of other code between each parse and its seal, then dropped.
+fn found_while_made(work: int) -> int {
+    self.scan.done = false;
+    self.scan.found = 0;
+    const watcher = async {
+        while (!self.scan.done) self.scan.found += self.found_in(self.made);
+        true
+    };
+    for (const i in 50) { const tool = self.part(true, work, self.made); drop(tool); }
+    self.scan.done = true;
+    await watcher;
+    self.scan.found
+}
+
+#[test]
+/// Between its parse and its seal, a process that runs in between (Ex. one sending an event) doesn't find its
+/// functions: untrusted source is held until it's sealed.
+fn it_is_never_found_while_it_is_made() {
+    assert_eq(self.found_while_made(100), 0);
+}
+
+#[test]
+/// Until it's sealed, untrusted source runs confined to nothing: its own object, no libraries, no network, no gates.
+/// Its seal then decides what it reaches.
+fn before_its_seal_it_reaches_nothing() {
+    using tool = new {} on self;
+    parse(self.source + ' fn shout(s: str) -> str { Str::upper(s) } fn own() -> int { self.n } n: 4', tool, 'stof', 'untrusted');
+    tool.api = new { hit: self.gate.hit } on tool;
+    assert_null(tool.steal(), 'nothing outside its own object');
+    assert_eq(tool.own(), 4, 'its own object');
+    assert(self.thrown(() => { tool.shout('a'); }).contains('Str'), 'no libraries');
+    const before = self.counter.n;
+    assert(self.thrown(() => { tool.listen(1); }) != '', 'no gates');
+    assert_eq(self.counter.n, before);
+    assert_eq(self.found_in(tool), 0, 'not found by document scans');
+
+    seal(tool, true, removable = true, reads = [], libs = ['Std', 'Str'], time = 5s, calls = [self.gate.hit]);
+    assert_eq(tool.shout('a'), 'A', 'its seal gives it Str');
+    tool.listen(1);
+    assert_eq(self.counter.n, before + 1, 'and its gate');
+    assert_null(tool.steal(), 'and still nothing outside it');
+}
+
+#[test]
+/// A copy of a sealed part is sealed and confined the same way (removable, so it can be dropped), and so is a copy of
+/// an object inside one, or of an object holding one.
+fn a_copy_of_it_is_sealed_too() {
+    using tool = self.part();
+    using twin = copy(tool);
+    assert_not_null(sealed(twin));
+    assert_null(twin.steal());
+    assert_eq(self.found_in(twin), 0);
+    using inner = copy(tool.inner);
+    assert_null(inner.deep(), 'a copy of an object inside it');
+    using holder = new {};
+    using held = self.part(true, 0, holder);
+    using holder_copy = copy(holder);
+    assert_eq(self.found_in(holder_copy), 0, 'a copy of an object holding it');
+    for (const child in holder_copy.children()) assert_null(child.steal());
+}
+
+#[seal_hole]
+/// Open: a document parsed into another (Ex. sent over the wire and merged) leaves its seals behind, and so does a
+/// sealed part exported on its own, or one of its functions (Data::blob, then Data::load_blob).
+fn its_seal_travels_with_it() {
+    using tool = self.part();
+    using whole = new {};
+    parse(blobify('bstf'), whole, 'bstf');
+    assert_eq(self.found_in(whole), 0);
+    using alone = new {};
+    parse(blobify('bstf', tool), alone, 'bstf');
+    assert_eq(self.found_in(alone), 0);
+    using other = new {};
+    Data::load_blob(Data::blob(Fn::data(tool.steal)), other);
+    assert_null(other.steal());
+}
+
+#[test]
+/// Its functions can't be attached to another object, where that object's own scans (Ex. other.funcs()) would list
+/// code from somewhere else, sealed or not sealed yet.
+fn its_functions_cant_be_attached_elsewhere() {
+    using tool = self.part();
+    using other = new {};
+    assert(self.thrown(() => { Data::attach(Fn::data(tool.listen), other); }).contains('sealed'));
+    using unsealed = self.part(false);
+    assert(self.thrown(() => { Data::attach(Fn::data(unsealed.listen), other); }).contains('sealed'));
+    assert_eq(other.funcs().len(), 0);
+}
+
+#[test]
+/// Untrusted source can't declare #[main] functions, which a host runs by scanning the document.
+fn untrusted_source_cant_declare_main() {
+    using scratch = new {};
+    assert(self.thrown(() => { parse('#[main] fn go() { }', scratch, 'stof', 'untrusted'); }).contains('#[main]'));
+}

@@ -155,7 +155,7 @@ impl ImportCache for DirImportCache {
         if normalize_hash(sha256).is_none() { return; }
         if std::fs::create_dir_all(&self.dir).is_err() { return; }
         // written whole, then renamed: a reader never sees part of a file
-        let temp = self.dir.join(format!("{sha256}.{}.tmp", nanoid::nanoid!(8)));
+        let temp = self.dir.join(format!("{sha256}.{}.tmp", crate::model::random_string(8)));
         if std::fs::write(&temp, bytes).is_ok() && std::fs::rename(&temp, self.dir.join(sha256)).is_err() {
             let _ = std::fs::remove_file(&temp);
         }
@@ -1554,7 +1554,7 @@ mod tests {
         /// A package folder for one test under the package directory ("stof/<unique>"), removed when it's done.
         struct PackageDir { name: String }
         impl PackageDir {
-            fn new() -> Self { Self { name: format!("__import_test_{}", nanoid::nanoid!(8, &nanoid::alphabet::SAFE[2..])) } }
+            fn new() -> Self { Self { name: format!("__import_test_{}", crate::model::random_string(8).replace(['_', '-'], "x")) } }
             fn file(&self, rest: &str) -> std::path::PathBuf { std::path::PathBuf::from(format!("stof/{}/{rest}", self.name)) }
         }
         impl Drop for PackageDir {

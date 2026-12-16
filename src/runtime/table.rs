@@ -25,8 +25,46 @@ use crate::{model::{DataRef, Graph, NodeRef}, runtime::{Error, Val, ValRef, Vari
 /// Symbol table for a process.
 pub struct SymbolTable {
     pub scopes: Vec<Scope>,
+
+    /// The variable lists of scopes that ended, emptied, for new scopes to use (a call or a block makes a scope, and
+    /// its first variable would otherwise allocate a list each time). Never copied or stored.
+    #[serde(skip)]
+    spare: SpareLists,
 }
+
+/// Emptied variable lists kept by a symbol table (see SymbolTable::spare): a copy of a table starts with none.
+#[derive(Default)]
+struct SpareLists(Vec<Vec<(ArcStr, Variable)>>);
+impl Clone for SpareLists {
+    fn clone(&self) -> Self { Self::default() }
+}
+impl std::fmt::Debug for SpareLists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("SpareLists") }
+}
+
 impl SymbolTable {
+    #[inline(always)]
+    /// The current scope, for a new variable: one with none yet takes the list a scope that ended had, when there is
+    /// one (a scope without variables, Ex. most loop bodies, never takes one).
+    fn scope_for_new(&mut self) -> &mut Scope {
+        if self.scopes.is_empty() { self.push(); }
+        let scope = self.scopes.last_mut().unwrap();
+        if scope.variables.capacity() == 0 {
+            if let Some(list) = self.spare.0.pop() { scope.variables = list; }
+        }
+        scope
+    }
+
+    #[inline(always)]
+    /// Keep an ended scope's variable list for another scope (emptied: its variables are dropped here).
+    fn keep_list(&mut self, mut list: Vec<(ArcStr, Variable)>) {
+        // enough for the scopes a call and its blocks make at once, without holding much (a process's lists live as
+        // long as it does)
+        if list.capacity() == 0 || list.capacity() > 8 || self.spare.0.len() >= 16 { return; }
+        list.clear();
+        self.spare.0.push(list);
+    }
+
     #[inline(always)]
     /// Push a new scope to this table.
     pub fn push(&mut self) {
@@ -38,12 +76,6 @@ impl SymbolTable {
     /// caller's variables).
     pub fn push_boundary(&mut self) {
         self.scopes.push(Scope { boundary: true, ..Default::default() });
-    }
-
-    /// Scopes visible from the current one, innermost first: up to and including the nearest function scope.
-    fn visible_mut(&mut self) -> impl Iterator<Item = &mut Scope> {
-        let start = self.visible_start();
-        self.scopes[start..].iter_mut().rev()
     }
 
     #[inline(always)]
@@ -113,7 +145,13 @@ impl SymbolTable {
     /// last declared first. The caller drops them (see Base::using_drops).
     pub fn pop(&mut self) -> Vec<Val> {
         match self.scopes.pop() {
-            Some(scope) => scope.owned(),
+            Some(mut scope) => {
+                let owned = scope.owned();
+                let list = std::mem::take(&mut scope.variables);
+                drop(scope);
+                self.keep_list(list);
+                owned
+            },
             None => Vec::new(),
         }
     }
@@ -153,22 +191,45 @@ impl SymbolTable {
         self.scopes.is_empty() || !self.scopes.last().unwrap().has(name)
     }
 
+    #[inline(always)]
+    /// `can_declare`, given the name's bit (see name_bit).
+    pub(crate) fn can_declare_by(&self, name: &str, bit: u64) -> bool {
+        self.scopes.last().is_none_or(|scope| scope.index_with(name, bit).is_none())
+    }
+
     #[inline]
     /// Insert a variable into this scope.
     /// Will create a new scope if one doesn't exist.
     pub fn insert(&mut self, name: impl Into<ArcStr>, var: Variable) {
-        if self.scopes.is_empty() { self.push(); }
-        self.scopes.last_mut().unwrap().insert(name, var);
+        self.scope_for_new().insert(name, var);
+    }
+
+    #[inline]
+    /// Declare a variable in the current scope that has no variable by this name (Ex. a call's parameters, in the
+    /// scope the call just made): `insert` without looking for one to replace.
+    pub fn declare_new(&mut self, name: ArcStr, var: Variable) {
+        let bit = name_bit(&name);
+        self.declare_new_by(name, bit, var);
+    }
+
+    #[inline]
+    /// `declare_new`, given the name's bit (see name_bit).
+    pub(crate) fn declare_new_by(&mut self, name: ArcStr, bit: u64, var: Variable) {
+        let scope = self.scope_for_new();
+        scope.names |= bit;
+        scope.variables.push((name, var.settled()));
     }
 
     /// Remove a variable from this symbol table.
     /// Will only drop one if multiple exist (closest).
     pub fn drop_var(&mut self, name: impl AsRef<str>) -> Option<Variable> {
         let name = name.as_ref();
-        for scope in self.visible_mut() {
-            if let Some(var) = scope.remove(name) {
-                return Some(var);
+        let bit = name_bit(name);
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(index) = scope.index_with(name, bit) {
+                return Some(scope.variables.remove(index).1);
             }
+            if scope.boundary { break; }
         }
         None
     }
@@ -177,15 +238,22 @@ impl SymbolTable {
     /// Will find the closest if it exists.
     pub fn get(&self, name: impl AsRef<str>) -> Option<&Variable> {
         let name = name.as_ref();
-        let start = self.visible_start();
-        for scope in self.scopes[start..].iter().rev() {
-            if let Some(var) = scope.get(name) {
-                return Some(var);
+        self.get_by(name, name_bit(name))
+    }
+
+    #[inline]
+    /// `get`, given the name's bit (see name_bit).
+    pub(crate) fn get_by(&self, name: &str, bit: u64) -> Option<&Variable> {
+        // innermost first, up to and including the nearest function scope (see visible_start)
+        for scope in self.scopes.iter().rev() {
+            if let Some(index) = scope.index_with(name, bit) {
+                return Some(&scope.variables[index].1);
             }
             // an arrow call's scope: what the arrow captured, before the caller's variables
             if let Some(var) = scope.captured.as_ref().and_then(|captured| captured.get(name)) {
                 return Some(var);
             }
+            if scope.boundary { break; }
         }
         None
     }
@@ -194,15 +262,21 @@ impl SymbolTable {
     /// A reference (`&x`) moves a value the variable holds itself into a shared cell, so it needs the variable mutably.
     pub fn load(&mut self, name: impl AsRef<str>, by_ref: bool) -> Option<Variable> {
         let name = name.as_ref();
-        let start = self.visible_start();
-        for scope in self.scopes[start..].iter_mut().rev() {
-            if let Some(var) = scope.get_mut(name) {
-                return Some(var.load(by_ref));
+        self.load_by(name, name_bit(name), by_ref)
+    }
+
+    #[inline]
+    /// `load`, given the name's bit (see name_bit).
+    pub(crate) fn load_by(&mut self, name: &str, bit: u64, by_ref: bool) -> Option<Variable> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(index) = scope.index_with(name, bit) {
+                return Some(scope.variables[index].1.load(by_ref));
             }
             // an arrow call's scope: what the arrow captured (always in shared cells), before the caller's variables
             if let Some(var) = scope.captured.as_ref().and_then(|captured| captured.get(name)) {
                 return Some(var.stack_var(by_ref));
             }
+            if scope.boundary { break; }
         }
         None
     }
@@ -211,14 +285,15 @@ impl SymbolTable {
     /// value the variable holds itself into one first.
     pub fn share(&mut self, name: impl AsRef<str>) -> Option<ValRef<Val>> {
         let name = name.as_ref();
-        let start = self.visible_start();
-        for scope in self.scopes[start..].iter_mut().rev() {
-            if let Some(var) = scope.get_mut(name) {
-                return Some(var.share());
+        let bit = name_bit(name);
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(index) = scope.index_with(name, bit) {
+                return Some(scope.variables[index].1.share());
             }
             if let Some(var) = scope.captured.as_ref().and_then(|captured| captured.get(name)) {
                 return Some(var.cell());
             }
+            if scope.boundary { break; }
         }
         None
     }
@@ -227,17 +302,24 @@ impl SymbolTable {
     /// Will return an error if the var exists but is const.
     pub fn set(&mut self, name: impl AsRef<str>, var: &Variable, graph: &mut Graph, context: Option<NodeRef>) -> Result<bool, Error> {
         let name = name.as_ref();
-        let start = self.visible_start();
-        for index in (start..self.scopes.len()).rev() {
-            if self.scopes[index].set(name, var, graph, context.clone())? {
+        self.set_by(name, name_bit(name), var, graph, context)
+    }
+
+    #[inline]
+    /// `set`, given the name's bit (see name_bit).
+    pub(crate) fn set_by(&mut self, name: &str, bit: u64, var: &Variable, graph: &mut Graph, context: Option<NodeRef>) -> Result<bool, Error> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(index) = scope.index_with(name, bit) {
+                scope.variables[index].1.set(var, graph, context)?;
                 return Ok(true);
             }
             // a variable an arrow captured (before the caller's): written in place, so the variable it came from
             // sees it too
-            if let Some(captured) = self.scopes[index].captured.as_ref().and_then(|captured| captured.get(name)) {
+            if let Some(captured) = scope.captured.as_ref().and_then(|captured| captured.get(name)) {
                 captured.set_shared(var, graph, context)?;
                 return Ok(true);
             }
+            if scope.boundary { break; }
         }
         Ok(false)
     }
@@ -277,6 +359,34 @@ pub struct Scope {
     /// An arrow function call's scope: the variables the arrow captured where it was evaluated.
     #[serde(skip)]
     pub captured: Option<Arc<FxHashMap<String, Variable>>>,
+
+    /// A bit for each name this scope has had a variable by (see name_bit): a lookup skips a scope without the
+    /// name's bit (it has no variable by that name). Only ever gains bits, so it never misses one; a scope read
+    /// from a document starts with every bit.
+    #[serde(skip, default = "every_name")]
+    names: u64,
+}
+
+fn every_name() -> u64 { u64::MAX }
+
+#[inline(always)]
+/// A name's bit in Scope::names: from its length and three of its bytes (names that differ can share one; the
+/// list is still searched by name).
+pub(crate) fn name_bit(name: &str) -> u64 {
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    if len == 0 { return 1; }
+    let hash = (len as u32).wrapping_mul(0x9E37_79B9)
+        ^ (bytes[0] as u32).wrapping_mul(0x85EB_CA6B)
+        ^ (bytes[len - 1] as u32).wrapping_mul(0xC2B2_AE35)
+        ^ (bytes[len / 2] as u32).wrapping_mul(0x27D4_EB2F);
+    1u64 << ((hash ^ (hash >> 15) ^ (hash >> 27)) & 63)
+}
+
+#[inline(always)]
+/// The same name (a shared name is the same text: compare its address before its bytes).
+fn same_name(held: &ArcStr, name: &str) -> bool {
+    held.len() == name.len() && (held.as_ptr() == name.as_ptr() || held.as_bytes() == name.as_bytes())
 }
 impl Scope {
     /// Values of this scope's `using` variables that hold something droppable, last declared first.
@@ -304,7 +414,14 @@ impl Scope {
     #[inline(always)]
     /// Where a variable with this name is in this scope.
     fn index(&self, name: &str) -> Option<usize> {
-        self.variables.iter().rposition(|(held, _)| held.as_str() == name)
+        self.index_with(name, name_bit(name))
+    }
+
+    #[inline(always)]
+    /// Where a variable with this name is in this scope, given the name's bit (see Scope::names).
+    fn index_with(&self, name: &str, bit: u64) -> Option<usize> {
+        if self.names & bit == 0 { return None; }
+        self.variables.iter().rposition(|(held, _)| same_name(held, name))
     }
     
     #[inline(always)]
@@ -312,6 +429,7 @@ impl Scope {
     pub fn insert(&mut self, name: impl Into<ArcStr>, var: Variable) {
         let name = name.into();
         let var = var.settled();
+        self.names |= name_bit(&name);
         match self.index(&name) {
             Some(index) => self.variables[index].1 = var,
             None => self.variables.push((name, var)),

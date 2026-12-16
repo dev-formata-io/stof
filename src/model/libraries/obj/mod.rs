@@ -19,7 +19,6 @@ use std::{ops::Deref, sync::Arc};
 use arcstr::{literal, ArcStr};
 use imbl::{vector, OrdMap, Vector};
 use lazy_static::lazy_static;
-use nanoid::nanoid;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use crate::{model::{Field, Func, Graph, PROTOTYPE_DATA_NAME, PROTOTYPE_TYPE_ATTR, Prototype, SId, obj::{ops::{obj_any, obj_at, obj_attributes, obj_set_attribute, obj_remove_attribute, obj_children, obj_contains, obj_create_type, obj_diff, obj_dist, obj_dump_graph, obj_empty, obj_exists, obj_fields, obj_from_id, obj_from_map, obj_funcs, obj_get, obj_id, obj_insert, obj_instance_of_proto, obj_is_parent, obj_is_root, obj_len, obj_move, obj_move_field, obj_name, obj_parent, obj_path, obj_proto, obj_remove, obj_remove_proto, obj_root, obj_run, obj_schemafy, obj_set, obj_set_proto, obj_unset, obj_to_map, obj_upcast}, validate::validation}, stof_std::{COPY, StdIns}}, runtime::{Error, Num, Type, Val, ValRef, Variable, instruction::{Instruction, Instructions}, instructions::{Base, ConsumeStack, DUPLICATE, EQUAL, POP_SELF, POP_STACK, PUSH_SELF, TRUTHY, ifs::IfIns}, proc::ProcEnv}};
@@ -326,7 +325,7 @@ impl Instruction for ObjIns {
                             match typename_var.read().deref() {
                                 Val::Str(typename) => {
                                     // If this object is deleted, the type will be too
-                                    if !graph.seals.nodes.is_empty() && !graph.may_change_node(&obj) { return Ok(None); }
+                                    if graph.guarding() && !graph.may_change_node(&obj) { return Ok(None); }
                                     graph.insert_type(typename.as_str(), &obj);
                                     if let Some(node) = obj.node_mut(graph) {
                                         node.insert_attribute(PROTOTYPE_TYPE_ATTR.to_string(), Val::Str(typename.clone()));
@@ -654,7 +653,7 @@ impl Instruction for ObjIns {
                         if !field.can_set() { return Err(Error::FieldReadOnlySet); }
                         let mut fvar = field.value.clone();
                         // a seal may refuse this change: check first (a list or map value is set in place)
-                        if !graph.seals.nodes.is_empty() && !graph.may_change(&dref) { return Ok(None); }
+                        if graph.guarding() && !graph.may_change(&dref) { return Ok(None); }
                         fvar.set(&value_var, graph, Some(obj.clone()))?;
                         if let Some(field) = graph.get_mut_stof_data::<Field>(&dref) {
                             field.value = fvar;
@@ -732,10 +731,12 @@ impl Instruction for ObjIns {
                                                                 // rename only
                                                                 moved = graph.rename_data(&source_field_ref, new_field_name);
                                                                 if let Some(obj) = field.value.try_obj().filter(|_| moved) {
-                                                                    if graph.seals.nodes.is_empty() || graph.may_move_node(&obj) {
+                                                                    if !graph.guarding() || graph.may_move_node(&obj) {
                                                                         if let Some(node) = obj.node_mut(graph) {
                                                                             node.name = new_field_name.into();
                                                                         }
+                                                                        // a child's name is what its parent finds
+                                                                        if let Some(parent) = obj.node_parent(graph) { parent.node_mut(graph); }
                                                                     }
                                                                 }
                                                             }
@@ -1067,7 +1068,7 @@ impl Instruction for ObjIns {
                                             instructions.append(&validation_instructions[0]);
                                             instructions.push(TRUTHY.clone());
                                         } else {
-                                            let end_tag: ArcStr = nanoid!(12).into();
+                                            let end_tag: ArcStr = crate::model::random_string(12).into();
                                             instructions.append(&validation_instructions[0]);
                                             instructions.push(TRUTHY.clone());
                                             for ins in validation_instructions.iter().skip(1) {
@@ -1218,7 +1219,7 @@ impl Instruction for ObjIns {
                 if let Some(var) = env.stack.pop() {
                     match var.read().deref() {
                         Val::Map(map) => {
-                            let obj = graph.insert_node(&nanoid!(10), Some(env.self_ptr()), false);
+                            let obj = graph.insert_node(&crate::model::random_string(10), Some(env.self_ptr()), false);
                             for (k, v) in map {
                                 match k.read().deref() {
                                     Val::Str(name) => {

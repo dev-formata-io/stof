@@ -17,7 +17,6 @@
 use std::{collections::HashSet, fs::{self, File}, io::{self, Read, Seek, Write}, path::{Path, PathBuf}, sync::Arc};
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
-use nanoid::nanoid;
 use regex::Regex;
 use walkdir::{DirEntry, WalkDir};
 use crate::model::FS_LIB;
@@ -254,7 +253,7 @@ pub(crate) fn import_package(bytes: &[u8], context: &mut ParseContext) -> Result
     let entries = read_package(bytes, limit)?;
 
     // the package's files, as paths in a directory of their own that isn't on any disk
-    let dir = PathBuf::from("/").join(format!("__stof_pkg_{}", nanoid!(10, &nanoid::alphabet::SAFE[2..])));
+    let dir = PathBuf::from("/").join(format!("__stof_pkg_{}", crate::model::random_string(10).replace(['_', '-'], "x")));
     let mut files = FxHashMap::default();
     for (name, bytes) in entries {
         let mut path = dir.clone();
@@ -484,7 +483,7 @@ mod tests {
         let mut bytes = buf.into_inner();
         bytes[0] = b'X'; // the entry's local header signature (PK\x03\x04)
 
-        let dir = std::env::temp_dir().join(format!("stof_corrupt_pkg_{}", nanoid::nanoid!()));
+        let dir = std::env::temp_dir().join(format!("stof_corrupt_pkg_{}", crate::model::random_string(21)));
         let file = dir.with_extension("pkg");
         std::fs::write(&file, &bytes).unwrap();
         StofPackageFormat::unzip_file(file.to_str().unwrap(), dir.to_str().unwrap());

@@ -127,6 +127,10 @@ pub fn parse_function<'a>(input: &'a str, context: &mut ParseContext) -> IResult
         // to go) when the host removes it
         return Err(nom::Err::Failure(StofParseError::from(format!("untrusted source can't have #[dropped] functions (they'd run when the host removes it): fn {name}"))));
     }
+    if context.profile.untrusted && func.attributes.contains_key("main") {
+        // a #[main] function runs when the host runs the document (it finds them by scanning it)
+        return Err(nom::Err::Failure(StofParseError::from(format!("untrusted source can't have #[main] functions (they'd run when the host runs the document): fn {name}"))));
+    }
 
     // Instert the new function in the current parse context
     //println!("({name}){{{func:?}}}");
@@ -139,6 +143,8 @@ pub fn parse_function<'a>(input: &'a str, context: &mut ParseContext) -> IResult
         let why = context.graph.take_seal_violation().map(|why| format!("sealed: {why}")).unwrap_or_else(|| "the object it belongs to no longer exists".into());
         return Err(nom::Err::Failure(StofParseError::from(format!("could not create fn {name}: {why}"))));
     };
+    // untrusted source runs confined to nothing, unseen by document scans, until it's sealed (see Graph::hold_untrusted)
+    if context.profile.untrusted { context.graph.hold_untrusted(&func_ref, &self_ptr); }
 
     // Record the definition (editor tooling only)
     if context.info.is_some() {

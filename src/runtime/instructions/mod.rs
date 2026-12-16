@@ -42,6 +42,9 @@ pub mod nullcheck;
 pub mod assign;
 pub mod destructure;
 pub mod step;
+pub mod forin;
+pub(crate) mod path;
+pub(crate) mod fused;
 
 
 // static instructions for efficiency
@@ -52,6 +55,11 @@ pub const CALL_RETURN_TAG: ArcStr = literal!("#return");
 lazy_static! {
     /// The end of a call (see Base::ExitCall); its own block, as the one below is at the macro's recursion limit.
     pub static ref EXIT_CALL: Arc<dyn Instruction> = Arc::new(Base::ExitCall);
+    pub static ref FINISH_SELF: Arc<dyn Instruction> = Arc::new(Base::FinishSelf);
+}
+lazy_static! {
+    /// The attributes of a constructor function (Func::functions filter), made once.
+    pub(crate) static ref CONSTRUCTOR_ATTRS: Option<FxHashSet<String>> = Some(FxHashSet::from_iter(["constructor".to_string()]));
 }
 lazy_static! {
     pub static ref SUSPEND: Arc<dyn Instruction> = Arc::new(Base::CtrlSuspend);
@@ -400,6 +408,9 @@ impl Base {
 
 #[typetag::serde(name = "Base")]
 impl Instruction for Base {
+    #[inline]
+    fn kind(&self) -> crate::runtime::instruction::InsKind<'_> { crate::runtime::instruction::InsKind::Base(self) }
+
     /// Base instructions do not replace themselves and are used by other higher-order instructions.
     /// Know what you are doing if using these.
     fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
@@ -493,7 +504,7 @@ impl Instruction for Base {
             Self::PushCall => {
                 if let Some(var) = env.stack.pop() {
                     if let Some(func) = var.try_func().map(|func| func.dref) {
-                        if env.confines.is_empty() && graph.seals.confines.is_empty() {
+                        if env.confines.is_empty() && !graph.confining() {
                             env.call_stack.push(func);
                         } else {
                             // calls in and out of confined sealed parts (see model::seal::Confine)
@@ -513,7 +524,7 @@ impl Instruction for Base {
                 if !env.confines.is_empty() || !env.suspended.is_empty() { env.leave_confined(graph); }
             },
             Self::EnterCall(func) => {
-                if env.confines.is_empty() && graph.seals.confines.is_empty() {
+                if env.confines.is_empty() && !graph.confining() {
                     env.call_stack.push(func.clone());
                 } else {
                     // calls in and out of confined sealed parts (see model::seal::Confine)
@@ -725,7 +736,7 @@ impl Instruction for Base {
                     var.mutable = true;
                     // a declared type, else none: `let x = self.price` doesn't take the field's type
                     var.vtype = if vtype.empty() { None } else { Some(vtype.clone()) };
-                    env.table.insert(name, var);
+                    env.table.declare_new(name.clone(), var); // none by this name in the scope (see can_declare)
                 } else {
                     return Err(Error::StackError);
                 }
@@ -736,7 +747,7 @@ impl Instruction for Base {
                 if let Some(mut var) = env.stack.pop() {
                     var.mutable = false;
                     var.vtype = if vtype.empty() { None } else { Some(vtype.clone()) };
-                    env.table.insert(name, var);
+                    env.table.declare_new(name.clone(), var); // none by this name in the scope (see can_declare)
                 } else {
                     return Err(Error::StackError);
                 }
@@ -923,16 +934,16 @@ impl Instruction for Base {
                 }
             },
             Self::NewObjConstructors => {
-                if let Some(var) = env.stack.pop() {
-                    let mut instructions = Instructions::default();
-                    if let Some(obj) = var.try_obj() {
-                        let mut attrs = FxHashSet::default();
-                        attrs.insert("constructor".to_string());
-                        let attrs = Some(attrs);
+                if let Some(var) = env.stack.last() {
+                    // constructors are only on prototypes: an object without one (Ex. new {}) has none to run
+                    let Some(obj) = var.try_obj() else { return Ok(None); };
+                    if Prototype::prototype_node(graph, &obj).is_none() { return Ok(None); }
 
+                    let mut instructions = Instructions::default();
+                    {
                         let mut constructors = Vec::new();
                         for obj in Prototype::prototype_nodes(&graph, &obj, true).into_iter().rev() {
-                            let funcs = Func::functions(&graph, &obj, &attrs, false);
+                            let funcs = Func::functions(&graph, &obj, &CONSTRUCTOR_ATTRS, false);
                             for func in funcs {
                                 constructors.push(func);
                             }
@@ -950,7 +961,8 @@ impl Instruction for Base {
                             }));
                         }
                     }
-                    env.stack.push(var); // put it back
+                    // the object stays on the stack
+                    if instructions.instructions.is_empty() { return Ok(None); }
                     return Ok(Some(instructions));
                 }
             },
@@ -970,23 +982,7 @@ impl Instruction for Base {
                     if name.starts_with("self.") || name.starts_with("super.") {
                         let self_ptr = env.self_ptr();
                         if let Some(field_ref) = Field::field_from_path(graph, &name, Some(self_ptr.clone())) {
-                            let mut fvar = None;
-                            if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
-                                if !field.can_set() { return Err(Error::FieldReadOnlySet); }
-                                fvar = Some(field.value.clone());
-                            }
-                            if let Some(mut fvar) = fvar {
-                                // a seal may refuse this change: check first (a list or map value is set in place)
-                                if !graph.seals.nodes.is_empty() && !graph.may_change(&field_ref) { return Ok(None); }
-                                fvar.set(&var, graph, Some(env.self_ptr()))?;
-
-                                if let Some(field) = graph.get_mut_stof_data::<Field>(&field_ref) {
-                                    field.value = fvar;
-                                }
-                            }
-                            if let Some(field) = field_ref.data_mut(graph) {
-                                field.invalidate_value();
-                            }
+                            set_found_field(graph, &field_ref, &var, Some(self_ptr))?;
                             return Ok(None);
                         } else {
                             let mut path = SPath::from(name);
@@ -1051,12 +1047,13 @@ impl Instruction for Base {
                                 return Err(Error::AssignExistingRoot);
                             }
 
-                            if !graph.seals.nodes.is_empty() && !graph.may_move_node(&nref) { return Ok(None); }
+                            if graph.guarding() && !graph.may_move_node(&nref) { return Ok(None); }
                             if !graph.confined.is_empty() && !graph.may_add_root() { return Ok(None); }
                             if let Some(node) = nref.node_mut(graph) {
                                 node.name = name.into();
                             }
                             graph.roots.insert(nref);
+                            crate::model::shape::shape_changed(); // a new root name
                             return Ok(None);
                         }
                         return Err(Error::AssignRootNonObj);
@@ -1485,24 +1482,7 @@ pub(crate) fn unique_tag() -> arcstr::ArcStr {
 /// Sets an existing field (if it can be set), otherwise creates it (and any missing objects on the path).
 pub(crate) fn assign_path(graph: &mut Graph, mut path: SPath, context: Option<crate::model::NodeRef>, mut var: Variable) -> Result<(), Error> {
     if let Some(field_ref) = Field::field_from_path(graph, &path.join("."), context.clone()) {
-        let mut fvar = None;
-        if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
-            if !field.can_set() { return Err(Error::FieldReadOnlySet); }
-            fvar = Some(field.value.clone());
-        }
-        if let Some(mut fvar) = fvar {
-            // a seal may refuse this change: check first (a list or map value is set in place)
-            if !graph.seals.nodes.is_empty() && !graph.may_change(&field_ref) { return Ok(()); }
-            fvar.set(&var, graph, context.clone())?;
-
-            if let Some(field) = graph.get_mut_stof_data::<Field>(&field_ref) {
-                field.value = fvar;
-            }
-        }
-        if let Some(field) = field_ref.data_mut(graph) {
-            field.invalidate_value();
-        }
-        return Ok(());
+        return set_found_field(graph, &field_ref, &var, context);
     }
 
     let Some(field_name) = path.path.pop() else { return Err(Error::AssignSelf) };
@@ -1531,13 +1511,36 @@ pub(crate) fn assign_path(graph: &mut Graph, mut path: SPath, context: Option<cr
 
 /// A binary op on the left value (taken from the stack) and a right value, exactly as Binary does with both on the
 /// stack: arithmetic changes the left value and leaves it, a comparison leaves a new value.
-fn binary_val(op: &Op, lhs: Variable, rhs: Val, graph: &mut Graph) -> Result<Variable, Error> {
+pub(crate) fn binary_val(op: &Op, lhs: Variable, rhs: Val, graph: &mut Graph) -> Result<Variable, Error> {
     let lhs = if op.changes_left() { lhs.unshared() } else { lhs }; // never change a value held elsewhere
     binary_in_place(op, lhs, rhs, graph)
 }
 
 /// A binary op that changes the left value as it is (shared or not) when it's arithmetic.
-fn binary_in_place(op: &Op, mut lhs: Variable, rhs: Val, graph: &mut Graph) -> Result<Variable, Error> {
+pub(crate) fn binary_in_place(op: &Op, mut lhs: Variable, rhs: Val, graph: &mut Graph) -> Result<Variable, Error> {
+    // two numbers (most ops): what the general paths below do for numbers (Val::add, Val::lt, ...), without them
+    if let Val::Num(rnum) = &rhs {
+        match op {
+            Op::Add | Op::Sub | Op::Mul => {
+                if let Some(num) = lhs.own_num_mut() {
+                    *num = match op {
+                        Op::Add => num.add(rnum),
+                        Op::Sub => num.sub(rnum),
+                        _ => num.mul(rnum),
+                    };
+                    return Ok(lhs);
+                }
+            },
+            Op::Less | Op::Greater => {
+                let res = match &*lhs.read() {
+                    Val::Num(num) => Some(if matches!(op, Op::Less) { num.lt(rnum) } else { num.gt(rnum) }),
+                    _ => None,
+                };
+                if let Some(res) = res { return Ok(Variable::val(Val::Bool(res))); }
+            },
+            _ => {},
+        }
+    }
     match op {
         Op::Add => { lhs.add_val(rhs, graph)?; Ok(lhs) },
         Op::Sub => { lhs.sub_val(rhs, graph)?; Ok(lhs) },
@@ -1562,22 +1565,72 @@ fn binary_in_place(op: &Op, mut lhs: Variable, rhs: Val, graph: &mut Graph) -> R
 /// What a path finds from an object (or from the document's roots, with no start): a field's value (null for a
 /// private field outside its object), an object, or a function; null when it finds nothing.
 fn load_path(env: &ProcEnv, graph: &mut Graph, name: &str, start: Option<NodeRef>, by_ref: bool) -> Variable {
-    if let Some(field_ref) = Field::field_from_path(graph, name, start.clone()) {
-        if let Some(field) = graph.get_stof_data::<Field>(&field_ref) {
-            if field.is_private() {
-                let self_ptr = env.self_ptr();
-                let field_nodes = field_ref.data_nodes(&graph);
-                if !field_nodes.contains(&self_ptr) {
-                    return Variable::val(Val::Null);
-                }
-            }
-            if by_ref { return graph.field_ref(&field_ref).unwrap_or_else(|| Variable::val(Val::Null)); }
-            return graph.field_var(&field_ref, &field.value, by_ref);
-        }
-    } else if let Some(node) = SPath::node(&graph, name, start.clone()) {
-        return Variable::val(Val::Obj(node));
-    } else if let Some(func) = Func::func_from_path(graph, name, start) {
-        return Variable::val(Val::Fn(func.into()));
+    match find_path(graph, name, start) {
+        Some(found) => load_found(env, graph, &found, by_ref),
+        None => Variable::val(Val::Null),
     }
-    Variable::val(Val::Null)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+/// What a path names (see `find_path`).
+pub(crate) enum PathFound {
+    Field(DataRef),
+    Node(NodeRef),
+    Func(DataRef),
+}
+
+/// What a path from `start` names: a field first, then an object, then a function (what a load finds).
+pub(crate) fn find_path(graph: &mut Graph, name: &str, start: Option<NodeRef>) -> Option<PathFound> {
+    if let Some(field_ref) = Field::field_from_path(graph, name, start.clone()) {
+        Some(PathFound::Field(field_ref))
+    } else if let Some(node) = SPath::node(&graph, name, start.clone()) {
+        Some(PathFound::Node(node))
+    } else if let Some(func) = Func::func_from_path(graph, name, start) {
+        Some(PathFound::Func(func))
+    } else {
+        None
+    }
+}
+
+/// The value a load gives for what a path found (see `find_path`): a private field only from its own object.
+pub(crate) fn load_found(env: &ProcEnv, graph: &mut Graph, found: &PathFound, by_ref: bool) -> Variable {
+    match found {
+        PathFound::Field(field_ref) => {
+            if let Some(field) = graph.get_stof_data::<Field>(field_ref) {
+                if field.is_private() {
+                    let self_ptr = env.self_ptr();
+                    let field_nodes = field_ref.data_nodes(&graph);
+                    if !field_nodes.contains(&self_ptr) {
+                        return Variable::val(Val::Null);
+                    }
+                }
+                if by_ref { return graph.field_ref(field_ref).unwrap_or_else(|| Variable::val(Val::Null)); }
+                return graph.field_var(field_ref, &field.value, by_ref);
+            }
+            Variable::val(Val::Null)
+        },
+        PathFound::Node(node) => Variable::val(Val::Obj(node.clone())),
+        PathFound::Func(func) => Variable::val(Val::Fn(func.clone().into())),
+    }
+}
+
+/// Set a field a path found to a value (`self.x = v`, `obj.x = v`): what a field can be set to, unless it's
+/// read-only or a seal refuses the change. `context` is what the value is cast from (see Variable::set).
+pub(crate) fn set_found_field(graph: &mut Graph, field_ref: &DataRef, var: &Variable, context: Option<NodeRef>) -> Result<(), Error> {
+    let mut fvar = None;
+    if let Some(field) = graph.get_stof_data::<Field>(field_ref) {
+        if !field.can_set() { return Err(Error::FieldReadOnlySet); }
+        fvar = Some(field.value.clone());
+    }
+    if let Some(mut fvar) = fvar {
+        // a seal may refuse this change: check first (a list or map value is set in place)
+        if graph.guarding() && !graph.may_change(field_ref) { return Ok(()); }
+        fvar.set(var, graph, context)?;
+
+        if let Some(field) = graph.field_mut_quiet(field_ref) {
+            field.value = fvar;
+        }
+    }
+    graph.invalidate_field_value(field_ref);
+    Ok(())
 }

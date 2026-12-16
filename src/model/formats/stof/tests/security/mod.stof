@@ -33,3 +33,6 @@ import './gates' as self.Gates;
 
 #[test]
 import './escapes' as self.Escapes;
+
+#[test]
+import './seal_edges' as self.SealEdges;

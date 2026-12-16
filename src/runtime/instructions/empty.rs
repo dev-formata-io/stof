@@ -17,7 +17,7 @@
 use std::sync::Arc;
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
-use crate::{model::Graph, runtime::{instruction::{Instruction, Instructions}, instructions::{block::Block, call::FuncCall, Base}, proc::ProcEnv, Error}};
+use crate::{model::Graph, runtime::{instruction::{Instruction, Instructions}, instructions::{block::Block, call::{CallStep, FuncCall}, Base}, proc::ProcEnv, Error}};
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,8 +27,50 @@ use crate::{model::Graph, runtime::{instruction::{Instruction, Instructions}, in
 pub struct EmptyIns {
     pub ins: Arc<dyn Instruction>,
 }
+impl EmptyIns {
+    /// Run this: what `exec` does, with a call (Ex. a statement `self.log(x);`) that runs a shared list (see
+    /// `FuncCall::step`) handing that list back with the stack reset after it as one more (the process runs both as
+    /// frames, the reset under the call's), so nothing is made for the call.
+    pub fn step(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<CallStep, Error> {
+        if let Some(call) = self.ins.as_dyn_any().downcast_ref::<FuncCall>() {
+            let size = env.stack.len();
+            return Ok(match call.step(env, graph)? {
+                CallStep::Shared(code) => {
+                    let reset = match POP_UNTIL_LIST.get(size) {
+                        Some(list) => list.clone(),
+                        None => Arc::new(vec![Arc::new(Base::PopUntilStackCount(size)) as Arc<dyn Instruction>]),
+                    };
+                    CallStep::Then(code, reset)
+                },
+                CallStep::Then(code, after) => {
+                    let mut instructions = Instructions::default();
+                    instructions.push(Arc::new(Base::Run(code)));
+                    instructions.push(Arc::new(Base::Run(after)));
+                    instructions.push(Arc::new(Base::PopUntilStackCount(size)));
+                    CallStep::Expand(Some(instructions))
+                },
+                // a call that ran in place (nothing left to run): the reset now, as it would run next
+                CallStep::Expand(None) => {
+                    while env.stack.len() > size { env.stack.pop(); }
+                    CallStep::Expand(None)
+                },
+                CallStep::Expand(res) => {
+                    // the call's instructions, then the reset (as exec has them, with the call in place of itself)
+                    let mut instructions = res.unwrap_or_default();
+                    instructions.push(Arc::new(Base::PopUntilStackCount(size)));
+                    CallStep::Expand(Some(instructions))
+                },
+            });
+        }
+        self.exec(env, graph).map(CallStep::Expand)
+    }
+}
+
 #[typetag::serde(name = "EmptyIns")]
 impl Instruction for EmptyIns {
+    #[inline]
+    fn kind(&self) -> crate::runtime::instruction::InsKind<'_> { crate::runtime::instruction::InsKind::Empty(self) }
+
     fn exec(&self, env: &mut ProcEnv, _graph: &mut Graph) -> Result<Option<Instructions>, Error> {
         let mut instructions = Instructions::default();
         let size = env.stack.len();
@@ -47,6 +89,9 @@ pub struct ValueIns {
 }
 #[typetag::serde(name = "ValueIns")]
 impl Instruction for ValueIns {
+    #[inline]
+    fn kind(&self) -> crate::runtime::instruction::InsKind<'_> { crate::runtime::instruction::InsKind::Value(self) }
+
     fn exec(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<Option<Instructions>, Error> {
         let size = env.stack.len();
         let ensure = match ENSURE_VALUE.get(size) {
@@ -74,8 +119,63 @@ impl Instruction for ValueIns {
     }
 }
 
+impl ValueIns {
+    /// Run this: what `exec` does, with a call that runs a shared list (see `FuncCall::step`) handing that list back
+    /// with the check after it as one more (the process runs both as frames, the check's under the call's), so
+    /// nothing is made for the call.
+    pub fn step(&self, env: &mut ProcEnv, graph: &mut Graph) -> Result<CallStep, Error> {
+        if let Some(call) = self.ins.as_dyn_any().downcast_ref::<FuncCall>() {
+            let size = env.stack.len();
+            return Ok(match call.step(env, graph)? {
+                CallStep::Shared(code) => {
+                    let ensure = match ENSURE_VALUE_LIST.get(size) {
+                        Some(list) => list.clone(),
+                        None => Arc::new(vec![Arc::new(Base::EnsureValue(size)) as Arc<dyn Instruction>]),
+                    };
+                    CallStep::Then(code, ensure)
+                },
+                CallStep::Then(code, after) => {
+                    // (a call never hands back this, see FuncCall::step): its lists, then the check, as instructions
+                    let mut instructions = Instructions::default();
+                    instructions.push(Arc::new(Base::Run(code)));
+                    instructions.push(Arc::new(Base::Run(after)));
+                    instructions.push(ensure_value(size));
+                    CallStep::Expand(Some(instructions))
+                },
+                CallStep::Expand(res) => CallStep::Expand(Self::ensured(res, size, env)),
+            });
+        }
+        self.exec(env, graph).map(CallStep::Expand)
+    }
+
+    /// A call's instructions, then the check that it left a value (see `exec`).
+    fn ensured(res: Option<Instructions>, size: usize, env: &mut ProcEnv) -> Option<Instructions> {
+        match res {
+            Some(mut expansion) => {
+                expansion.push(ensure_value(size));
+                Some(expansion)
+            },
+            None => {
+                if env.stack.len() == size { env.stack.push(crate::runtime::Variable::val(crate::runtime::Val::Null)); }
+                None
+            },
+        }
+    }
+}
+
+/// The check that a value was left over this stack size (shared for the usual sizes).
+fn ensure_value(size: usize) -> Arc<dyn Instruction> {
+    match ENSURE_VALUE.get(size) {
+        Some(ins) => ins.clone(),
+        None => Arc::new(Base::EnsureValue(size)) as Arc<dyn Instruction>,
+    }
+}
+
 lazy_static! {
     static ref ENSURE_VALUE: Vec<Arc<dyn Instruction>> = (0..64).map(|size| Arc::new(Base::EnsureValue(size)) as Arc<dyn Instruction>).collect();
+    /// The same, each as a list a frame runs.
+    static ref POP_UNTIL_LIST: Vec<Arc<Vec<Arc<dyn Instruction>>>> = (0..64).map(|size| Arc::new(vec![Arc::new(Base::PopUntilStackCount(size)) as Arc<dyn Instruction>])).collect();
+    static ref ENSURE_VALUE_LIST: Vec<Arc<Vec<Arc<dyn Instruction>>>> = ENSURE_VALUE.iter().map(|ins| Arc::new(vec![ins.clone()])).collect();
 }
 
 /// The value of an expression that might leave nothing on the stack: a call (the function may return nothing)

@@ -348,6 +348,14 @@ impl Type {
             },
             Self::Obj(name_or_id) => {
                 if !name_or_id.node_exists(graph) { // not a node ref, so must be a name
+                    if !name_or_id.as_ref().contains('.') {
+                        // a plain type name (the most common): the nearest type by that name (to the context, or
+                        // the main root without one)
+                        if let Some(proto_id) = graph.find_type(name_or_id.as_ref(), context) {
+                            *name_or_id = proto_id;
+                        }
+                        return;
+                    }
                     let mut path = name_or_id.as_ref().to_string();
                     if path.contains('.') {
                         let mut split = path.split('.').collect::<Vec<_>>();
