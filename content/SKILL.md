@@ -761,7 +761,7 @@ on. Until it's sealed, its functions run confined to nothing (their own object, 
 and document scans (`funcs()`, a host running functions by attribute) skip them, so code that runs between the parse
 and the seal (Ex. another process sending an event) can't find or use them; its seal then decides what it reaches.
 Parse into a fresh object (drop it if the parse fails), then seal it confined before calling it. A copy of a sealed
-part (`copy`) is sealed and confined the same way.
+part (`copy`) is sealed and confined the same way (a copy with no functions in it is plain data, and isn't).
 
 A typical plugin, end to end:
 ```typescript

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.14.7
+
+A patch for 0.14.6's sealed copies: the objects a sealed type gives each new instance belong to the instance again, so
+what's put in them can be removed (Limitr's customers, under its sealed engine types). Copies with code are still
+sealed.
+
+### Fixes
+
+- **What a sealed type gives each new instance is the instance's own again:** 0.14.6 sealed every copy of a sealed
+  part, including the empty objects a sealed type's fields start with (Ex. `obj! items: {}`), so nothing put in them
+  could be removed again (Limitr's customers, under a policy cast to its sealed engine type). A copy with no functions
+  is data with no code to confine, so it isn't sealed; a copy with functions in it still is.
+
 ## 0.14.6
 
 Stof runs about 1.5x to 2.2x faster than 0.14.5 with no change in what code does (calls, field paths, and casts keep

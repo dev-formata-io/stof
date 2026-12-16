@@ -440,7 +440,7 @@ export interface StofProcOptions {
  * Stof document.
  */
 export class StofDoc {
-    static readonly VERSION = '0.14.6';
+    static readonly VERSION = '0.14.7';
     private static initialized?: Promise<unknown>;
     /** The engine's WebAssembly memory, once initialized (crashedError looks at how full it is). */
     private static memory?: WebAssembly.Memory;

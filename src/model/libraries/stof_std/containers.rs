@@ -97,7 +97,7 @@ pub fn std_copy() -> LibFunc {
         name: "copy".into(),
         is_async: false,
         docs: r#"# Std::copy(val: unknown) -> unknown
-Deep copy the given value. If this value is an object (or contains one), recursively deep copy the object (all fields, funcs, & data). A copy of a sealed object is sealed the same way (see `seal`): its code runs confined as the original's did, as a removable part of its own.
+Deep copy the given value. If this value is an object (or contains one), recursively deep copy the object (all fields, funcs, & data). A copy of a sealed object is sealed the same way (see `seal`): its code runs confined as the original's did, as a removable part of its own. One with no functions in it is plain data, and isn't sealed (Ex. the `{}` a sealed type gives each new instance).
 ```rust
 const a = {1, 2, 3};
 const b = copy(a);

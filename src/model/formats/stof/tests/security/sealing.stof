@@ -354,6 +354,33 @@ fn removable_containers() {
 }
 
 
+/// A sealed type that gives each new instance objects of its own: one to fill, and one with code.
+#[type]
+SealKeeper: {
+    obj! items: {};
+    obj! tools: { fn v() -> int { 1 } };
+}
+keepers: {}
+
+#[test]
+/// The objects a sealed type gives each new instance are the instance's own: what goes in them can be removed again,
+/// and so can the instance (Ex. Limitr's policy and its `customers`). One with code in it is sealed like the type,
+/// so its code stays confined.
+fn sealed_type_instances() {
+    seal(<SealKeeper>);
+    const one = new SealKeeper {} on self.keepers;
+    self.keepers.one = one;
+    one.items.a = new { n: 1 } on one.items;
+    assert_null(sealed(one.items));
+    drop(one.items.a);
+    assert_null(one.items.a);
+    assert_not_null(sealed(one.tools), 'a copy with code is sealed');
+    assert_eq(one.tools.v(), 1);
+    drop(self.keepers.one);
+    assert_null(self.keepers.one);
+}
+
+
 #[test]
 /// Objects in a list are digested by what they hold (their names are random), so the same data has the same digest.
 fn digests_of_objects_in_lists() {

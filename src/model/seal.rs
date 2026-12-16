@@ -56,7 +56,8 @@
 //! own object, no libraries, no network, no gates) and document scans skip them, from the parse until `seal` is
 //! called on an object holding them (see `Graph::hold_untrusted`). Other code running between the parse and the seal
 //! (Ex. another process sending an event) can't find or run them with the document's access. A copy of a sealed
-//! part (`copy`) is sealed the same way, as a part of its own (see `Graph::carry_seals`).
+//! part (`copy`) is sealed the same way, as a part of its own (see `Graph::carry_seals`); a copy with no functions in
+//! it is plain data, and isn't.
 //!
 //! Signatures (`sign`, `verify`, `generate_key`, `public_key`) are Ed25519 over a message's exact bytes, under a
 //! context that names what they're for (Ex. "orders/v1"), so one made for one purpose is never valid for another. A
@@ -656,9 +657,15 @@ impl Graph {
     /// own part's, or one around the original that the copy isn't in) confine the copy as a part of its own,
     /// removable so whoever copied it can drop it. Held functions (see `hold_untrusted`) stay held on the copy.
     /// Without this a copy of a sealed part would be a plain object: its code unconfined, found by document scans.
+    /// A copy with no functions in it is data with no code to confine, and stays the copier's own (Ex. the `{}` a
+    /// sealed type gives each new instance: sealed, nothing put in it could be removed again).
     pub(crate) fn carry_seals(&mut self, copied: &[(NodeRef, NodeRef)]) {
         if !self.confining() && self.seals.nodes.is_empty() { return; }
         let Some((top_from, top_to)) = copied.first().cloned() else { return };
+        let has_code = copied.iter().any(|(from, _)| from.node(self).is_some_and(|node| {
+            node.data.values().any(|dref| dref.data(self).is_some_and(|data| data.get::<Func>().is_some()))
+        }));
+        if !has_code { return; }
         crate::model::shape::shape_changed();
         // confinements around the copied object (not in what was copied): they go on the copy's top
         let around = top_from.node_parent(self).map(|parent| self.node_confines(&parent)).unwrap_or_default();

@@ -83,7 +83,7 @@ for (const func in callstack()) {
 
 
 # Std::copy(val: unknown) -> unknown
-Deep copy the given value. If this value is an object (or contains one), recursively deep copy the object (all fields, funcs, & data). A copy of a sealed object is sealed the same way (see `seal`): its code runs confined as the original's did, as a removable part of its own.
+Deep copy the given value. If this value is an object (or contains one), recursively deep copy the object (all fields, funcs, & data). A copy of a sealed object is sealed the same way (see `seal`): its code runs confined as the original's did, as a removable part of its own. One with no functions in it is plain data, and isn't sealed (Ex. the `{}` a sealed type gives each new instance).
 ```rust
 const a = {1, 2, 3};
 const b = copy(a);
@@ -461,7 +461,7 @@ Seal an object (Ex. `self.rules`, or a type: `<Engine>`) and everything under it
 - `time` (Ex. `500ms`): the part's code runs for at most this long each time it's entered (and everything it calls), on top of the call's own limit. It's wall-clock time from entering, waits included (Ex. an `Http.fetch`), like the call's own limit. Once it's past it, only code outside the part can catch the error (or any other), its gates can't be called, and its sleep wakes at the limit. And it runs only while it's called: a process its code spawns and doesn't await ends (with no value) when the call into the part returns.
 - `calls` (a list of functions outside the part, Ex. `[self.api.request]`): gates, the part's only way to anything else. Its code may call them, and they run unconfined, as themselves: an API you choose for it (Ex. one that signs a request for it, which it can't do itself). Hand them to it as values (a field in the part holding the function, set before sealing: `tool.api = new { sign: self.keys.sign } on tool`, made `on` the part so it's within its reach; or an argument), since a path to them finds nothing from inside. A gate runs with everything the document has, so it must check what it's given. A gate must be outside the part, and a call is a gate's only when every confinement it's called under lists it, so the part can't make one of its own. The functions themselves are kept, not their paths.
 
-Sealing again only adds to a seal: it never unfreezes fields, makes an object removable that wasn't, or lifts a confinement. Confined code can only seal what it may change. A copy of a sealed object (`copy`) is sealed the same way, as a removable part of its own. Functions from source parsed as `untrusted` run confined to nothing until a seal covers them: sealing them is what lets them reach anything.
+Sealing again only adds to a seal: it never unfreezes fields, makes an object removable that wasn't, or lifts a confinement. Confined code can only seal what it may change. A copy of a sealed object (`copy`) is sealed the same way, as a removable part of its own. One with no functions in it is plain data, and isn't sealed (Ex. the `{}` a sealed type gives each new instance). Functions from source parsed as `untrusted` run confined to nothing until a seal covers them: sealing them is what lets them reach anything.
 ```rust
 #[type] Engine: { fn price(units: int) -> int { units * 50 } }
 
