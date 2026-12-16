@@ -839,6 +839,28 @@ impl Graph {
             return None;
         }
 
+        // confined code: a path to an object it may reach (Ex. one it writes) goes through objects it can't
+        // (Ex. root), as reading it does; what's missing is made under the last object found, if it may reach it
+        if !self.confined.is_empty() {
+            let mut current = start.clone();
+            let mut found = 0;
+            for segment in &path.path {
+                match SPath::find_node(&self, (segment.clone(), true), current.clone()) {
+                    Some(node) => { current = Some(node); found += 1; },
+                    None => break,
+                }
+            }
+            if found > 0 && current.as_ref().is_some_and(|node| self.confined_reaches(node)) {
+                for segment in &path.path[found..] {
+                    current = Some(match &custom_insert {
+                        Some(custom) => custom(self, segment, current),
+                        None => self.insert_node(segment, current, fields),
+                    });
+                }
+                return current;
+            }
+        }
+
         let mut current = start;
         for segment in path.path {
             if let Some(node) = SPath::node(&self, (segment.clone(), true), current.clone()) {

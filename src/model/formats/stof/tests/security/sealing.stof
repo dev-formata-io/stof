@@ -188,6 +188,7 @@ writer: {
             Obj.remove(record, 'last');
             record.inner.n += 1;
         }
+        fn by_path() { root.Security.Sealing.writer.record.where = 'by path'; }
         fn retitle() { super.lookup.title = 'Mx.'; }
         fn key() -> unknown { super.super.secrets.key }
         fn steal() { super.super.secrets.key = 'stolen'; }
@@ -202,6 +203,8 @@ fn confined_writes() {
     assert_null(self.writer.record.first, 'removes fields from it');
     assert_null(self.writer.record.last);
     assert_eq(self.writer.record.inner.n, 2, 'and everything under it');
+    self.writer.tool.by_path();
+    assert_eq(self.writer.record.where, 'by path', 'by a path from root too');
     assert(self.refused(() => self.writer.tool.retitle()).contains('sealed'), 'what it only reads stays read-only');
     assert_eq(self.writer.lookup.title, 'Dr.');
     assert_null(self.writer.tool.key(), 'the rest is out of reach');

@@ -96,7 +96,7 @@ impl SPath {
         found.filter(|node| graph.confined_reaches(node))
     }
 
-    fn find_node(graph: &Graph, path: impl Into<Self>, start: Option<NodeRef>) -> Option<NodeRef> {
+    pub(crate) fn find_node(graph: &Graph, path: impl Into<Self>, start: Option<NodeRef>) -> Option<NodeRef> {
         let named_path: Self = path.into();
         if named_path.path.is_empty() {
             return start;
