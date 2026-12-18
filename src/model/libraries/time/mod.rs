@@ -140,12 +140,14 @@ pub fn start_of_period_for(ts: DateTime<Utc>, schedule: &str) -> Option<DateTime
     match parts[0] {
         "monthly" => {
             if parts.len() < 2 { return None; }
-            let dim = days_in_month(ts.year(), ts.month());
-            let target_day: u32 = if parts[1] == "last" {
-                dim
+            // Keep the requested day (31 for "last") and clamp it to each month's own length,
+            // so "monthly:last" and "monthly:29/30/31" land on the right day in the previous month too.
+            let requested_day: u32 = if parts[1] == "last" {
+                31
             } else {
-                parts[1].parse::<u32>().ok()?.min(dim).max(1)
+                parts[1].parse::<u32>().ok()?.max(1)
             };
+            let target_day = requested_day.min(days_in_month(ts.year(), ts.month()));
             // Period start: target_day of this month at midnight UTC
             let candidate = NaiveDate::from_ymd_opt(ts.year(), ts.month(), target_day)?
                 .and_hms_opt(0, 0, 0)?
@@ -154,7 +156,7 @@ pub fn start_of_period_for(ts: DateTime<Utc>, schedule: &str) -> Option<DateTime
             if ts < candidate {
                 let (prev_year, prev_month) = prev_month(ts.year(), ts.month());
                 let prev_dim = days_in_month(prev_year, prev_month);
-                let prev_day = target_day.min(prev_dim);
+                let prev_day = requested_day.min(prev_dim);
                 Some(NaiveDate::from_ymd_opt(prev_year, prev_month, prev_day)?
                     .and_hms_opt(0, 0, 0)?
                     .and_utc())

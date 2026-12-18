@@ -401,6 +401,122 @@ fn start_of_period_always_lte_now() {
     assert(Time.start_of_period(now, 'nth_weekday:1:tue') <= now);
 }
 
+#[test]
+fn start_of_period_monthly_last_short_month_after_long() {
+    // Feb 10 — Jan 31 came in between, period started 2027-01-31 (not Jan 28)
+    const period = Time.start_of_period(1802260800000ms, 'monthly:last');  // 2027-02-10 noon
+    assert_eq(period, 1801353600000ms);  // 2027-01-31 midnight
+}
+
+#[test]
+fn start_of_period_monthly_last_thirty_day_month() {
+    // all through April the period started 2027-03-31 (not Mar 30)
+    const period = Time.start_of_period(1807790400000ms, 'monthly:last');  // 2027-04-15 noon
+    assert_eq(period, 1806451200000ms);  // 2027-03-31 midnight
+}
+
+#[test]
+fn start_of_period_monthly_last_after_thirty_day_month() {
+    // May 10 — April has 30 days, period started 2027-04-30
+    const period = Time.start_of_period(1809950400000ms, 'monthly:last');  // 2027-05-10 noon
+    assert_eq(period, 1809043200000ms);  // 2027-04-30 midnight
+}
+
+#[test]
+fn start_of_period_monthly_last_on_the_day() {
+    // on Feb 28 itself the new period has started
+    const period = Time.start_of_period(1803816000000ms, 'monthly:last');  // 2027-02-28 noon
+    assert_eq(period, 1803772800000ms);  // 2027-02-28 midnight
+}
+
+#[test]
+fn start_of_period_monthly_last_leap_year() {
+    // leap year — period started 2028-02-29
+    const period = Time.start_of_period(1836734400000ms, 'monthly:last');  // 2028-03-15 noon
+    assert_eq(period, 1835395200000ms);  // 2028-02-29 midnight
+}
+
+#[test]
+fn start_of_period_monthly_last_leap_february() {
+    // leap February before its last day — period started 2028-01-31
+    const period = Time.start_of_period(1833796800000ms, 'monthly:last');  // 2028-02-10 noon
+    assert_eq(period, 1832889600000ms);  // 2028-01-31 midnight
+}
+
+#[test]
+fn start_of_period_monthly_31_after_thirty_day_month() {
+    // day 31 in April falls back to 2027-03-31
+    const period = Time.start_of_period(1807790400000ms, 'monthly:31');  // 2027-04-15 noon
+    assert_eq(period, 1806451200000ms);  // 2027-03-31 midnight
+}
+
+#[test]
+fn start_of_period_monthly_31_clamped_in_short_month() {
+    // day 31 clamps to April's 30th
+    const period = Time.start_of_period(1809950400000ms, 'monthly:31');  // 2027-05-10 noon
+    assert_eq(period, 1809043200000ms);  // 2027-04-30 midnight
+}
+
+#[test]
+fn start_of_period_monthly_30_in_february() {
+    // Feb 10 — period started 2027-01-30 (not Jan 28)
+    const period = Time.start_of_period(1802260800000ms, 'monthly:30');  // 2027-02-10 noon
+    assert_eq(period, 1801267200000ms);  // 2027-01-30 midnight
+}
+
+#[test]
+fn start_of_period_monthly_30_clamped_to_february() {
+    // Mar 15 — day 30 clamps to Feb 28
+    const period = Time.start_of_period(1805112000000ms, 'monthly:30');  // 2027-03-15 noon
+    assert_eq(period, 1803772800000ms);  // 2027-02-28 midnight
+}
+
+#[test]
+fn start_of_period_monthly_30_after_thirty_one_day_month() {
+    // Apr 29 — period started 2027-03-30
+    const period = Time.start_of_period(1809000000000ms, 'monthly:30');  // 2027-04-29 noon
+    assert_eq(period, 1806364800000ms);  // 2027-03-30 midnight
+}
+
+#[test]
+fn start_of_period_monthly_29_in_february() {
+    // Feb 10 — period started 2027-01-29 (not Jan 28)
+    const period = Time.start_of_period(1802260800000ms, 'monthly:29');  // 2027-02-10 noon
+    assert_eq(period, 1801180800000ms);  // 2027-01-29 midnight
+}
+
+#[test]
+fn start_of_period_monthly_29_clamped_on_the_day() {
+    // Feb 28 — day 29 clamps to Feb 28, already reached
+    const period = Time.start_of_period(1803816000000ms, 'monthly:29');  // 2027-02-28 noon
+    assert_eq(period, 1803772800000ms);  // 2027-02-28 midnight
+}
+
+#[test]
+fn start_of_period_monthly_29_leap_february() {
+    // leap year — Feb 29 itself starts the period
+    const period = Time.start_of_period(1835438400000ms, 'monthly:29');  // 2028-02-29 noon
+    assert_eq(period, 1835395200000ms);  // 2028-02-29 midnight
+}
+
+#[test]
+fn start_of_period_monthly_end_of_month_every_day() {
+    // Every day of 2027-2028: monthly:last starts on the last day of this month once reached,
+    // otherwise on the last day of the previous month; monthly:31 matches monthly:last.
+    let day = 1798761600000ms;  // 2027-01-01 midnight
+    const end = 1861920000000ms;  // 2029-01-01 midnight
+    while (day < end) {
+        const ts = day + 43200000ms;
+        const period = Time.start_of_period(ts, 'monthly:last');
+        assert(period <= ts);
+        assert_eq(Time.day_of_month(period), Time.days_in_month(period));
+        assert_eq(Time.start_of_period(ts, 'monthly:31'), period);
+        if (Time.day_of_month(ts) == Time.days_in_month(ts)) assert_eq(period, day);
+        else assert(ts - period <= 2678400000ms);
+        day = day + 86400000ms;
+    }
+}
+
 
 // ── start_of_year ─────────────────────────────────────────────────────────────
 

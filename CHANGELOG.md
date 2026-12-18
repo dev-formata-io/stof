@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.14.8
+
+A patch for `Time.start_of_period` on the last days of the month: `monthly:last` and `monthly:29` to `monthly:31`
+now fall back to the right day in shorter months (Limitr's monthly resets on those days).
+
+### Fixes
+
+- **`Time.start_of_period` with `monthly:last` and `monthly:29/30/31` falls back to the right day:** before the day
+  came round in the current month, the previous month's start kept the day clamped to the current month (Ex.
+  `monthly:last` on 10 Feb 2027 gave 28 Jan, and all of April gave 30 Mar). The requested day (31 for `last`) is now
+  clamped to each month's own length. Weekly, nth weekday, yearly, quarterly, and `monthly:1` to `monthly:28` are
+  unchanged.
+
 ## 0.14.7
 
 A patch for 0.14.6's sealed copies: the objects a sealed type gives each new instance belong to the instance again, so
