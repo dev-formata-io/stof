@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.14.9
+
+Keyrings: many keys for HTTP requests as one secret, opened by any one of several post-quantum unlock keys. The new
+`Keyring` library seals keys with their hosts into one line of text and gives a document those keys as `Http::secret`
+keys, and every host can do the same (`Graph::http_keyring`, `StofDoc.keyring`, `Doc.keyring`). `Age::generate` makes
+post-quantum identities now (classic ones still work), and Stof's dependencies are up to date where it was safe.
+
+### New
+
+- **Keyrings: many keys for HTTP requests as one secret.** A keyring is keys for `Http::secret`, each with the hosts
+  it may go to, sealed into one line of text (`stof-keyring-1:...`) that any one of several unlock keys opens. Keep
+  the keyring and the unlock keys apart (Ex. the keyring in a server's environment, an unlock key in a policy a
+  service sends it): neither gives a key alone, and removing an unlock key stops the keyring opening with it. Sealing
+  needs only the unlock keys' public halves, so the keys never pass through whoever keeps the unlock keys. The
+  `Keyring` library makes unlock keys (`Keyring::generate`, `Keyring::public`), seals keyrings (`Keyring::seal`), and
+  opens them (`Keyring::open`, which gives the document the keys and returns their names; code uses them with
+  `Keyring::secret(name)`, the same as `Http::secret(name)`, and never sees them). Hosts open them as their own keys
+  with `Graph::http_keyring`, `StofDoc.keyring`, and `Doc.keyring`, and seal them with
+  `stof::model::keyring::seal_keyring`, `StofDoc.sealKeyring`, and `Doc.seal_keyring`. Unlock keys are age
+  post-quantum keys (hybrid ML-KEM-768 and X25519); a keyring is about 2KB bigger for each unlock key it's sealed to.
+  The "age_encrypt" feature has it (the JavaScript SDK and the Python package do).
+
+### Changes
+
+- **`Age::generate` makes post-quantum identities:** hybrid ML-KEM-768 and X25519 (`AGE-SECRET-KEY-PQ-1...`, with an
+  `age1pq1...` public key of about 2KB), with age 0.13. Classic X25519 identities and public keys
+  (`AGE-SECRET-KEY-1...`, `age1...`) still work everywhere they did, and a `Data<Age>` saved before loads as it was,
+  so data encrypted before still opens. One blob can't be encrypted to both kinds at once (age refuses: it would be
+  only as safe as its classic keys), and `Age::blobify` says so.
+- **Dependencies:** age 0.13, base64 0.23, sha2 0.11, ed25519-dalek 3, quick-xml 0.42, compact_str 0.10, lopdf 0.48,
+  toml 1, walkdir 3, zip 9, getrandom 0.4 (one version for the crate and age), and the latest compatible versions of
+  the rest. Signatures, digests, and BSTF are unchanged.
+
 ## 0.14.8
 
 A patch for `Time.start_of_period` on the last days of the month: `monthly:last` and `monthly:29` to `monthly:31`

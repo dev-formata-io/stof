@@ -81,6 +81,33 @@ pub fn stof_outline(text: &str) -> Result<String, String> {
     Ok(crate::parser::edit::outline_json(text, &defs).to_string())
 }
 
+#[wasm_bindgen(js_name = stofUnlockKey)]
+/// A new unlock key for keyrings (`AGE-SECRET-KEY-PQ-1...`).
+pub fn stof_unlock_key() -> String {
+    crate::model::keyring::unlock_key()
+}
+
+#[wasm_bindgen(js_name = stofUnlockPublic)]
+/// The public half (`age1pq1...`) of an unlock key.
+pub fn stof_unlock_public(unlock: &str) -> Result<String, String> {
+    crate::model::keyring::unlock_public(unlock).map_err(|error| error.to_string())
+}
+
+#[wasm_bindgen(js_name = stofSealKeyring)]
+/// Seal keys (JSON: `{ name: { key, hosts } }`) into a keyring for these public halves of unlock keys.
+pub fn stof_seal_keyring(recipients: Vec<String>, keys: &str) -> Result<String, String> {
+    let keys = serde_json::from_str(keys).map_err(|_| "sealKeyring needs each key as { key: string, hosts: string[] }".to_string())?;
+    crate::model::keyring::seal_keyring(&recipients, keys).map_err(|error| error.to_string())
+}
+
+#[wasm_bindgen(js_name = stofOpenKeyring)]
+/// Open a keyring with any one of these unlock keys: its keys as JSON (`{ name: { key, hosts } }`), for StofDoc.keyring
+/// to give the document as its host keys.
+pub fn stof_open_keyring(keyring: &str, unlock: Vec<String>) -> Result<String, String> {
+    let keys = crate::model::keyring::open_keyring(keyring, &unlock).map_err(|error| error.to_string())?;
+    serde_json::to_string(&keys).map_err(|error| error.to_string())
+}
+
 #[wasm_bindgen(js_name = stofGenerateKey)]
 /// A new secret key (base64, 32 bytes from the system's secure random source).
 pub fn stof_generate_key() -> String {

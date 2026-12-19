@@ -37,3 +37,4 @@ import './prompt' as self.PromptLib;
 import './age' as self.AgeLib;
 import './bpe' as self.BpeLib;
 import './key' as self.KeyLib;
+import './keyring' as self.KeyringLib;

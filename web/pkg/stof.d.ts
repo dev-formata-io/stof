@@ -214,7 +214,7 @@ export class StofAws {
     /**
      * Add bytes that arrived.
      */
-    push(bytes: Uint8Array): void;
+    push(bytes: Uint8Array | number[]): void;
 }
 
 /**
@@ -253,7 +253,7 @@ export class StofSse {
     /**
      * Add bytes that arrived.
      */
-    push(bytes: Uint8Array): void;
+    push(bytes: Uint8Array | number[]): void;
 }
 
 /**
@@ -271,7 +271,7 @@ export class StofTask {
  * native runtime does. `key` is the host's key, already in place of its placeholder; `amz_date` the time (Ex.
  * 20150830T123600Z). Gives a Map of header names to values.
  */
-export function awsSign(method: string, url: string, body: Uint8Array, key: string, region: string, service: string, amz_date: string): Map<any, any>;
+export function awsSign(method: string, url: string, body: Uint8Array | number[], key: string, region: string, service: string, amz_date: string): Map<any, any>;
 
 export function start(): void;
 
@@ -286,6 +286,12 @@ export function stofEdit(text: string, edits: string): string;
 export function stofGenerateKey(): string;
 
 /**
+ * Open a keyring with any one of these unlock keys: its keys as JSON (`{ name: { key, hosts } }`), for StofDoc.keyring
+ * to give the document as its host keys.
+ */
+export function stofOpenKeyring(keyring: string, unlock: string[]): string;
+
+/**
  * The fields and functions in a Stof text, as JSON (see `parser::edit::outline_json`).
  */
 export function stofOutline(text: string): string;
@@ -296,9 +302,24 @@ export function stofOutline(text: string): string;
 export function stofPublicKey(secret_key: string): string;
 
 /**
+ * Seal keys (JSON: `{ name: { key, hosts } }`) into a keyring for these public halves of unlock keys.
+ */
+export function stofSealKeyring(recipients: string[], keys: string): string;
+
+/**
  * Sign a message (a string's UTF-8 bytes, or bytes) under a context with a secret key: the signature (base64).
  */
 export function stofSign(secret_key: string, context: string, message: any): string;
+
+/**
+ * A new unlock key for keyrings (`AGE-SECRET-KEY-PQ-1...`).
+ */
+export function stofUnlockKey(): string;
+
+/**
+ * The public half (`age1pq1...`) of an unlock key.
+ */
+export function stofUnlockPublic(unlock: string): string;
 
 /**
  * Is this a signature over this message (a string or bytes), under this context, by this public key?
@@ -324,9 +345,13 @@ export interface InitOutput {
     readonly start: () => void;
     readonly stofEdit: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly stofGenerateKey: () => [number, number];
+    readonly stofOpenKeyring: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly stofOutline: (a: number, b: number) => [number, number, number, number];
     readonly stofPublicKey: (a: number, b: number) => [number, number, number, number];
+    readonly stofSealKeyring: (a: number, b: number, c: number, d: number) => [number, number, number, number];
     readonly stofSign: (a: number, b: number, c: number, d: number, e: any) => [number, number, number, number];
+    readonly stofUnlockKey: () => [number, number];
+    readonly stofUnlockPublic: (a: number, b: number) => [number, number, number, number];
     readonly stofVerify: (a: number, b: number, c: number, d: number, e: any, f: number, g: number) => number;
     readonly stofWakeListener: (a: any) => void;
     readonly stof_allowHtmlAttributes: (a: number, b: number, c: number) => [number, number];
@@ -376,15 +401,16 @@ export interface InitOutput {
     readonly stofsse_new: () => number;
     readonly stofsse_next: (a: number, b: number) => any;
     readonly stofsse_push: (a: number, b: number, c: number) => void;
-    readonly wasm_bindgen_3b9afeaa82ee37f3___convert__closures_____invoke___wasm_bindgen_3b9afeaa82ee37f3___JsValue__core_608f92abc48d28da___result__Result_____wasm_bindgen_3b9afeaa82ee37f3___JsError___true_: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen_26c57cbb138093fd___convert__closures_____invoke___wasm_bindgen_26c57cbb138093fd___JsValue__core_608f92abc48d28da___result__Result_____wasm_bindgen_26c57cbb138093fd___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_destroy_closure: (a: number, b: number) => void;
     readonly __externref_table_dealloc: (a: number) => void;
+    readonly __externref_drop_slice: (a: number, b: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

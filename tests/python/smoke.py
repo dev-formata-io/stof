@@ -810,6 +810,34 @@ def keys():
     doc = Doc(); doc.parse("fn check(m: str, k: str, s: str) -> bool { Key::verify(k, 'orders/v1', m, s) }")
     assert doc.call('check', [order, public, signature]) is True
 
+def keyrings():
+    # a keyring's keys reach their own host and never the code; only an unlock key it was sealed to opens it
+    import http.server, threading
+    seen = []
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.0'
+        def do_GET(self):
+            seen.append(self.headers.get('authorization'))
+            self.send_response(200); self.end_headers(); self.wfile.write(b'ok')
+        def log_message(self, *args): pass
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        unlock, spare = Doc.unlock_key(), Doc.unlock_key()
+        keyring = Doc.seal_keyring([Doc.unlock_public(spare), Doc.unlock_public(unlock)], {'api': {'key': 'sk-ring', 'hosts': ['127.0.0.1']}})
+        assert keyring.startswith('stof-keyring-1:') and 'sk-ring' not in keyring
+        doc = Doc(); doc.allow_http_hosts(['127.0.0.1'])
+        try:
+            doc.keyring(keyring, [Doc.unlock_key()]); raise AssertionError('opened with another unlock key')
+        except ValueError as error:
+            assert 'none of the unlock keys' in str(error), error
+        assert doc.keyring(keyring, [unlock]) == ['api']
+        doc.parse("fn get(url: str) -> str { const resp = await Http::fetch(url, bearer = Keyring::secret('api')); Http::secret('api') }")
+        assert doc.call('get', [f'http://127.0.0.1:{server.server_address[1]}/']) == '{{stof.secret:api}}'
+        assert seen == ['Bearer sk-ring'], seen
+    finally:
+        server.shutdown()
+
 def collected():
     # a library function or provider that refers back to its document is a cycle Python collects (0.14.0 kept the
     # document, and everything it held, forever): the document hands its Python objects to the garbage collector
@@ -863,7 +891,7 @@ def cloned():
     del doc; gc.collect()
     assert twin.call('one') == 1, 'still works once the original is gone'
 
-for name, fn in [('empty document', empty_document), ('calls', calls), ('failed calls', failed_calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('calls while one waits', calls_while_one_waits), ('waits wake on events', waits_wake_on_events), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('async reentry', async_reentry), ('values', values), ('memory limit', memory_limit),
+for name, fn in [('empty document', empty_document), ('calls', calls), ('failed calls', failed_calls), ('sealing', sealing), ('confined', confined), ('untrusted', untrusted), ('gates', gates), ('keys', keys), ('keyrings', keyrings), ('library functions', library_functions), ('library functions per doc', library_functions_per_doc), ('library functions across threads', library_functions_threads), ('shared across threads', shared_across_threads), ('calls while one waits', calls_while_one_waits), ('waits wake on events', waits_wake_on_events), ('GIL released', gil_released), ('in-process server', in_process_server), ('loading', loading), ('packages', packages), ('reentry', reentry), ('async reentry', async_reentry), ('values', values), ('memory limit', memory_limit),
                  ('sandbox', sandbox), ('network', network), ('html', html), ('AI primitives', ai_primitives), ('call timeouts', call_timeouts), ('AI providers', ai_providers), ('MCP login', mcp_login), ('AI package', ai_package), ('forwarded stream', forwarded_stream), ('collected', collected), ('cloned', cloned)]:
     check(name, fn)
 print(f'{failed} failed' if failed else 'all ok')

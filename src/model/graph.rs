@@ -565,6 +565,8 @@ impl Graph {
         // Age lib
         #[cfg(feature = "age_encrypt")]
         insert_age_encrypt_library(self);
+        #[cfg(feature = "age_encrypt")]
+        crate::model::libraries::keyring::insert_keyring_lib(self);
 
         // Bpe lib
         #[cfg(feature = "bpe")]
@@ -631,6 +633,36 @@ impl Graph {
         let hosts = hosts.into_iter().map(|host| host.as_ref().trim().to_lowercase()).collect();
         secrets.insert(name.to_string(), HttpSecret { key: key.to_string(), hosts, document: false });
         self.http_secrets = Some(Arc::new(secrets));
+    }
+
+    /// A document's own key for HTTP requests (`Http::secret(name, key, hosts)`, `Keyring::open`): kept unless the
+    /// host gave a key with that name (the host's key wins). A confined sealed part can't give keys.
+    pub(crate) fn http_document_secret(&mut self, name: &str, key: &str, hosts: &[String]) -> Result<(), Error> {
+        if !self.confined.is_empty() {
+            return Err(Error::HttpArgs("a confined sealed part can't give keys".into()));
+        }
+        if self.http_secrets.as_ref().and_then(|secrets| secrets.get(name)).is_some_and(|secret| !secret.document) {
+            return Ok(()); // the host's key wins
+        }
+        self.http_secret(name, key, hosts);
+        if let Some(secret) = self.http_secrets.as_mut().and_then(|secrets| Arc::make_mut(secrets).get_mut(name)) {
+            secret.document = true;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "age_encrypt")]
+    /// Open a keyring (see `model::keyring`) with any one of these unlock keys, and give the document its keys as
+    /// `http_secret` does (the host's keys: code uses them with `Http::secret(name)` and never sees them, and they
+    /// replace keys with the same names). Returns the names of the keys it gave.
+    pub fn http_keyring(&mut self, keyring: &str, unlock: &[impl AsRef<str>]) -> Result<Vec<String>, Error> {
+        let keys = crate::model::keyring::open_keyring(keyring, unlock)?;
+        let mut names = Vec::with_capacity(keys.len());
+        for (name, entry) in keys {
+            self.http_secret(&name, &entry.key, &entry.hosts);
+            names.push(name);
+        }
+        Ok(names)
     }
 
     /// Remove a key given with `http_secret`: requests that use its placeholder fail from now on. Returns whether
@@ -2011,7 +2043,12 @@ impl Graph {
 
         let mut bytes = self.binary_export(format, node)?;
         let age_error = |error: String| Error::StdBlobify(format!("age encryption: {error}"));
-        let encryptor = age::Encryptor::with_recipients(recipients).map_err(|_| age_error("at least one recipient (public key) is required".into()))?;
+        let encryptor = age::Encryptor::with_recipients(recipients).map_err(|error| match error {
+            // post-quantum and classic keys can't be mixed: the file would be only as safe as its classic keys
+            age::EncryptError::IncompatibleRecipients { .. } => age_error("post-quantum (age1pq1...) and classic (age1...) public keys can't be mixed".into()),
+            age::EncryptError::MissingRecipients => age_error("at least one recipient (public key) is required".into()),
+            error => age_error(error.to_string()),
+        })?;
         let mut encrypted = vec![];
         let mut writer = encryptor.wrap_output(&mut encrypted).map_err(|error| age_error(error.to_string()))?;
         writer.write_all(&bytes).map_err(|error| age_error(error.to_string()))?;
@@ -2773,7 +2810,7 @@ mod tests {
     fn age_encryption() {
         use crate::model::Profile;
 
-        let key = age::x25519::Identity::generate();
+        let key = age::pq::Identity::generate();
         let pubkey = key.to_public();
 
         //let recipients: Vec<Box<dyn Recipient>> = vec![Box::new(pubkey.clone())];

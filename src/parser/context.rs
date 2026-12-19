@@ -306,7 +306,7 @@ impl<'ctx> ParseContext<'ctx> {
     pub fn is_lib_name(&self, name: &str) -> bool {
         // libraries that only some builds or hosts have count too, so a document that guards them with
         // lib('Age') doesn't warn where they're missing (it can run in a host that has them)
-        const OPTIONAL: [&str; 6] = ["Age", "Http", "fs", "Image", "Pdf", "Md"];
+        const OPTIONAL: [&str; 7] = ["Age", "Keyring", "Http", "fs", "Image", "Pdf", "Md"];
         self.graph.libfuncs.contains_key(name) || OPTIONAL.contains(&name)
     }
 

@@ -41,6 +41,29 @@ fn public_key() {
     }
 }
 
+/// Age::generate makes post-quantum identities; classic ones (SecretStrings) still work, but the two can't be mixed.
+#[test]
+fn post_quantum_identities() {
+    if (!lib('Age')) return;
+    const identity = Age.generate();
+    const public = Age.public(identity);
+    assert(public.starts_with('age1pq1'), 'post-quantum public key');
+
+    const message = new { text: 'quantum' };
+    const bin = Age.blobify([public, Age.public(Age.generate())], 'json', message);
+    const dest = new {};
+    assert(Age.parse(identity, bin, dest, 'json'));
+    assert_eq(dest.text, 'quantum');
+    drop(dest);
+
+    let error = '';
+    try Age.blobify([public, 'age12rdu42c5usgecjjgw3rhccqec7l5v4238edj044nrqyr7s3c3v2qw8stcs'], 'json', message);
+    catch (e, m) error = m;
+    assert(error.contains("can't be mixed"), error);
+    drop(message);
+    drop(identity);
+}
+
 /// An identity can be its secret key as a string (Ex. passed in by the host), wherever Data<Age> is taken.
 SecretStrings: {
     secret: 'AGE-SECRET-KEY-15ESMGSEHCU08LYXF5U5QRMHP00X5JE7JV9SJ3ESC87FQ3YJA44AQ8NGZTX'

@@ -170,6 +170,14 @@ class Doc:
     def remove_secret(self, name: str) -> bool:
         """Remove a key given with secret. Returns whether there was one."""
 
+    def keyring(self, keyring: str, unlock: List[str]) -> List[str]:
+        """
+        Open a keyring (Doc.seal_keyring, or Keyring::seal in Stof) with any one of these unlock keys, and give this
+        document its keys as secret() does: code uses them with `Http::secret(name)`, for their own hosts only, and
+        never sees them. Returns the keys' names. Raises ValueError when none of the unlock keys opens it.
+        Ex. `doc.keyring(os.environ['STOF_KEYRING'], unlock_keys)`
+        """
+
     def disallow_http_hosts(self, hosts: List[str]) -> bool:
         """
         Stop allowing these hosts (listed with allow_http_hosts). Removing every listed host leaves none allowed.
@@ -241,6 +249,22 @@ class Doc:
         """How an object is sealed: a dict with part, fields, removable, and confined, or None when it isn't."""
 
     # Keys and text tools
+
+    @staticmethod
+    def unlock_key() -> str:
+        """A new unlock key for keyrings (AGE-SECRET-KEY-PQ-1..., an age post-quantum identity). Keep it apart from the keyring."""
+
+    @staticmethod
+    def unlock_public(unlock: str) -> str:
+        """The public half (age1pq1...) of an unlock key: what a keyring is sealed to. It can't open anything."""
+
+    @staticmethod
+    def seal_keyring(recipients: List[str], keys: Dict[str, Dict[str, Any]]) -> str:
+        """
+        Seal keys into a keyring (one line of text) that any one of these unlock keys opens: `recipients` are their
+        public halves (Doc.unlock_public), and `keys` has each key by name with the hosts it may go to.
+        Ex. `Doc.seal_keyring([public], {'openai': {'key': os.environ['OPENAI_API_KEY'], 'hosts': ['api.openai.com']}})`
+        """
 
     @staticmethod
     def generate_key() -> str:

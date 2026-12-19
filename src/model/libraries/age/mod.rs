@@ -31,7 +31,7 @@ pub fn insert_age_encrypt_library(graph: &mut Graph) {
         name: "parse".into(),
         is_async: false,
         docs: r#"# Age::parse(age: Data<Age> | str, bin: blob, context: obj = self, format: str = "stof") -> bool
-Decrypt an age-encrypted blob and parse it into `context` (like `Std::parse`), with the identity it was encrypted to: a `Data<Age>` from `Age::generate`, or the secret key as a string (`AGE-SECRET-KEY-1...`, Ex. passed in by the host). False when the blob wasn't encrypted to this identity.
+Decrypt an age-encrypted blob and parse it into `context` (like `Std::parse`), with the identity it was encrypted to: a `Data<Age>` from `Age::generate`, or the secret key as a string (`AGE-SECRET-KEY-PQ-1...`, or a classic `AGE-SECRET-KEY-1...`; Ex. passed in by the host). False when the blob wasn't encrypted to this identity.
 ```rust
 const me = Age::generate();
 const blob = Age::blobify(Age::public(me), 'json', self.message);
@@ -86,7 +86,7 @@ Parse an age-encrypted binary with a passphrase. Similar to Std.parse, but requi
         name: "blobify".into(),
         is_async: false,
         docs: r#"# Age::blobify(recipients: str | list | Data<Age>, format: str = 'stof', context?: obj) -> blob
-Export `context` (like `Std::blobify`) encrypted to one or more recipients: their public keys (`age1...`, from `Age::public`), or identities (`Data<Age>`). Only a recipient's secret key can open it (`Age::parse`). To also prove who sent it, sign the blob (`Key::sign`).
+Export `context` (like `Std::blobify`) encrypted to one or more recipients: their public keys (`age1pq1...`, from `Age::public`, or classic `age1...` keys), or identities (`Data<Age>`). Post-quantum and classic keys can't be mixed in one blob. Only a recipient's secret key can open it (`Age::parse`). To also prove who sent it, sign the blob (`Key::sign`).
 "#.into(),
         params: crate::params![
             Param { name: "recipients".into(), param_type: Type::Union(vector![Type::Str, Type::List, Type::Data(AGE_LIB.clone())]), default: None, },
@@ -132,7 +132,7 @@ Export `context` (like `Std::blobify`) encrypted with a passphrase. Only the sam
         name: "generate".into(),
         is_async: false,
         docs: r#"# Age::generate(context: obj = self) -> Data<Age>
-A new Age identity (an encryption key pair), kept on `context` as `Data<Age>`: its secret never prints, but it is part of the object (a BSTF export of the object carries it). Share `Age::public(identity)`. Encryption keys are separate from signing keys (`Key`).
+A new Age identity (an encryption key pair), kept on `context` as `Data<Age>`. It's post-quantum (hybrid ML-KEM-768 and X25519, with a public key of about 2KB); classic X25519 keys from before still work everywhere an identity or public key is taken. Its secret never prints, but it is part of the object (a BSTF export of the object carries it). Share `Age::public(identity)`. Encryption keys are separate from signing keys (`Key`).
 "#.into(),
         params: crate::params![
             Param { name: "context".into(), param_type: Type::Void, default: Some(Arc::new(Base::Literal(Val::Null))), },
@@ -153,7 +153,7 @@ A new Age identity (an encryption key pair), kept on `context` as `Data<Age>`: i
         name: "public".into(),
         is_async: false,
         docs: r#"# Age::public(age: Data<Age> | str) -> str
-The public key (`age1...`) for an identity (`Data<Age>`, or its secret key as a string). Anyone can encrypt to it (`Age::blobify`); only the identity can decrypt.
+The public key (`age1pq1...`, or `age1...` for a classic key) for an identity (`Data<Age>`, or its secret key as a string). Anyone can encrypt to it (`Age::blobify`); only the identity can decrypt.
 "#.into(),
         params: crate::params![
             Param { name: "age".into(), param_type: Type::Void, default: None, },
@@ -170,11 +170,82 @@ The public key (`age1...`) for an identity (`Data<Age>`, or its secret key as a 
 }
 
 
-/// An Age identity from a value: a `Data<Age>`, or the secret key as a string (`AGE-SECRET-KEY-1...`).
-fn age_identity(graph: &Graph, var: &Variable) -> Result<Option<age::x25519::Identity>, Error> {
+/// An Age key pair: post-quantum (`AGE-SECRET-KEY-PQ-1...`, hybrid ML-KEM-768 and X25519, what `Age::generate` makes),
+/// or classic X25519 (`AGE-SECRET-KEY-1...`), which documents and hosts may still hold and use.
+#[derive(Clone)]
+pub enum AgeKey {
+    Pq(age::pq::Identity),
+    Classic(age::x25519::Identity),
+}
+impl AgeKey {
+    /// A new post-quantum key pair.
+    pub fn generate() -> Self {
+        Self::Pq(age::pq::Identity::generate())
+    }
+
+    /// A key pair from its secret key (either kind).
+    pub fn from_secret(secret: &str) -> Option<Self> {
+        let secret = secret.trim();
+        if let Ok(identity) = age::pq::Identity::from_str(secret) {
+            return Some(Self::Pq(identity));
+        }
+        age::x25519::Identity::from_str(secret).ok().map(Self::Classic)
+    }
+
+    /// The secret key (keep it secret).
+    pub fn secret(&self) -> String {
+        match self {
+            Self::Pq(identity) => identity.to_string().expose_secret().to_string(),
+            Self::Classic(identity) => identity.to_string().expose_secret().to_string(),
+        }
+    }
+
+    /// The public key (`age1pq1...` or `age1...`).
+    pub fn public(&self) -> String {
+        match self {
+            Self::Pq(identity) => identity.to_public().to_string(),
+            Self::Classic(identity) => identity.to_public().to_string(),
+        }
+    }
+
+    /// What encrypts to this key pair.
+    pub fn recipient(&self) -> Box<dyn age::Recipient> {
+        match self {
+            Self::Pq(identity) => Box::new(identity.to_public()),
+            #[allow(deprecated)] // classic keys still encrypt, for readers that only have them
+            Self::Classic(identity) => Box::new(identity.to_public()),
+        }
+    }
+
+    /// What decrypts for this key pair.
+    pub fn identity(&self) -> &dyn age::Identity {
+        match self {
+            Self::Pq(identity) => identity,
+            Self::Classic(identity) => identity,
+        }
+    }
+}
+
+/// A recipient from a public key: post-quantum (`age1pq1...`) or classic (`age1...`).
+fn age_recipient(public: &str) -> Result<Box<dyn age::Recipient>, Error> {
+    let public = public.trim();
+    if let Ok(recipient) = age::pq::Recipient::from_str(public) {
+        return Ok(Box::new(recipient));
+    }
+    #[allow(deprecated)] // classic keys still encrypt, for readers that only have them
+    let classic = age::x25519::Recipient::from_str(public);
+    match classic {
+        Ok(recipient) => Ok(Box::new(recipient)),
+        Err(_) => Err(Error::StdBlobify(format!("invalid age public key '{public}' (age1pq1... or age1...)"))),
+    }
+}
+
+/// An Age identity from a value: a `Data<Age>`, or the secret key as a string (`AGE-SECRET-KEY-PQ-1...` or
+/// `AGE-SECRET-KEY-1...`).
+fn age_identity(graph: &Graph, var: &Variable) -> Result<Option<AgeKey>, Error> {
     if let Val::Str(secret) = &*var.read() {
-        return age::x25519::Identity::from_str(secret.trim()).map(Some)
-            .map_err(|_| Error::Custom("an Age secret key is a string that starts with AGE-SECRET-KEY-1 (or a Data<Age> from Age::generate)".into()));
+        return AgeKey::from_secret(secret).map(Some)
+            .ok_or_else(|| Error::Custom("an Age secret key is a string that starts with AGE-SECRET-KEY-PQ-1 or AGE-SECRET-KEY-1 (or a Data<Age> from Age::generate)".into()));
     }
     let Some(dref) = var.try_data_or_func() else { return Ok(None) };
     Ok(graph.get_stof_data::<AgeIdentity>(&dref).map(|identity| identity.id.clone()))
@@ -185,21 +256,19 @@ fn age_identity(graph: &Graph, var: &Variable) -> Result<Option<age::x25519::Ide
 pub struct AgeIdentity {
     #[serde(deserialize_with = "deserialize_identity")]
     #[serde(serialize_with = "serialize_identity")]
-    pub id: age::x25519::Identity,
+    pub id: AgeKey,
 }
-fn serialize_identity<S>(identity: &age::x25519::Identity, serializer: S) -> Result<S::Ok, S::Error>
+// stored as the secret key's text, so documents saved with classic identities (before post-quantum ones) still load
+fn serialize_identity<S>(identity: &AgeKey, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer {
-    identity.to_string().expose_secret().serialize(serializer)
+    identity.secret().serialize(serializer)
 }
-fn deserialize_identity<'de, D>(deserializer: D) -> Result<age::x25519::Identity, D::Error>
+fn deserialize_identity<'de, D>(deserializer: D) -> Result<AgeKey, D::Error>
     where
         D: serde::Deserializer<'de> {
     let secret: String = Deserialize::deserialize(deserializer)?;
-    match age::x25519::Identity::from_str(&secret) {
-        Ok(identity) => Ok(identity),
-        Err(error) => Err(serde::de::Error::custom(error))
-    }
+    AgeKey::from_secret(&secret).ok_or_else(|| serde::de::Error::custom("not an age secret key"))
 }
 
 impl Debug for AgeIdentity {
@@ -296,7 +365,7 @@ impl Instruction for AgeIns {
 
                                             match encrypted_bin_var.read().deref() {
                                                 Val::Blob(bytes) => {
-                                                    if let Err(error) = graph.age_decrypt_import(&format, bytes.clone(), Some(context), &id, Some(profile)) {
+                                                    if let Err(error) = graph.age_decrypt_import(&format, bytes.clone(), Some(context), id.identity(), Some(profile)) {
                                                         if error == Error::AgeNoMatchingKeys {
                                                             env.stack.push(Variable::val(Val::Bool(false)));
                                                         } else {
@@ -438,22 +507,22 @@ impl Instruction for AgeIns {
                             let mut recipients = vec![];
                             match recipients_var.read().deref() {
                                 Val::Str(pubkey) => {
-                                    recipients.push(age::x25519::Recipient::from_str(pubkey.as_str()).map_err(|error| Error::StdBlobify(format!("invalid age public key '{pubkey}': {error}")))?);
+                                    recipients.push(age_recipient(pubkey.as_str())?);
                                 },
                                 Val::Data(dref) => {
                                     if let Some(identity) = graph.get_stof_data::<AgeIdentity>(dref) {
-                                        recipients.push(identity.id.to_public());
+                                        recipients.push(identity.id.recipient());
                                     }
                                 },
                                 Val::List(vals) => {
                                     for val in vals.iter() {
                                         match val.read().deref() {
                                             Val::Str(pubkey) => {
-                                                recipients.push(age::x25519::Recipient::from_str(pubkey.as_str()).map_err(|error| Error::StdBlobify(format!("invalid age public key '{pubkey}': {error}")))?);
+                                                recipients.push(age_recipient(pubkey.as_str())?);
                                             },
                                             Val::Data(dref) => {
                                                 if let Some(identity) = graph.get_stof_data::<AgeIdentity>(&dref) {
-                                                    recipients.push(identity.id.to_public());
+                                                    recipients.push(identity.id.recipient());
                                                 }
                                             },
                                             _ => {}
@@ -466,7 +535,7 @@ impl Instruction for AgeIns {
                                 return Err(Error::Custom("age blobify empty recipients".into()));
                             }
 
-                            let iter = recipients.iter().map(|r| r as _);
+                            let iter = recipients.iter().map(|r| r.as_ref());
                             let bytes = graph.age_encrypt_export(&format, ctx, iter)?;
                             env.stack.push(Variable::val(Val::Blob(bytes)));
                             return Ok(None);
@@ -532,7 +601,7 @@ impl Instruction for AgeIns {
                     }
                 }
                 
-                let identity = AgeIdentity { id: age::x25519::Identity::generate() };
+                let identity = AgeIdentity { id: AgeKey::generate() };
                 let name = SId::default();
                 let id = name.clone();
                 if let Some(dref) = graph.insert_stof_data(&context, name, Box::new(identity), Some(id)) {
@@ -544,12 +613,34 @@ impl Instruction for AgeIns {
             Self::PubKey => {
                 if let Some(age_identity_var) = env.stack.pop() {
                     if let Some(identity) = age_identity(graph, &age_identity_var)? {
-                        env.stack.push(Variable::val(Val::Str(identity.to_public().to_string().into())));
+                        env.stack.push(Variable::val(Val::Str(identity.public().into())));
                         return Ok(None);
                     }
                 }
                 return Err(Error::Custom("AgePubKeyError".into()));
             },
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_identities_load_either_kind() {
+        // a Data<Age> is stored as its secret key: one saved before post-quantum keys (classic) loads as it was
+        let classic: AgeIdentity = serde_json::from_str(r#"{"id":"AGE-SECRET-KEY-15ESMGSEHCU08LYXF5U5QRMHP00X5JE7JV9SJ3ESC87FQ3YJA44AQ8NGZTX"}"#).unwrap();
+        assert!(matches!(classic.id, AgeKey::Classic(_)));
+        assert_eq!(classic.id.public(), "age12rdu42c5usgecjjgw3rhccqec7l5v4238edj044nrqyr7s3c3v2qw8stcs");
+
+        let made = AgeIdentity { id: AgeKey::generate() };
+        let saved = serde_json::to_string(&made).unwrap();
+        assert!(saved.contains("AGE-SECRET-KEY-PQ-1"));
+        let loaded: AgeIdentity = serde_json::from_str(&saved).unwrap();
+        assert!(matches!(loaded.id, AgeKey::Pq(_)));
+        assert_eq!(loaded.id.public(), made.id.public());
+        assert!(made.id.public().starts_with("age1pq1"));
     }
 }

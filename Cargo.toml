@@ -2,7 +2,7 @@
 # RUN "stof run project.stof" TO REGENERATE.
 [package]
 name = "stof"
-version = "0.14.8"
+version = "0.14.9"
 authors = ["CJ Cummings <cj@formata.io>"]
 description = "Just-in-time software: data and logic together, in one document that runs anywhere, travels anywhere, and builds itself as it goes. Sandboxed, in Rust, JavaScript, and Python."
 license = "Apache-2.0"
@@ -45,12 +45,12 @@ lto = "fat"
 codegen-units = 1
 
 [dependencies]
-base64 = "0.22.1"
+base64 = "0.23.1"
 bincode = "1.3.3"
 colored = "3.1.1"
 lazy_static = "1.5.0"
-sha2 = "0.10.9"
-ed25519-dalek = "2.2.0"
+sha2 = "0.11.3"
+ed25519-dalek = "3.0.0"
 serde_yaml = "0.9.34"
 typetag = "0.2.23"
 urlencoding = "2.1.3"
@@ -80,15 +80,15 @@ version = "1.0.0"
 features = ["serde"]
 
 [dependencies.quick-xml]
-version = "0.41.0"
+version = "0.42.0"
 optional = true
 
 [dependencies.compact_str]
-version = "0.9.1"
+version = "0.10.0"
 features = ["serde"]
 
 [dependencies.lopdf]
-version = "0.45.0"
+version = "0.48.0"
 features = ["serde"]
 optional = true
 
@@ -105,15 +105,15 @@ version = "1.0.151"
 features = ["preserve_order"]
 
 [dependencies.toml]
-version = "0.9.12"
+version = "1.2.3"
 features = ["preserve_order"]
 
 [dependencies.walkdir]
-version = "2.5.0"
+version = "3.1.1"
 optional = true
 
 [dependencies.zip]
-version = "4.6.1"
+version = "9.10.0"
 optional = true
 default-features = false
 features = ["bzip2", "deflate"]
@@ -142,7 +142,7 @@ version = "0.12.5"
 features = ["serde", "arc_lock"]
 
 [dependencies.age]
-version = "0.11.5"
+version = "0.13.0"
 optional = true
 features = ["web-sys"]
 
@@ -185,8 +185,8 @@ version = "0.3.106"
 optional = true
 
 [dependencies.getrandom]
-version = "0.2.17"
-features = ["js"]
+version = "0.4.4"
+features = ["wasm_js"]
 
 [dependencies.web-sys]
 version = "0.3.106"

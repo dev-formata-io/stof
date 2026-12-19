@@ -250,6 +250,7 @@ const server = http.createServer((req, res) => {
     if (req.url === '/redirect') { res.writeHead(302, { location: `http://localhost:${server.address().port}/` }); res.end(); return; }
     if (req.url === '/big') { res.end('x'.repeat(3 * 1024 * 1024)); return; }
     if (req.url === '/slow') { setTimeout(() => res.end('late'), 50); return; }
+    if (req.url === '/auth') { res.end(req.headers.authorization ?? 'none'); return; }
     res.end('hi');
 }).listen(0, '127.0.0.1');
 await new Promise((resolve) => server.once('listening', resolve));
@@ -309,6 +310,22 @@ await check('network: a response is read up to max (by default the memory limit)
     doc.setMaxMemory(1024 * 1024); // the response (3 MB) is over the call's memory limit; the call itself isn't
     assert(String(await doc.call('f', null)).includes('larger than 1048576 bytes'), 'the memory limit');
     doc.setMaxMemory(null);
+});
+await check('keyring: sealed on the host, opened by any one unlock key, its keys reach their host only', async () => {
+    const unlock = StofDoc.unlockKey(), spare = StofDoc.unlockKey();
+    assert(unlock.startsWith('AGE-SECRET-KEY-PQ-1') && StofDoc.unlockPublic(unlock).startsWith('age1pq1'), 'post-quantum keys');
+    const keyring = StofDoc.sealKeyring([StofDoc.unlockPublic(spare), StofDoc.unlockPublic(unlock)], { api: { key: 'sk-ring', hosts: ['127.0.0.1'] } });
+    assert(keyring.startsWith('stof-keyring-1:') && !keyring.includes('sk-ring'), 'sealed');
+    const doc = await StofDoc.new(`fn f(url: str) -> str { Http.text(await Http.fetch(url, bearer = Http::secret('api'))) }`);
+    doc.allowHttp(['127.0.0.1']);
+    let error = ''; try { doc.keyring(keyring, StofDoc.unlockKey()); } catch (e) { error = String(e?.message ?? e); }
+    assert(error.includes('none of the unlock keys'), error);
+    assert(JSON.stringify(doc.keyring(keyring, [unlock])) === '["api"]', 'its names');
+    assert(await doc.call('f', `${local}auth`) === 'Bearer sk-ring', 'the key reached its host');
+    // a document opens one too (Keyring::open), and its keys go with its requests
+    const own = await StofDoc.new(`fn f(keyring: str, unlock: str, url: str) -> str { Keyring::open(keyring, unlock); Http.text(await Http.fetch(url, bearer = Http::secret('api'))) }`);
+    own.allowHttp(['127.0.0.1']);
+    assert(await own.call('f', keyring, spare, `${local}auth`) === 'Bearer sk-ring', 'the document\'s keyring');
 });
 await check('load: #[load] imports through the host\'s fetch, pinned, once', async () => {
     const src = `

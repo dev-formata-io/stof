@@ -31,6 +31,9 @@ pub mod http;
 #[cfg(feature = "age_encrypt")]
 pub mod age;
 
+#[cfg(feature = "age_encrypt")]
+pub mod keyring;
+
 #[cfg(feature = "bpe")]
 pub mod bpe;
 

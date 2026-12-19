@@ -1,0 +1,102 @@
+//
+// Copyright 2025 Formata, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//
+
+
+/*!
+ * Keyring library: many keys for HTTP requests sealed into one string, opened by any one of several unlock keys.
+ * Needs the "age_encrypt" feature (full features), so each test checks for the library first.
+ */
+
+/// The message an error gave, or '' when there was none.
+fn failure(f: fn) -> str {
+    try { f.call(); '' }
+    catch (e, message) { message }
+}
+
+#[test]
+fn unlock_keys() {
+    if (!lib('Keyring')) return;
+    const unlock = Keyring::generate();
+    assert(unlock.starts_with('AGE-SECRET-KEY-PQ-1'), 'a post-quantum age identity');
+    assert_neq(unlock, Keyring::generate());
+
+    const public = Keyring::public(unlock);
+    assert(public.starts_with('age1pq1'));
+    assert_eq(public, Keyring::public(unlock), 'the same key, the same public half');
+    assert(self.failure(():void => { Keyring::public('AGE-SECRET-KEY-1NOTPQ'); }).contains('not an unlock key'));
+}
+
+#[test]
+fn seal_and_open() {
+    if (!lib('Keyring')) return;
+    const unlock = Keyring::generate();
+    const spare = Keyring::generate();
+    const keyring = Keyring::seal([Keyring::public(unlock), Keyring::public(spare)], {
+        'kr_openai': { 'key': 'sk-kr-openai', 'hosts': ['api.openai.com'] },
+        'kr_anthropic': { 'key': 'sk-kr-anthropic', 'hosts': ['api.anthropic.com'] },
+    });
+    assert(keyring.starts_with('stof-keyring-1:'));
+    assert_not(keyring.contains('sk-kr-openai'), 'the keys are sealed');
+
+    // any one of the unlock keys opens it; what isn't an unlock key is skipped
+    assert_eq(Keyring::open(keyring, unlock), ['kr_anthropic', 'kr_openai']);
+    assert_eq(Keyring::open(keyring, ['not an unlock key', spare]), ['kr_anthropic', 'kr_openai']);
+}
+
+#[test]
+fn only_its_unlock_keys_open_it() {
+    if (!lib('Keyring')) return;
+    const keyring = Keyring::seal(Keyring::public(Keyring::generate()), { 'kr_other': { 'key': 'sk', 'hosts': ['x.example.com'] } });
+    assert(self.failure(():void => { Keyring::open(keyring, Keyring::generate()); }).contains('none of the unlock keys opens this keyring'));
+    assert(self.failure(():void => { Keyring::open(keyring, []); }).contains('no unlock key'));
+    assert(self.failure(():void => { Keyring::open('sk-not-a-keyring', Keyring::generate()); }).contains('not a keyring'));
+}
+
+#[test]
+fn secret_placeholders() {
+    if (!lib('Keyring')) return;
+    assert_eq(Keyring::secret('kr_openai'), '{{stof.secret:kr_openai}}');
+    if (lib('Http')) assert_eq(Keyring::secret('kr_openai'), Http::secret('kr_openai'), 'the same as Http::secret');
+    assert(self.failure(():void => { Keyring::secret('not a name'); }).contains("isn't a key name"));
+}
+
+Sealed: {
+    keys: {
+        kr_obj: { key: 'sk-kr-obj', hosts: ['api.example.com'] }
+    }
+
+    /// Keys can be an object too, not only a map.
+    #[test]
+    fn seal_an_object() {
+        if (!lib('Keyring')) return;
+        const unlock = Keyring::generate();
+        const keyring = Keyring::seal(Keyring::public(unlock), self.keys);
+        assert_eq(Keyring::open(keyring, unlock), ['kr_obj']);
+    }
+}
+
+#[test]
+fn seal_checks_its_keys() {
+    if (!lib('Keyring')) return;
+    const public = Keyring::public(Keyring::generate());
+    assert(self.failure(():void => { Keyring::seal(public, { 'a': { 'key': 'sk', 'hosts': [] } }); }).contains('needs the hosts'));
+    assert(self.failure(():void => { Keyring::seal(public, { 'a b': { 'key': 'sk', 'hosts': ['x.com'] } }); }).contains("isn't a key name"));
+    assert(self.failure(():void => { Keyring::seal(public, { 'a': { 'key': '', 'hosts': ['x.com'] } }); }).contains('is empty'));
+    assert(self.failure(():void => { Keyring::seal(public, new {}); }).contains('at least one key'));
+    assert(self.failure(():void => { Keyring::seal(public, 'sk'); }).contains('as an object or map'));
+    assert(self.failure(():void => { Keyring::seal('age1nope', { 'a': { 'key': 'sk', 'hosts': ['x.com'] } }); }).contains("isn't an unlock key's public half"));
+    assert(self.failure(():void => { Keyring::seal([], { 'a': { 'key': 'sk', 'hosts': ['x.com'] } }); }).contains('at least one unlock key'));
+}

@@ -88,19 +88,19 @@ fn parse(src: &str) -> Result<Option<Elem>, Error> {
                 close(&mut stack, &mut root, elem)?;
             },
             Event::Text(text) => {
-                let text = text.xml10_content().map_err(|e| Error::XMLStringImport(e.to_string()))?;
+                let text = text.xml10_content();
                 if let Some(elem) = stack.last_mut() { elem.text.push_str(&text); }
             },
             Event::CData(data) => {
-                let text = data.decode().map_err(|e| Error::XMLStringImport(e.to_string()))?;
+                let text = data.into_inner();
                 if let Some(elem) = stack.last_mut() { elem.text.push_str(&text); }
             },
             Event::GeneralRef(reference) => {
                 let resolved = match reference.resolve_char_ref().map_err(|e| Error::XMLStringImport(e.to_string()))? {
                     Some(c) => c.to_string(),
                     None => {
-                        let name = reference.decode().map_err(|e| Error::XMLStringImport(e.to_string()))?;
-                        match name.as_ref() {
+                        let name: &str = &reference;
+                        match name {
                             "lt" => "<".into(),
                             "gt" => ">".into(),
                             "amp" => "&".into(),
@@ -123,11 +123,11 @@ fn parse(src: &str) -> Result<Option<Elem>, Error> {
 }
 
 fn element(start: &BytesStart) -> Result<Elem, Error> {
-    let name = String::from_utf8_lossy(start.name().as_ref()).to_string();
+    let name = start.name().as_ref().to_string();
     let mut attrs = Vec::new();
     for attr in start.attributes() {
         let attr = attr.map_err(|e| Error::XMLStringImport(e.to_string()))?;
-        let key = String::from_utf8_lossy(attr.key.as_ref()).to_string();
+        let key = attr.key.as_ref().to_string();
         let value = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0).map_err(|e| Error::XMLStringImport(e.to_string()))?;
         attrs.push((key, value.to_string()));
     }

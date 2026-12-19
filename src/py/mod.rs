@@ -609,6 +609,15 @@ impl Doc {
         Ok(())
     }
 
+    /// Open a keyring (Keyring.seal / Doc.seal_keyring) with any one of these unlock keys, and give this document its
+    /// keys as secret() does: code uses them with Http::secret(name), for their own hosts only, and never sees them.
+    /// Returns the keys' names. Raises ValueError when none of the unlock keys opens it.
+    /// Ex. `doc.keyring(os.environ['STOF_KEYRING'], unlock_keys)`
+    pub fn keyring(&self, py: Python<'_>, keyring: &str, unlock: Vec<String>) -> PyResult<Vec<String>> {
+        let mut doc = self.lock(py)?;
+        doc.graph.http_keyring(keyring, &unlock).map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
     /// Stop a running call by the id it was given (call(.., id=...)), from any thread: its processes end at their next
     /// step, the streams it opened close, and the call returns None. Returns whether a call with that id was running.
     /// Doesn't wait for the document's lock, so it works while that call holds it.
@@ -920,6 +929,30 @@ impl Doc {
             Some(info) => py.import("json")?.call_method1("loads", (info.to_json(&doc.graph).to_string(),)),
             None => Ok(py.None().into_bound(py)),
         }
+    }
+
+    #[staticmethod]
+    /// A new unlock key for keyrings (AGE-SECRET-KEY-PQ-1..., an age post-quantum identity). Keep it apart from the
+    /// keyring; seal keyrings to Doc.unlock_public(key).
+    pub fn unlock_key() -> String {
+        crate::model::keyring::unlock_key()
+    }
+
+    #[staticmethod]
+    /// The public half (age1pq1...) of an unlock key: what a keyring is sealed to.
+    pub fn unlock_public(unlock: &str) -> PyResult<String> {
+        crate::model::keyring::unlock_public(unlock).map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    #[staticmethod]
+    /// Seal keys into a keyring (one line of text) that any one of these unlock keys opens: `recipients` are their
+    /// public halves (Doc.unlock_public), and `keys` has each key by name with the hosts it may go to.
+    /// Ex. `Doc.seal_keyring([public], {'openai': {'key': os.environ['OPENAI_API_KEY'], 'hosts': ['api.openai.com']}})`
+    pub fn seal_keyring(py: Python<'_>, recipients: Vec<String>, keys: &Bound<'_, PyDict>) -> PyResult<String> {
+        let json: String = py.import("json")?.call_method1("dumps", (keys,))?.extract()?;
+        let keys: std::collections::BTreeMap<String, crate::model::keyring::KeyringEntry> = serde_json::from_str(&json)
+            .map_err(|_| PyValueError::new_err("seal_keyring needs each key as {'key': str, 'hosts': [str]}"))?;
+        crate::model::keyring::seal_keyring(&recipients, keys).map_err(|error| PyValueError::new_err(error.to_string()))
     }
 
     #[staticmethod]

@@ -46,6 +46,10 @@ pub mod cautious;
 
 pub mod seal;
 
+#[cfg(feature = "age_encrypt")]
+/// Keyrings: many keys for HTTP requests in one sealed string, opened by any one of several unlock keys.
+pub mod keyring;
+
 pub(crate) mod shape;
 
 #[cfg(feature = "ai")]

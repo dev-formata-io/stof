@@ -225,14 +225,7 @@ fn document_secret(graph: &mut Graph, name: &str, key: &str, hosts: Val) -> Resu
     if listed.is_empty() {
         return Err(Error::HttpArgs(format!("the key '{name}' needs the hosts it may go to (Ex. Http::secret('{name}', key, ['api.example.com']))")));
     }
-    if graph.http_secrets.as_ref().and_then(|secrets| secrets.get(name)).is_some_and(|secret| !secret.document) {
-        return Ok(()); // the host's key wins
-    }
-    graph.http_secret(name, key, listed);
-    if let Some(secret) = graph.http_secrets.as_mut().and_then(|secrets| Arc::make_mut(secrets).get_mut(name)) {
-        secret.document = true;
-    }
-    Ok(())
+    graph.http_document_secret(name, key, &listed)
 }
 
 #[cfg(feature = "http")]

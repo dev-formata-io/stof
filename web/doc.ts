@@ -18,7 +18,7 @@
 // providers (aiProvider) in ai.ts, and logging in to MCP servers (mcpLogin) in mcp.ts.
 
 // @deno-types="./pkg/stof.d.ts"
-import init, { Stof, StofFunc, StofTask, stofOutline, stofEdit, stofSign, stofVerify, stofPublicKey, stofGenerateKey, stofWakeListener } from './pkg/stof.js';
+import init, { Stof, StofFunc, StofTask, stofOutline, stofEdit, stofSign, stofVerify, stofPublicKey, stofGenerateKey, stofWakeListener, stofUnlockKey, stofUnlockPublic, stofSealKeyring, stofOpenKeyring } from './pkg/stof.js';
 import { type HostKey, type HostNetwork, HostStreams, KEY_NAME, stofFetch, stofNext, stofStream, streamId } from './http.js';
 import { AiHost, type AiProvider } from './ai.js';
 import { mcpLogin, mcpRefresh, type McpLoginOptions, type McpTokens } from './mcp.js';
@@ -440,7 +440,7 @@ export interface StofProcOptions {
  * Stof document.
  */
 export class StofDoc {
-    static readonly VERSION = '0.14.8';
+    static readonly VERSION = '0.14.9';
     private static initialized?: Promise<unknown>;
     /** The engine's WebAssembly memory, once initialized (crashedError looks at how full it is). */
     private static memory?: WebAssembly.Memory;
@@ -789,6 +789,19 @@ export class StofDoc {
     }
 
 
+    /**
+     * Open a keyring (StofDoc.sealKeyring, or Keyring::seal in Stof) with any one of these unlock keys, and give this
+     * document its keys as secret() does: code uses them with Http.secret(name), for their own hosts only, and never
+     * sees them. Returns the keys' names. Throws when none of the unlock keys opens it.
+     * Ex. doc.keyring(process.env.STOF_KEYRING, unlockKeys)
+     */
+    keyring(keyring: string, unlock: string | string[]): string[] {
+        const keys = JSON.parse(stofOpenKeyring(keyring, typeof unlock === 'string' ? [unlock] : unlock)) as Record<string, { key: string; hosts: string[] }>;
+        for (const [name, entry] of Object.entries(keys)) this.secret(name, entry.key, entry.hosts);
+        return Object.keys(keys);
+    }
+
+
     /** Remove a key given with secret(): requests that use it fail from now on. Returns whether there was one. */
     removeSecret(name: string): boolean {
         return this.keys.delete(name);
@@ -900,6 +913,32 @@ export class StofDoc {
      */
     digest(path: string, fields: boolean = false): string {
         return this.stof.digest(path, fields);
+    }
+
+
+    /**
+     * A new unlock key for keyrings (AGE-SECRET-KEY-PQ-1..., an age post-quantum identity). Keep it apart from the
+     * keyring, and seal keyrings to StofDoc.unlockPublic(key). The same as Keyring::generate() in Stof.
+     */
+    static unlockKey(): string {
+        return stofUnlockKey();
+    }
+
+
+    /** The public half (age1pq1...) of an unlock key: what a keyring is sealed to. It can't open anything. */
+    static unlockPublic(unlock: string): string {
+        return stofUnlockPublic(unlock);
+    }
+
+
+    /**
+     * Seal keys into a keyring (one line of text, `stof-keyring-1:...`) that any one of these unlock keys opens:
+     * `recipients` are their public halves (StofDoc.unlockPublic), and `keys` has each key by name with the hosts it
+     * may go to. Seal where the keys already are, so they never pass through whoever keeps the unlock keys.
+     * Ex. StofDoc.sealKeyring([publicHalf], { openai: { key: process.env.OPENAI_API_KEY, hosts: ['api.openai.com'] } })
+     */
+    static sealKeyring(recipients: string | string[], keys: Record<string, { key: string; hosts: string[] }>): string {
+        return stofSealKeyring(typeof recipients === 'string' ? [recipients] : recipients, JSON.stringify(keys));
     }
 
 

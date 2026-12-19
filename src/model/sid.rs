@@ -78,7 +78,7 @@ pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
 /// `len` random bytes straight from the OS's secure generator (`getrandom`; the browser's crypto in the wasm build).
 pub(crate) fn os_random(len: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; len];
-    getrandom::getrandom(&mut bytes).expect("the OS's random generator is unavailable");
+    getrandom::fill(&mut bytes).expect("the OS's random generator is unavailable");
     bytes
 }
 

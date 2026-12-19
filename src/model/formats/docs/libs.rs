@@ -37,6 +37,7 @@ pub fn insert_lib_documentation(graph: &mut Graph) {
     md_lib(graph);
     time_lib(graph);
     key_lib(graph);
+    keyring_lib(graph);
     fs_lib(graph);
     http_lib(graph);
     pdf_lib(graph);
@@ -328,6 +329,33 @@ fn main() {
     pln(Key::verify(public, 'orders/v1', order, signature));                    // true
     pln(Key::verify(public, 'orders/v1', order.replace('2', '20'), signature)); // false: changed
     pln(Key::verify(public, 'refunds/v1', order, signature));                   // false: another purpose
+}
+```
+"#.into());
+}
+
+/// Keyring.
+fn keyring_lib(graph: &mut Graph) {
+    graph.insert_libdoc(literal!("Keyring"),
+r#"# Keyring Library (Keyring)
+One secret for many keys: a keyring is the keys for HTTP requests (`Http::secret`), each with the hosts it may go to, sealed into one line of text (`stof-keyring-1:...`). Any one of the unlock keys it was sealed to opens it. Keep the keyring and the unlock keys in different places (Ex. the keyring in a server's environment, the unlock keys in a policy a service sends it): neither gives a key alone, and removing an unlock key from where it's kept stops the keyring opening with it.
+
+Make unlock keys (`Keyring::generate`) and share their public halves (`Keyring::public`). Seal keys to those (`Keyring::seal`) where the keys already are, so they never pass through the service that keeps the unlock keys. Open a keyring (`Keyring::open`) to give the document its keys: code uses them with `Keyring::secret(name)` (the same as `Http::secret(name)`) and never sees them. Hosts open keyrings too (`Graph::http_keyring`, `StofDoc.keyring`, `Doc.keyring`), as the host's own keys.
+
+Unlock keys are age post-quantum identities (hybrid ML-KEM-768 and X25519). A keyring is about 2KB bigger for each unlock key it's sealed to (about 4.5KB for two). Adding an unlock key means sealing the keyring again, so seal to a spare. Opening a keyring reads it as data only: it never runs code. Requires the "age_encrypt" feature (the JavaScript SDK and the Python package have it).
+
+## Example Usage
+```rust
+#[main]
+fn main() {
+    const unlock = Keyring::generate();             // kept apart from the keyring
+    const spare = Keyring::generate();              // for when the first is replaced
+    const keyring = Keyring::seal([Keyring::public(unlock), Keyring::public(spare)], {
+        'openai': { 'key': 'sk-openai', 'hosts': ['api.openai.com'] },
+    });
+
+    pln(Keyring::open(keyring, [unlock]));          // ['openai']
+    const placeholder = Keyring::secret('openai');  // the key goes in its place, for api.openai.com only
 }
 ```
 "#.into());

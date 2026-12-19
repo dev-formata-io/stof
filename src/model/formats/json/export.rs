@@ -51,7 +51,7 @@ pub(crate) fn json_string(graph: &Graph, val: Val) -> String {
 }
 
 /// Get a JSON value from a Val.
-fn json_value(graph: &Graph, val: Val) -> Value {
+pub(crate) fn json_value(graph: &Graph, val: Val) -> Value {
     match val {
         Val::Void |
         Val::Null => Value::Null,

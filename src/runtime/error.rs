@@ -368,6 +368,8 @@ pub enum Error {
     ImageFromBlob,
 
     AgeNoMatchingKeys,
+    /// A keyring couldn't be sealed or opened (see `model::keyring`).
+    Keyring(String),
 
     /*****************************************************************************
      * Tuple Lib Errors.
@@ -725,6 +727,7 @@ impl Error {
             Self::FormatFileImportNotAllowed => "file imports are not allowed: this host hasn't given documents file system access (Graph::allow_system(), doc.allow_system() in Python, or the CLI)".into(),
             Self::FormatFileExportNotAllowed => "file exports are not allowed: this host hasn't given documents file system access (Graph::allow_system(), doc.allow_system() in Python, or the CLI)".into(),
             Self::AgeNoMatchingKeys => "no matching keys to decrypt this data".into(),
+            Self::Keyring(msg) => format!("keyring: {msg}"),
             Self::MapConstructor(msg) => format!("map(): {msg}"),
 
             _ => {

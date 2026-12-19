@@ -6,7 +6,7 @@ import pkg '@github' as GitHub;
 import pkg 'official/ai' as self.AiPackage; // built into the crate and the JavaScript SDK (generate_ai)
 
 /// Current version.
-const version: 0.14.8
+const version: 0.14.9
 
 /// Cargo.toml definition.
 Cargo cargo: {
@@ -127,7 +127,7 @@ Cargo cargo: {
     }
 
     dependencies: {
-        base64: 0.22.1
+        base64: 0.23.1
         bincode: 1.3.3
         indexmap: {
             version: 2.14.2
@@ -152,18 +152,18 @@ Cargo cargo: {
             version: 1.0.0
             features: ['serde']
         }
-        sha2: 0.10.9
-        ed25519-dalek: 2.2.0
+        sha2: 0.11.3
+        ed25519-dalek: 3.0.0
         quick-xml: {
-            version: 0.41.0
+            version: 0.42.0
             optional: true
         }
         compact_str: {
-            version: 0.9.1
+            version: 0.10.0
             features: ['serde']
         }
         lopdf: {
-            version: 0.45.0
+            version: 0.48.0
             features: ['serde']
             optional: true
         }
@@ -181,17 +181,17 @@ Cargo cargo: {
         }
         serde_yaml: 0.9.34
         toml: {
-            version: 0.9.12
+            version: 1.2.3
             features: ['preserve_order']
         }
         typetag: 0.2.23
         urlencoding: 2.1.3
         walkdir: {
-            version: 2.5.0
+            version: 3.1.1
             optional: true
         }
         zip: {
-            version: 4.6.1
+            version: 9.10.0
             optional: true
             // only what pkg reads and writes: no getrandom 0.3, no C codecs (wasm builds)
             default-features: false
@@ -225,7 +225,7 @@ Cargo cargo: {
             features: ['serde', 'arc_lock']
         }
         age: {
-            version: 0.11.5
+            version: 0.13.0
             optional: true
             features: ['web-sys'] // use web_sys::SystemTime when wasm target
         }
@@ -285,10 +285,10 @@ Cargo cargo: {
             version: 0.3.106
             optional: true
         }
-        /// random bytes from the OS (ids, Std.nanoid and Std.random, seal keys); 'js' for the wasm build
+        /// random bytes from the OS (ids, Std.nanoid and Std.random, seal keys, age's keys); 'wasm_js' for the wasm build
         getrandom: {
-            version: 0.2.17
-            features: ['js']
+            version: 0.4.4
+            features: ['wasm_js']
         }
         web-sys: {
             version: 0.3.106

@@ -604,6 +604,10 @@ opened it returns (a later call can read it); a call that fails or is stopped cl
 Signature Version 4) with a host key the code never sees. `await` binds to the value after it, like `typeof`: `await Http::next(resp) == null` compares the result.
 Keys a document uses but can't read: the host gives `secret(name, key, hosts)` (`graph.http_secret`, `doc.secret`),
 and code puts `Http::secret(name)` in a header or `bearer`; the key goes only to its hosts (anything else fails).
+Many keys as one secret: a keyring (`stof-keyring-1:...`) holds keys with their hosts, sealed to the public halves of
+unlock keys (`Keyring::generate`, `Keyring::public`, `Keyring::seal(recipients, {'name': {'key': .., 'hosts': [..]}})`).
+Any one unlock key opens it and gives its keys as `Http::secret` keys (`Keyring::secret(name)` is the same placeholder): `Keyring::open(keyring, unlock)` in a document
+(returns the names), `doc.keyring(keyring, unlock)` on the host (`graph.http_keyring`). Unlock keys are post-quantum age keys.
 Stopping a call from the host: `const p = doc.procCall(path, [args])` then `doc.exit(p.id)`, `await p.result` (JS), `doc.call(.., id='run-1')` then
 `doc.exit('run-1')` from another thread (Python), `Runtime::call_stoppable(.., Some(token))` + `token.stop()` (Rust).
 A long call's own time limit in place of the document's: `doc.procCall(path, [args], { timeout: ms | null })` (JS), `doc.call(.., timeout=secs)` (Python, `math.inf` for none), `CallToken::with_limit(..)` (Rust).
