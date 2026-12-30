@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.14.10
+
+A lasting memory limit for sealed parts, so a plugin that keeps a little more on every call can't fill the process's
+memory, and a BSTF merge that keeps what both copies added, as merging Stof text does. Untrusted source can declare
+lists in attributes, `{}` alone is a document, and parsing warns when a for loop hides one of your variables.
+
+### New
+
+- **A memory limit for a sealed part, from call to call.** `seal(plugin, reads = [], memory = 10MB)` (in JavaScript
+  `doc.seal(path, { reads: [], memory: 10_000_000 })`, in Python `doc.seal(path, reads=[], memory=10_000_000)`) limits
+  what the part keeps between calls, with what its code uses while it runs. A document's memory limit starts over with
+  each call, so a plugin that kept a little more every time could fill the process's memory. A part that goes over
+  fails with an error only code outside it can catch, and can't run again until something outside drops some of what it
+  holds. What it keeps in objects from `writes` counts too. It's an estimate, within about a third of what's really
+  used. `sealed(..)` lists it as `memory`.
+- **A warning when a for loop hides a variable.** A loop has its own `iterable`, `length`, `index`, `first`, and
+  `last`, so in `fn f(last: str) { for (const x in list) { pln(last); } }`, `last` is the loop's. That's unchanged,
+  but parsing warns about it now.
+
+### Changes
+
+- **Merging BSTF gives what merging Stof text gives.** Parsing a BSTF copy of a document into another copy of it (both
+  changed since) used to replace whole objects, so functions, fields, and objects that only the receiving copy had
+  were lost. Now they stay, objects both have are merged, and what both have becomes the incoming one's, as it always
+  has in the text formats. So a field deleted in the incoming copy isn't deleted by the merge: drop it (or the object)
+  first to replace it whole.
+
+### Fixes
+
+- Untrusted source can have lists, sets, and maps of literals in attributes, and empty lists in fields
+  (`cities: []` was refused as not a literal).
+- `{}` alone is an empty document, and `root Name {}` an empty root (both failed to parse).
+- `last` is true for the only item of a one-item list in a for loop.
+
 ## 0.14.9
 
 Keyrings: many keys for HTTP requests as one secret, opened by any one of several post-quantum unlock keys. The new

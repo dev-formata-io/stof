@@ -360,7 +360,8 @@ export class Stof {
      * its code reaches only itself and those objects; with `hosts`, its Http.fetch reaches only those hosts; with
      * `libs`, it calls only those libraries (host libraries included); with `time` (ms), it runs for at most that
      * long each time it's entered; with `calls` (function paths), those functions are its gates: it may call them,
-     * and they run unconfined (see `model::seal::Confine`); with `writes` (paths), it may change those objects too.
+     * and they run unconfined (see `model::seal::Confine`); with `writes` (paths), it may change those objects too;
+     * with `memory` (bytes), what it holds from call to call and uses while it runs stays under that.
      * @param {string} path
      * @param {boolean | null} [fields]
      * @param {string | null} [expected]
@@ -373,13 +374,15 @@ export class Stof {
      * @param {number | null} [time]
      * @param {string[] | null} [calls]
      * @param {string[] | null} [writes]
+     * @param {number | null} [memory]
      * @returns {string}
      */
-    seal(path, fields, expected, public_key, signature, removable, reads, hosts, libs, time, calls, writes) {
-        let deferred12_0;
-        let deferred12_1;
+    seal(path, fields, expected, public_key, signature, removable, reads, hosts, libs, time, calls, writes, memory) {
+        let deferred13_0;
+        let deferred13_1;
         try {
             const val10 = +(isLikeNone(time) ? 0 : time);
+            const val11 = +(isLikeNone(memory) ? 0 : memory);
             let ptr0, len0, ptr1, len1, ptr2, len2, ptr3, len3, ptr4, len4, ptr5, len5, ptr6, len6, ptr7, len7, ptr8, len8;
             try {
                 ptr0 = passStringToWasm0(path, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -412,23 +415,23 @@ export class Stof {
                 if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
                 throw e;
             }
-            const ret = wasm.stof_seal(this.__wbg_ptr, ptr0, len0, isLikeNone(fields) ? 0xFFFFFF : fields ? 1 : 0, ptr1, len1, ptr2, len2, ptr3, len3, isLikeNone(removable) ? 0xFFFFFF : removable ? 1 : 0, ptr4, len4, ptr5, len5, ptr6, len6, !isLikeNone(time), val10, ptr7, len7, ptr8, len8);
-            var ptr11 = ret[0];
-            var len11 = ret[1];
+            const ret = wasm.stof_seal(this.__wbg_ptr, ptr0, len0, isLikeNone(fields) ? 0xFFFFFF : fields ? 1 : 0, ptr1, len1, ptr2, len2, ptr3, len3, isLikeNone(removable) ? 0xFFFFFF : removable ? 1 : 0, ptr4, len4, ptr5, len5, ptr6, len6, !isLikeNone(time), val10, ptr7, len7, ptr8, len8, !isLikeNone(memory), val11);
+            var ptr12 = ret[0];
+            var len12 = ret[1];
             if (ret[3]) {
-                ptr11 = 0; len11 = 0;
+                ptr12 = 0; len12 = 0;
                 throw takeFromExternrefTable0(ret[2]);
             }
-            deferred12_0 = ptr11;
-            deferred12_1 = len11;
-            return getStringFromWasm0(ptr11, len11);
+            deferred13_0 = ptr12;
+            deferred13_1 = len12;
+            return getStringFromWasm0(ptr12, len12);
         } finally {
-            wasm.__wbindgen_free(deferred12_0, deferred12_1, 1);
+            wasm.__wbindgen_free(deferred13_0, deferred13_1, 1);
         }
     }
     /**
      * How an object (a path, or a type as "<Name>") is sealed, as JSON: { part, fields, removable, confined:
-     * [{ reads, hosts, libs, time, calls }] }, or null when it isn't sealed.
+     * [{ reads, writes, hosts, libs, time, memory, calls }] }, or null when it isn't sealed.
      * @param {string} path
      * @returns {string | undefined}
      */
@@ -1600,7 +1603,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 11500, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 11520, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_26c57cbb138093fd___convert__closures_____invoke___wasm_bindgen_26c57cbb138093fd___JsValue__core_608f92abc48d28da___result__Result_____wasm_bindgen_26c57cbb138093fd___JsError___true_);
             return ret;
         },

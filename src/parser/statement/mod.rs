@@ -18,7 +18,7 @@ use std::sync::Arc;
 use imbl::{vector, Vector};
 use nom::{branch::alt, combinator::map, character::complete::{char, multispace0}, combinator::{opt, value}, multi::fold_many0, sequence::{delimited, pair, preceded, terminated}, IResult, Parser};
 use crate::parser::ident::keyword;
-use crate::{parser::{source, doc::{StofParseError, err_fail, note_statement_error}, expr::expr, statement::{assign::assign, declare::{declare_statement, declare_using_var}, forin::for_in_loop, fors::for_loop, ifs::if_statement, switch::switch_statement, trycatch::try_catch_statement, whiles::{break_statement, continue_statement, loop_statement, while_statement}}, whitespace::whitespace}, runtime::{instruction::{Instruction, Instructions}, instructions::{empty::EmptyIns, ret::RetIns, Base, POP_STACK, POP_SYMBOL_SCOPE, PUSH_SYMBOL_SCOPE, SUSPEND}, Type}};
+use crate::{parser::{source, doc::{StofParseError, err_fail, note_statement_error}, expr::expr, statement::{assign::assign, declare::{declare_statement, declare_using_var, end_scope, scope_start}, forin::for_in_loop, fors::for_loop, ifs::if_statement, switch::switch_statement, trycatch::try_catch_statement, whiles::{break_statement, continue_statement, loop_statement, while_statement}}, whitespace::whitespace}, runtime::{instruction::{Instruction, Instructions}, instructions::{empty::EmptyIns, ret::RetIns, Base, POP_STACK, POP_SYMBOL_SCOPE, PUSH_SYMBOL_SCOPE, SUSPEND}, Type}};
 
 pub mod declare;
 pub mod assign;
@@ -33,11 +33,14 @@ pub mod trycatch;
 /// Parse a block of statements.
 pub fn block(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
     let (input, _) = whitespace(input)?;
-    let (input, mut statements) = delimited(
+    let scope = scope_start();
+    let res = delimited(
         char('{'), 
         multistatements,
         preceded(whitespace, char('}'))
-    ).parse(input)?;
+    ).parse(input);
+    end_scope(scope);
+    let (input, mut statements) = res?;
     if statements.is_empty() { return Ok((input, Default::default())); }
 
     statements.push_front(PUSH_SYMBOL_SCOPE.clone());
@@ -80,7 +83,11 @@ fn multistatements(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, S
 
 /// Parse a singular statement into instructions.
 pub fn statement(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
+    let scope = scope_start();
     let res = crate::parser::doc::nested(input, || statement_inner(input));
+    // only a declaration leaves variables in scope for the statements after it
+    let declares = res.is_ok() && whitespace(input).is_ok_and(|(input, _)| ["let", "const", "using"].iter().any(|word| keyword(word).parse(input).is_ok()));
+    if !declares { end_scope(scope); }
     if let Err(nom::Err::Error(error)) = &res {
         note_statement_error(error); // blocks drop this error: keep the furthest for the report
     }

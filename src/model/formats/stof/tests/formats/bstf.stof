@@ -108,6 +108,49 @@ fn bstf_reimport_copies() {
 }
 
 #[test]
+/// Two copies of a document that changed apart merge as they do in Stof text: each keeps what only it has (functions,
+/// fields, objects, at every depth), and what both have is the incoming one's.
+fn bstf_merge_keeps_both() {
+    const source = `plug: {
+        ticks: 0
+        sub: { z: 1 }
+        fn step() -> int { self.ticks += 1; self.ticks }
+    }`;
+    for (const format in ['bstf', 'stof']) {
+        using original = new {};
+        parse(source, original);
+        const bytes = blobify('bstf', original);
+        using mine = new {};
+        parse(bytes, mine, 'bstf');
+        using theirs = new {};
+        parse(bytes, theirs, 'bstf');
+
+        parse('plug: { ticks: 10, only_mine: 1, my_obj: { a: 1 }, sub: { mine: 2 } fn mine() -> int { 7 } }', mine);
+        parse('plug: { ticks: 3, only_theirs: 1, their_obj: { b: 1 }, sub: { theirs: 3 } fn theirs() -> int { 8 } }', theirs);
+        assert_eq(mine.plug.mine(), 7);
+
+        if (format == 'bstf') parse(blobify('bstf', theirs), mine, 'bstf');
+        else parse('plug: { ticks: 3, only_theirs: 1, their_obj: { b: 1 }, sub: { theirs: 3 } fn theirs() -> int { 8 } }', mine);
+
+        assert_eq(mine.plug.mine(), 7, format);
+        assert_eq(mine.plug.theirs(), 8, format);
+        assert_eq(mine.plug.only_mine, 1, format);
+        assert_eq(mine.plug.only_theirs, 1, format);
+        assert_eq(mine.plug.my_obj.a, 1, format);
+        assert_eq(mine.plug.their_obj.b, 1, format);
+        assert_eq(mine.plug.sub.z, 1, format);
+        assert_eq(mine.plug.sub.mine, 2, format);
+        assert_eq(mine.plug.sub.theirs, 3, format);
+        assert_eq(mine.plug.ticks, 3, 'what both have is the incoming one, older or not');
+        assert_eq(mine.plug.step(), 4, format);
+
+        // the document it came from isn't part of it
+        mine.plug.their_obj.b = 5;
+        assert_eq(theirs.plug.their_obj.b, 1, format);
+    }
+}
+
+#[test]
 /// bstz is bstf compressed: it loads as bstf does (parse detects it, either format name works), and repetitive
 /// documents shrink a lot (the built-in AI package is about a tenth the size).
 fn bstz_round_trip() {

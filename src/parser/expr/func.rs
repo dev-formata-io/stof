@@ -18,7 +18,7 @@ use std::sync::Arc;
 use imbl::vector;
 use nom::{branch::alt, bytes::complete::tag, character::complete::multispace0, combinator::{map, opt}, sequence::{delimited, preceded, terminated}, IResult, Parser};
 use rustc_hash::FxHashMap;
-use crate::{parser::statement::declare::{note_declared, used_names_len, used_names_since}, model::{DataRef, Func, ARROW_FUNC_ATTR, ASYNC_FUNC_ATTR}, parser::{source, doc::StofParseError, expr::expr, func::{any_parameter, return_keyword}, statement::block, types::parse_type, whitespace::{paren_list, whitespace}}, runtime::{instruction::{Instruction, Instructions}, instructions::func::FuncLit, Type, Val}};
+use crate::{parser::statement::declare::{end_scope, note_declared, scope_start, used_names_len, used_names_since}, model::{DataRef, Func, ARROW_FUNC_ATTR, ASYNC_FUNC_ATTR}, parser::{source, doc::StofParseError, expr::expr, func::{any_parameter, return_keyword}, statement::block, types::parse_type, whitespace::{paren_list, whitespace}}, runtime::{instruction::{Instruction, Instructions}, instructions::func::FuncLit, Type, Val}};
 
 
 /// Arrow function "literal" value.
@@ -27,6 +27,7 @@ pub fn func_expr(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofParseEr
     let start = input;
     let (input, async_fn) = opt(terminated(tag("async"), multispace0)).parse(input)?;
     let (input, params) = paren_list(input, any_parameter)?;
+    let scope = scope_start();
     for param in &params { note_declared(param.name.as_ref()); } // visible to the arrow body
     let (input, return_type) = opt(preceded(delimited(multispace0, alt((tag(":"), tag("->"))), multispace0), parse_type)).parse(input)?;
     let (input, _) = delimited(multispace0, tag("=>"), multispace0).parse(input)?;
@@ -35,6 +36,7 @@ pub fn func_expr(input: &str) -> IResult<&str, Arc<dyn Instruction>, StofParseEr
         block,
         map(preceded(return_keyword, expr), |ins| vector![ins]) // an optional `return` (Ex. `(x) => return x * 2`)
     )).parse(input)?;
+    end_scope(scope);
 
     let mut rtype = Type::Void;
     if let Some(ty) = return_type {

@@ -243,42 +243,47 @@ impl Format for BstfFormat {
         let bytes = if bytes.starts_with(b"PK\x03\x04") { decompress(&bytes, graph.max_memory)? } else { bytes };
         match crate::model::cautious::bincode_deserialize::<Graph>(bytes.as_ref()) {
             Ok(mut imported) => {
-                // Imported into an object: objects and data whose IDs are already in this document (Ex. diffing a policy
-                // with its own export) get new IDs, instead of overwriting the existing ones.
-                if node.is_some() {
-                    imported.reassign_ids_used_in(graph);
+                // Where it goes: into the object given, its main root (or the only root, for an object exported on its
+                // own: blobify('bstf', self.package)); otherwise, each root into the root with its name
+                let mut merges = Vec::new();
+                match &node {
+                    Some(node) => {
+                        let source = match imported.main_root() {
+                            Some(main) => Some(main),
+                            None if imported.roots.len() == 1 => imported.roots.iter().next().cloned(),
+                            None => None,
+                        };
+                        if let Some(source) = source { merges.push((source, node.clone())); }
+                    },
+                    None => for root in &imported.roots {
+                        if let Some(existing) = root.node_name(&imported).and_then(|name| graph.find_root_named(name)) {
+                            merges.push((root.clone(), existing));
+                        }
+                    },
                 }
+
+                // Object fields that are already there are continued into (as parsing Stof source does). Imported into
+                // an object, everything else is a copy: objects and data whose IDs are already in this document (Ex.
+                // diffing a policy with its own export) get new IDs, instead of overwriting the existing ones.
+                imported.merge_ids(graph, &merges, node.is_some());
 
                 // Insert types
                 for (k, v) in &imported.typemap {
                     for nref in v {
+                        // (not the object it's imported into, which isn't that type: it only takes what's in it)
+                        if merges.iter().any(|(source, dest)| nref == dest && source != dest) { continue; }
                         graph.insert_type(k, nref);
                     }
                 }
 
-                if let Some(node) = node {
-                    // absorb the main root onto this graph node (or the only root, for an object exported on its own:
-                    // blobify('bstf', self.package))
-                    let source = match imported.main_root() {
-                        Some(main) => Some(main),
-                        None if imported.roots.len() == 1 => imported.roots.iter().next().cloned(),
-                        None => None,
-                    };
-                    if let Some(source) = source.and_then(|source| source.node(&imported)) {
-                        graph.absorb_external_node(&imported, source, &node, true);
-                    }
-                } else {
-                    // insert all roots into the graph
-                    for import_root in &imported.roots {
-                        if let Some(import_root_name) = import_root.node_name(&imported) {
-                            if let Some(existing_root) = graph.find_root_named(&import_root_name) {
-                                if let Some(import_root_node) = import_root.node(&imported) {
-                                    graph.absorb_external_node(&imported, import_root_node, &existing_root, true);
-                                }
-                            } else if let Some(import_root_node) = import_root.node(&imported) {
-                                graph.insert_external_node(&imported, import_root_node, None, None, None);
-                            }
-                        }
+                for (_, dest) in &merges { // each source has its destination's ID now
+                    if let Some(source) = dest.node(&imported) { graph.absorb_external_node(&imported, source, dest, true); }
+                }
+                if node.is_none() {
+                    // the other roots are new ones
+                    for root in &imported.roots {
+                        if merges.iter().any(|(_, dest)| dest == root) { continue; }
+                        if let Some(root) = root.node(&imported) { graph.insert_external_node(&imported, root, None, None, None); }
                     }
                 }
                 Ok(())

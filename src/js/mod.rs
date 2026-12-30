@@ -618,8 +618,9 @@ impl Stof {
     /// its code reaches only itself and those objects; with `hosts`, its Http.fetch reaches only those hosts; with
     /// `libs`, it calls only those libraries (host libraries included); with `time` (ms), it runs for at most that
     /// long each time it's entered; with `calls` (function paths), those functions are its gates: it may call them,
-    /// and they run unconfined (see `model::seal::Confine`); with `writes` (paths), it may change those objects too.
-    pub fn seal(&self, path: &str, fields: Option<bool>, expected: Option<String>, public_key: Option<String>, signature: Option<String>, removable: Option<bool>, reads: Option<Vec<String>>, hosts: Option<Vec<String>>, libs: Option<Vec<String>>, time: Option<f64>, calls: Option<Vec<String>>, writes: Option<Vec<String>>) -> Result<String, String> {
+    /// and they run unconfined (see `model::seal::Confine`); with `writes` (paths), it may change those objects too;
+    /// with `memory` (bytes), what it holds from call to call and uses while it runs stays under that.
+    pub fn seal(&self, path: &str, fields: Option<bool>, expected: Option<String>, public_key: Option<String>, signature: Option<String>, removable: Option<bool>, reads: Option<Vec<String>>, hosts: Option<Vec<String>>, libs: Option<Vec<String>>, time: Option<f64>, calls: Option<Vec<String>>, writes: Option<Vec<String>>, memory: Option<f64>) -> Result<String, String> {
         let mut graph = self.graph_mut()?;
         let calls = match calls {
             Some(paths) => Some(graph.seal_calls(&paths).map_err(|error| error.to_string())?),
@@ -630,7 +631,8 @@ impl Stof {
             Some(ms) => Some(web_time::Duration::from_micros((ms * 1000.0) as u64)),
             None => None,
         };
-        let options = SealOptions { fields: fields.unwrap_or(false), removable: removable.unwrap_or(false), reads, writes, hosts, libs, time, calls };
+        let memory = memory.map(crate::model::seal::seal_memory).transpose().map_err(|error| error.to_string())?;
+        let options = SealOptions { fields: fields.unwrap_or(false), removable: removable.unwrap_or(false), reads, writes, hosts, libs, time, memory, calls };
         let res = match (public_key, signature) {
             (Some(key), Some(signature)) => {
                 if let Some(expected) = &expected {
@@ -648,7 +650,7 @@ impl Stof {
     }
 
     /// How an object (a path, or a type as "<Name>") is sealed, as JSON: { part, fields, removable, confined:
-    /// [{ reads, hosts, libs, time, calls }] }, or null when it isn't sealed.
+    /// [{ reads, writes, hosts, libs, time, memory, calls }] }, or null when it isn't sealed.
     pub fn sealed(&self, path: &str) -> Result<Option<String>, String> {
         let graph = self.graph_ref()?;
         let info = graph.seal_info_path(path).map_err(|error| error.to_string())?;

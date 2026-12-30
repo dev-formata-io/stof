@@ -302,6 +302,16 @@ fn an_object_with_its_own_at() {
 }
 
 #[test]
+/// `first` and `last` hold for the only item of a one-item list too.
+fn first_and_last_of_one() {
+    for (const source in [['a'], ['a', 'b'], ['a', 'b', 'c'], 1]) {
+        const seen = [];
+        for (const x in source) seen.push_back([first, last]);
+        for (const at in seen) assert_eq(at, [index == 0, index == length - 1]);
+    }
+}
+
+#[test]
 fn the_source_can_change_while_it_loops() {
     let source = [1, 2, 3];
     const seen = [];

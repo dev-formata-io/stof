@@ -17,7 +17,7 @@
 use std::sync::Arc;
 use imbl::{vector, Vector};
 use nom::{bytes::complete::tag, branch::alt, character::complete::{char, multispace0, multispace1, satisfy}, combinator::{not, opt, peek}, sequence::{delimited, preceded, terminated}, IResult, Parser};
-use crate::{model::{Func, FuncDoc, Param, SId, ASYNC_FUNC_ATTR, stof_std::intent::INTENT_FUNC_ATTR}, parser::{source, context::ParseContext, info::{Def, DefKind, DefSpan}, doc::{err_fail, StofParseError}, expr::expr, ident::ident, parse_attributes, statement::{block, declare::{clear_used_names, take_declared_names, take_referenced_names}}, types::parse_type, whitespace::{doc_comment, paren_list, whitespace}}, runtime::{instruction::Instruction, instructions::Base, Val}};
+use crate::{model::{Func, FuncDoc, Param, SId, ASYNC_FUNC_ATTR, stof_std::intent::INTENT_FUNC_ATTR}, parser::{source, context::ParseContext, info::{Def, DefKind, DefSpan}, doc::{err_fail, StofParseError}, expr::expr, ident::ident, parse_attributes, statement::{block, declare::{clear_used_names, end_scope, note_declared, take_declared_names, take_hidden_names, take_referenced_names}}, types::parse_type, whitespace::{doc_comment, paren_list, whitespace}}, runtime::{instruction::Instruction, instructions::Base, Val}};
 
 
 /// Parse a function into a parse context.
@@ -69,6 +69,9 @@ pub fn parse_function<'a>(input: &'a str, context: &mut ParseContext) -> IResult
     take_declared_names(); // drop anything declared outside of this function body
     take_referenced_names();
     clear_used_names();
+    take_hidden_names();
+    end_scope(0);
+    for param in &params { note_declared(param.name.as_ref()); }
     let void = return_type.as_ref().is_none_or(|ty| *ty == crate::runtime::Type::Void);
     let (input, instructions) = if input.trim_start().starts_with(';') {
         // declared without a body (`fn noop();`): it gives null (nothing, when it returns nothing), unless something
@@ -92,9 +95,9 @@ pub fn parse_function<'a>(input: &'a str, context: &mut ParseContext) -> IResult
     let value_end = &fn_start[fn_start[..fn_start.len() - input.len()].trim_end().len()..];
     let (input, _) = opt(preceded(multispace0, alt((char(';'), char(','))))).parse(input)?; // like a field's value
     let outer_end = input; // with its separator, like a field's (editing a definition takes it too)
-    let mut var_names = take_declared_names();
-    var_names.extend(params.iter().map(|param| param.name.as_ref().to_string()));
+    let var_names = take_declared_names(); // its parameters too
     let referenced = take_referenced_names();
+    let hidden = take_hidden_names();
 
     // Check do_create_func now after parse
     if !do_create_func {
@@ -102,6 +105,7 @@ pub fn parse_function<'a>(input: &'a str, context: &mut ParseContext) -> IResult
     }
     context.warn_if_vars_shadow_lib(name, &var_names);
     context.check_names(name, &var_names, referenced);
+    context.warn_hidden_by_loops(name, hidden);
 
     func.params = params.into_iter().collect();
     func.return_type = return_type.unwrap_or_default(); // default is void

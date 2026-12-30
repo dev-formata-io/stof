@@ -230,13 +230,14 @@ intent fn reply(ticket: str, tone: str) -> str { `Reply in a ${tone} tone: ${tic
 
 ```stof
 let total = 0;
-for (const x in [1, 2, 3]) total += x * index;      // `index` is the loop position
+for (const x in [1, 2, 3]) total += x * index;      // `index` is the loop position; also `length`, `first`, `last`
 for (let i in 3) total += i;                        // 0, 1, 2
 for (const pair in self.server.fields()) pln(pair[0], pair[1]);
 for (const (key, value) in map) pln(key, value);    // destructure each item (also `{ name } in users`)
 for (let v in &list) v *= 10;                       // `&` iterates by reference (modifies the list)
 while (cond) { if (done) break; continue; }
 const kind = switch (i) { case 4: 'four' default: 'other' };
+// a loop's `index`, `length`, `first`, `last`, and `iterable` hide variables of yours with those names in its body
 const sign = i > 0 ? '+' : '-';
 ^outer for (const a in 3) { for (const b in 3) { if (a * b == 2) break ^outer; } }   // labeled loops
 
@@ -372,6 +373,11 @@ const bin = blobify('bstf', o);      // binary, with functions; parse(bin, targe
 parse('fn hi() -> str { "hi" }', self);   // documents can add code to themselves
 stringify('stof', o)                 // the object as readable Stof (parse it back with 'stof')
 ```
+
+Parsing into an object that has things in it merges, in every format: fields and functions only one side has stay,
+objects both have are merged the same way, and what both have (a field's value, a function) becomes the incoming one's.
+Nothing records which is newer, so parsing an older copy over a newer one puts the old values back: send only what
+changed, or keep what counts up apart (Ex. a field per writer) and add it up.
 
 `stringify('stof', o)` writes Stof a person or a model can read: objects with their types, attributes, and doc
 comments, and values as literals (`1GB`, `set(..)`, `map((k, v))`). Comments and formatting aren't kept, and
@@ -698,7 +704,7 @@ Key::verify(public, 'orders/v1', order, sig);       // true only for these bytes
   'json', msg); const sig = Key::sign(secret, 'messages/v1', box);` and the reader verifies, then
   `Age::parse(reader, box, dest, 'json')`. `Age::parse`/`Age::public` take a `Data<Age>` or the secret key string.
 
-**Confined seals** (`reads`, `writes`, `hosts`, `libs`, `time`, `calls`) are for code that didn't come from you. While its
+**Confined seals** (`reads`, `writes`, `hosts`, `libs`, `time`, `memory`, `calls`) are for code that didn't come from you. While its
 code runs (and everything it calls):
 - It finds only itself and the objects in `reads` (paths or `<Type>`s, looked up each time it's entered; objects in
   Stof are kept as their paths). Anything else finds nothing (null): `root.secrets.x`, `super.x`. Types not listed
@@ -720,6 +726,12 @@ code runs (and everything it calls):
   from entering, waits included (Ex. an `Http.fetch`). Running past it fails with a `sealed: ...` error that only
   code outside the part can catch (a `try` inside it can't keep it going), its gates can't be called, and its
   `sleep` wakes at the limit.
+- It holds at most `memory` (Ex. `10MB`; bytes for a host): what it keeps from call to call (its fields and objects,
+  and those in `writes`) with what its code uses while it runs. The document's own memory limit starts over with each
+  call, so without this a part that keeps a little more every time fills the process. Going over fails with a
+  `sealed: ...` error only code outside can catch, and a part that already holds more can't run until something outside
+  drops some of that. It's an estimate (within about a third), checked after each instruction, so the document's limit
+  still guards a single huge step. A copy of the part has a limit of its own.
 - It runs only while it's called: a process its code spawns and leaves running (an `async` block it doesn't
   await) ends when the call into the part returns.
 - It can never end the process or reach the host's environment: `exit()`, `env`, `env_vars`, `set_env`, and
@@ -741,7 +753,7 @@ goes (a plugin turned on, a tool for one task).
 
 **Inspect:** `sealed(obj)` (Stof map) / `doc.sealed(path)` (JS object, Python dict) / `graph.seal_info(node)`: null
 when not sealed, else `part` (path of the object sealed: this one or one around it), `fields`, `removable`,
-`confined` (list of `{ reads, writes, hosts, libs, time, calls }`; `time` in ms, `calls` as function paths).
+`confined` (list of `{ reads, writes, hosts, libs, time, memory, calls }`; `time` in ms, `memory` in bytes, `calls` as function paths).
 
 **Gates** (`calls`): functions outside the part that its code may call, and that run unconfined, as themselves: an
 API you give it (Ex. one that signs a request with a key the part never sees, or reads one record it may have).
@@ -758,7 +770,7 @@ API you give it (Ex. one that signs a request with a key the part never sees, or
 
 **Untrusted source:** parse code you didn't write with the `untrusted` profile (`parse(src, obj, 'stof',
 'untrusted')`, `doc.parse(src, 'stof', node, 'untrusted')`): declarations only. Nothing runs while it's parsed (field
-and attribute values must be literals; no `#[init]`, no `#[main]`, and no `#[dropped]`, which would run when the host
+and attribute values must be literals, or lists, sets, and maps of them; no `#[init]`, no `#[main]`, and no `#[dropped]`, which would run when the host
 removes it), it imports nothing, and it declares no `#[type]`s (types are found by name across the document), roots,
 or binary data (`data |..|`). Otherwise parsing runs expressions (`leak: root.secrets.key`) before any seal is
 on. Until it's sealed, its functions run confined to nothing (their own object, no libraries, no network, no gates)
@@ -771,7 +783,7 @@ A typical plugin, end to end:
 ```typescript
 doc.parse(pluginSource, 'stof', 'plugins.weather', 'untrusted');  // code you didn't write: declarations only
 doc.parse('api: { quota: root.app.quota_for_plugin }', 'stof', 'plugins.weather'); // its gate (your function)
-doc.seal('plugins.weather', { reads: ['inputs'], hosts: ['api.weather.example'], libs: ['Std', 'Str', 'Http'], time: 2000, calls: ['app.quota_for_plugin'], removable: true });
+doc.seal('plugins.weather', { reads: ['inputs'], hosts: ['api.weather.example'], libs: ['Std', 'Str', 'Http'], time: 2000, memory: 10_000_000, calls: ['app.quota_for_plugin'], removable: true });
 await doc.call('plugins.weather.forecast');                       // sees itself + inputs; fetches one host
 doc.remove('plugins.weather');                                    // when it's turned off
 ```

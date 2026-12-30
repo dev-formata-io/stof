@@ -242,7 +242,7 @@ That's the whole point. A doc sees itself and whatever functions your app hands 
 imports, and network are off by default in every language, and even with network on it can't reach localhost or your
 private network unless you list them. Every call has a time limit (2 minutes by default) and a memory limit (256 MB by
 default), so a runaway doc fails its own call, not your app. For code from somewhere else, parse it as untrusted and
-seal it. (The `stof` CLI turns access on, since it's running your own files.)
+seal it (a seal can also cap how much memory it keeps between calls). (The `stof` CLI turns access on, since it's running your own files.)
 
 **Can models write Stof?**
 Yep. It reads like JSON and JavaScript, which every model already knows, and errors point at the exact line with a

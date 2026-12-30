@@ -289,6 +289,7 @@ impl Instructions {
     pub fn exec(&mut self, env: &mut ProcEnv, graph: &mut Graph, limit: i32) -> Result<ProcRes, Error> {
         // each step is measured on the thread that runs it, and added to what the process has used so far
         let mark = memory::mark();
+        env.step_mark = mark;
         let res = self.exec_step(env, graph, limit, mark);
         env.memory_used += memory::since(mark);
         res
@@ -302,7 +303,7 @@ impl Instructions {
         self.take_pending();
         if self.markers.is_empty() { self.markers.push(None); }
         let keep_count = limit > 0;
-        let mut confined_late = false; // a confined part ran past its own time (an error code outside it can catch)
+        let mut confined_late = false; // a confined part ran past its own time or memory (an error code outside it can catch)
         'exec_loop: loop {
             if keep_count {
                 if limit <= 0 {
@@ -367,14 +368,9 @@ impl Instructions {
                     env.stack.push(Variable::val(Val::Null));
                     return Ok(ProcRes::Done);
                 }
-                // a confined part's own time limit (sealed with `time`), from when it was entered, on a clock that
-                // counts only its own steps (a gate's steps can't hide it): it fails the next instruction, and only
-                // code outside the part can catch it (see below)
-                env.confined_steps += 1;
-                if env.confined_steps >= 64 {
-                    env.confined_steps = 0;
-                    if graph.confined.iter().any(|reach| reach.out_of_time()) { confined_late = true; }
-                }
+                // a confined part's own time and memory limits: past one, the next instruction fails, and only code
+                // outside the part can catch it (see below)
+                if env.confined_step(graph) { confined_late = true; }
             }
 
             // the next instruction: the running frame's, or (when it's done) the one under it
@@ -665,13 +661,13 @@ impl Instructions {
                     }
                     if confined_late {
                         confined_late = false;
-                        Err(Error::Sealed("this sealed part ran past its time limit".into()))
+                        Err(graph.confined_stopped())
                     } else {
                         ins.exec(env, graph)
                     }
                 } else if confined_late {
                     confined_late = false;
-                    Err(Error::Sealed("this sealed part ran past its time limit".into()))
+                    Err(graph.confined_stopped())
                 } else if let Some(call) = call {
                     call.enter(env, graph).map(|_| None)
                 } else if matches!(kind, InsKind::Other | InsKind::CallEnd(_)) {
@@ -744,10 +740,10 @@ impl Instructions {
                         }
                     },
                     Err(error) => {
-                        // a confined part out of time can't catch that (or anything else) itself: only a try opened
-                        // outside it (below the call depth it was entered at) catches
+                        // a confined part out of time (or over its memory) can't catch that (or anything else) itself:
+                        // only a try opened outside it (below the call depth it was entered at) catches
                         let floor = if graph.confined.is_empty() { None } else {
-                            env.confines.iter().filter(|(_, _, reach)| reach.out_of_time()).map(|(depth, _, _)| *depth).min()
+                            env.confines.iter().filter(|(_, _, reach)| reach.stopped().is_some()).map(|(depth, _, _)| *depth).min()
                         };
                         let mut caught = None;
                         while let Some((tag, depth)) = env.try_stack.pop() {
@@ -763,6 +759,7 @@ impl Instructions {
                                 // left to catch it). Only here: a part that catches its own errors keeps its clock.
                                 env.confined_steps = 0;
                                 confined_late = false;
+                                env.unwinding = 64;
                             }
                             self.forward_to(&try_tag);
                             // the readable message under the catch value: `catch (e, message)` takes both, and

@@ -28,7 +28,8 @@
 //!
 //! The JavaScript and Python builds install `StofAlloc`. A Rust host can install it too (it wraps the system
 //! allocator); without it, only the one-big-step checks apply. Memory a call keeps (Ex. fields it sets) counts
-//! against that call only; the next call starts from zero.
+//! against that call only; the next call starts from zero. What a sealed part may keep between calls has a
+//! limit of its own (`SealOptions::memory`, see `model::footprint`).
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
@@ -118,6 +119,18 @@ unsafe impl GlobalAlloc for StofAlloc {
 /// allocator.
 pub fn mark() -> usize {
     NET.try_with(|net| net.get()).unwrap_or(0)
+}
+
+/// Is heap growth counted (`StofAlloc` is the global allocator)?
+pub fn counting() -> bool {
+    static COUNTING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COUNTING.get_or_init(|| {
+        let before = mark();
+        let probe = std::hint::black_box(vec![0u8; 64]);
+        let counted = since(before) != 0;
+        drop(probe);
+        counted
+    })
 }
 
 #[inline]

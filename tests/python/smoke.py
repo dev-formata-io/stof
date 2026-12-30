@@ -537,6 +537,23 @@ def untrusted():
         message = str(error)
     assert "Key library isn't one it may use" in message, message
     assert doc.sealed('tool')['confined'][0]['libs'] == ['Str']
+    # what it keeps from call to call counts against its memory limit (the document's own starts over with each call)
+    doc.parse("hoarder: { pile: []\nfn step() -> int { self.pile.push_back('x' * 1000000); self.pile.len() } }", None, 'untrusted')
+    doc.seal('hoarder', reads=[], memory=5_000_000)
+    assert doc.sealed('hoarder')['confined'][0]['memory'] == 5_000_000
+    calls, message = 0, ''
+    while calls < 50 and not message:
+        try:
+            doc.call('hoarder.step'); calls += 1
+        except Exception as error:
+            message = str(error)
+    assert 2 <= calls <= 5 and 'memory limit' in message, f'{calls} calls: {message}'
+    assert doc.call('tool.f', ['Austin']) == 'sunny in Austin'
+    try:
+        doc.seal('hoarder', memory=0); message = 'sealed'
+    except Exception as error:
+        message = str(error)
+    assert 'memory must be more than 0' in message, message
     # into an object by path (not only the main root); a path with no object there is an error, not a quiet no-op
     doc.parse('plugins: { weather: {} }')
     doc.parse("fn forecast() -> str { 'sunny' }", 'plugins.weather', 'untrusted')

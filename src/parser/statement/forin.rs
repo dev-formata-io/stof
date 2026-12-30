@@ -19,7 +19,7 @@ use arcstr::{literal, ArcStr};
 use imbl::{vector, Vector};
 use nom::{branch::alt, bytes::complete::tag, character::complete::{char, multispace0}, combinator::{map, opt}, sequence::{delimited, preceded, terminated}, IResult, Parser};
 use crate::parser::ident::keyword;
-use crate::{parser::statement::declare::{note_declared, pattern}, runtime::instructions::destructure::{DestructureIns, Pattern}, model::stof_std::COPY, parser::{doc::StofParseError, expr::expr, ident::ident, statement::{noscope_block, statement}, types::parse_type, whitespace::whitespace}, runtime::{instruction::{Instruction, Instructions}, instructions::{block::Block, call::FuncCall, forin::{ForInItem, ForInStep}, nullcheck::NullcheckIns, ops::{Op, OpIns}, whiles::WhileIns, Base}, Num, NumT, Type, Val}};
+use crate::{parser::statement::declare::{note_declared, note_loop_names, pattern}, runtime::instructions::destructure::{DestructureIns, Pattern}, model::stof_std::COPY, parser::{doc::StofParseError, expr::expr, ident::ident, statement::{noscope_block, statement}, types::parse_type, whitespace::whitespace}, runtime::{instruction::{Instruction, Instructions}, instructions::{block::Block, call::FuncCall, forin::{ForInItem, ForInStep}, nullcheck::NullcheckIns, ops::{Op, OpIns}, whiles::WhileIns, Base}, Num, NumT, Type, Val}};
 
 
 /// For in loop.
@@ -27,10 +27,12 @@ use crate::{parser::statement::declare::{note_declared, pattern}, runtime::instr
 /// for (const (key, value) in map) {} (destructuring, see `declare::pattern`)
 pub fn for_in_loop(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, StofParseError> {
     let (input, _) = whitespace(input)?;
+    let start = input;
 
     let (input, loop_tag) = opt(terminated(preceded(char('^'), ident), multispace0)).parse(input)?;
     let (input, inner) = preceded(terminated(keyword("for"), multispace0), delimited(char('('), inner_loop, char(')'))).parse(input)?;
-    for name in [inner.varname.as_str(), "iterable", "length", "index", "first", "last"] { note_declared(name); } // loop variables
+    note_loop_names(start.as_ptr() as usize);
+    note_declared(inner.varname.as_str());
     let (input, ins) = alt((
         noscope_block,
         statement
@@ -61,7 +63,12 @@ pub fn for_in_loop(input: &str) -> IResult<&str, Vector<Arc<dyn Instruction>>, S
 
         declare_instructions.push(Arc::new(Base::Literal(Val::Bool(true))));
         declare_instructions.push(Arc::new(Base::DeclareVar(first_var.clone(), Arc::new(Type::Bool))));
-        declare_instructions.push(Arc::new(Base::Literal(Val::Bool(false))));
+        // a single item is the first and the last
+        declare_instructions.push(Arc::new(OpIns {
+            lhs: Arc::new(Base::LoadVariable(length_var.clone(), false, false)),
+            op: Op::Eq,
+            rhs: Arc::new(Base::Literal(Val::Num(Num::Int(1)))),
+        }));
         declare_instructions.push(Arc::new(Base::DeclareVar(last_var.clone(), Arc::new(Type::Bool))));
     }
 

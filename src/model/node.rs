@@ -19,7 +19,7 @@ use colored::Colorize;
 use indexmap::{IndexMap, IndexSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use crate::{model::{DataRef, Graph, NodeRef, SId}, runtime::Val};
+use crate::{model::{DataRef, Field, Graph, NodeRef, SId}, runtime::Val};
 
 
 /// Invalid/dirty new symbol.
@@ -42,7 +42,7 @@ pub const INVALID_NODE_ATTRS: ArcStr = literal!("attributes");
 
 /// Field node attribute.
 /// Used for lazy field creation of nodes.
-const FIELD_NODE_ATTR: ArcStr = literal!("field");
+pub(crate) const FIELD_NODE_ATTR: ArcStr = literal!("field");
 
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -318,6 +318,21 @@ impl Node {
         let old = self.data.insert(name, data);
         self.invalidate_data();
         old
+    }
+
+    /// The child objects a name finds on this node: ones its fields hold (by the field's name), and field nodes that
+    /// don't have their field yet (Ex. from an import).
+    pub(crate) fn named_children(&self, graph: &Graph) -> Vec<(String, NodeRef)> {
+        let mut named = Vec::new();
+        for (name, dref) in &self.data {
+            let Some(obj) = graph.get_stof_data::<Field>(dref).and_then(|field| field.value.try_obj()) else { continue };
+            if self.children.contains(&obj) { named.push((name.clone(), obj)); }
+        }
+        for child in &self.children {
+            let Some(node) = child.node(graph) else { continue };
+            if node.is_field() && !self.data.contains_key(node.name.as_ref()) { named.push((node.name.to_string(), child.clone())); }
+        }
+        named
     }
 
     /// Remove data.

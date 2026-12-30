@@ -21,7 +21,7 @@
 use std::sync::Arc;
 use lazy_static::lazy_static;
 use serde::{Deserialize, Serialize};
-use crate::{model::{Graph, LibFunc, Param, seal::SealOptions, stof_std::STD_LIB}, runtime::{Error, Type, Units, Val, Variable, instruction::{Instruction, Instructions}, instructions::Base, proc::ProcEnv}};
+use crate::{model::{Graph, LibFunc, Param, seal::{SealOptions, seal_memory}, stof_std::STD_LIB}, runtime::{Error, Type, Units, Val, Variable, instruction::{Instruction, Instructions}, instructions::Base, proc::ProcEnv}};
 
 
 lazy_static! {
@@ -34,7 +34,7 @@ lazy_static! {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Seal instructions (their own type, so BSTF's variant indexes for the other libraries never shift).
 pub enum SealIns {
-    /// (obj, fields, removable, reads, hosts, libs, time, calls, writes) -> digest, sealing it.
+    /// (obj, fields, removable, reads, hosts, libs, time, calls, writes, memory) -> digest, sealing it.
     Seal,
     /// (obj, fields) -> digest.
     Digest,
@@ -54,6 +54,7 @@ impl Instruction for SealIns {
 
         let mut options = SealOptions::default();
         if matches!(self, Self::Seal) {
+            let memory = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
             let writes = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
             let calls = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
             let time = env.stack.pop().map(|var| var.get()).unwrap_or(Val::Null);
@@ -97,6 +98,11 @@ impl Instruction for SealIns {
                     Some(web_time::Duration::from_micros((ms * 1000.0) as u64))
                 },
                 _ => return Err(Error::Sealed("seal time must be a time (Ex. 500ms, 2s)".into())),
+            };
+            options.memory = match memory {
+                Val::Null | Val::Void => None,
+                Val::Num(num) => Some(seal_memory(num.float(Some(Units::Bytes)))?),
+                _ => return Err(Error::Sealed("seal memory must be a size (Ex. 10MB)".into())),
             };
             options.calls = match calls {
                 Val::Null | Val::Void => None,
@@ -164,7 +170,7 @@ pub fn std_seal() -> LibFunc {
         library: STD_LIB.clone(),
         name: "seal".into(),
         is_async: false,
-        docs: r#"# Std::seal(obj: obj, fields: bool = false, removable: bool = false, reads: list = null, hosts: list = null, libs: list = null, time: ms = null, calls: list = null, writes: list = null) -> str
+        docs: r#"# Std::seal(obj: obj, fields: bool = false, removable: bool = false, reads: list = null, hosts: list = null, libs: list = null, time: ms = null, calls: list = null, writes: list = null, memory: bytes = null) -> str
 Seal an object (Ex. `self.rules`, or a type: `<Engine>`) and everything under it: from now on its functions can be called but not added, removed, renamed, replaced, or moved, and its attributes can't change, by this document's code or by the host. Its fields still change unless `fields` is true. Returns its digest (see `digest`). It's one-way: a document can't unseal, only the host can. A change a seal refuses fails with a `sealed: ...` error and changes nothing.
 
 - `removable`: the object can still be dropped whole (nothing in it can change, and it can't be moved or renamed). For code that comes and goes, Ex. a provider's capabilities.
@@ -173,6 +179,7 @@ Seal an object (Ex. `self.rules`, or a type: `<Engine>`) and everything under it
 - `hosts` (a list of host names): `Http.fetch` from the part's code reaches only these hosts (the document's own allowlist still applies). `[]` means no network.
 - `libs` (a list of library names, Ex. `['Std', 'Str', 'Num', 'List', 'Map', 'Http']`): the part's code calls only these libraries, the host's own libraries included (Ex. one a host added to sign with its key), so code from somewhere else can't use what the host gave the document. Method calls count as their library's (`text.split('/')` is `Str`). `[]` means no library calls at all. Even with `Std`, confined code can't call `exit` (it would end the code that called the part too) or the host's environment (`env`, `env_vars`, `set_env`, `remove_env`).
 - `time` (Ex. `500ms`): the part's code runs for at most this long each time it's entered (and everything it calls), on top of the call's own limit. It's wall-clock time from entering, waits included (Ex. an `Http.fetch`), like the call's own limit. Once it's past it, only code outside the part can catch the error (or any other), its gates can't be called, and its sleep wakes at the limit. And it runs only while it's called: a process its code spawns and doesn't await ends (with no value) when the call into the part returns.
+- `memory` (Ex. `10MB`; a plain number is bytes): the most memory the part may use: what it keeps from one call to the next (its fields and objects, and those in `writes`, without its sealed functions), with what its code uses while it runs. The host's own limit starts over with each call, so without this, code that keeps a little more every time it's called fills the whole process's memory. It's an estimate, checked after each instruction. Code that goes over it fails, and only code outside the part can catch that. A part that already holds more can't run until something outside it drops some of what it holds. Give `reads` or `writes` too: a part that can change the whole document can keep things outside itself.
 - `calls` (a list of functions outside the part, Ex. `[self.api.request]`): gates, the part's only way to anything else. Its code may call them, and they run unconfined, as themselves: an API you choose for it (Ex. one that signs a request for it, which it can't do itself). Hand them to it as values (a field in the part holding the function, set before sealing: `tool.api = new { sign: self.keys.sign } on tool`, made `on` the part so it's within its reach; or an argument), since a path to them finds nothing from inside. A gate runs with everything the document has, so it must check what it's given. A gate must be outside the part, and a call is a gate's only when every confinement it's called under lists it, so the part can't make one of its own. The functions themselves are kept, not their paths.
 
 Sealing again only adds to a seal: it never unfreezes fields, makes an object removable that wasn't, or lifts a confinement. Confined code can only seal what it may change. A copy of a sealed object (`copy`) is sealed the same way, as a removable part of its own. One with no functions in it is plain data, and isn't sealed (Ex. the `{}` a sealed type gives each new instance). Functions from source parsed as `untrusted` run confined to nothing until a seal covers them: sealing them is what lets them reach anything.
@@ -191,7 +198,7 @@ fn add_tool(source: str) {
     parse(source, tool, 'stof', 'untrusted');           // code from elsewhere: declarations only
     tool.api = new { sign: self.keys.sign_for_tool } on tool; // its gate, handed in (it calls self.api.sign(text))
     seal(tool, removable = true, reads = [self.inputs], hosts = ['api.weather.com'], libs = ['Std', 'Str', 'Http'],
-        time = 2s, calls = [self.keys.sign_for_tool]);  // once, with everything: every confinement must list a gate
+        time = 2s, memory = 10MB, calls = [self.keys.sign_for_tool]);  // once, with everything: every confinement must list a gate
 }
 ```
 "#.into(),
@@ -205,6 +212,7 @@ fn add_tool(source: str) {
             Param { name: "time".into(), param_type: Type::Void, default: Some(Arc::new(Base::Literal(Val::Null))) },
             Param { name: "calls".into(), param_type: Type::Void, default: Some(Arc::new(Base::Literal(Val::Null))) },
             Param { name: "writes".into(), param_type: Type::Void, default: Some(Arc::new(Base::Literal(Val::Null))) },
+            Param { name: "memory".into(), param_type: Type::Void, default: Some(Arc::new(Base::Literal(Val::Null))) },
         ],
         return_type: None,
         unbounded_args: false,
@@ -252,7 +260,7 @@ pub fn std_sealed() -> LibFunc {
         name: "sealed".into(),
         is_async: false,
         docs: r#"# Std::sealed(obj: obj) -> map | null
-How an object is sealed, or null when it isn't: a map with `part` (the path of the object `seal` was called on, which may be this one or one around it), `fields` (its fields are frozen), `removable` (it can be dropped whole), and `confined` (a list of `{ reads, writes, hosts, libs, time, calls }`, one per confinement its code runs under; empty when it isn't confined; `calls` as function paths).
+How an object is sealed, or null when it isn't: a map with `part` (the path of the object `seal` was called on, which may be this one or one around it), `fields` (its fields are frozen), `removable` (it can be dropped whole), and `confined` (a list of `{ reads, writes, hosts, libs, time, memory, calls }`, one per confinement its code runs under; empty when it isn't confined; `calls` as function paths).
 ```rust
 fn check() {
     seal(self.tool, removable = true, reads = [self.inputs]);

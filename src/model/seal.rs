@@ -36,11 +36,12 @@
 //! - `removable`: the sealed object can still be removed whole (dropped), though nothing in it can change and it
 //!   can't be moved or renamed. For code that comes and goes (Ex. a provider's capabilities, removed when access
 //!   ends).
-//! - confined (`reads`, `writes`, `hosts`, `libs`, `time`, `calls`): code in the sealed part (and everything it calls)
+//! - confined (`reads`, `writes`, `hosts`, `libs`, `time`, `memory`, `calls`): code in the sealed part (and everything it calls)
 //!   reaches only the sealed part itself and the objects listed in `reads` and `writes`, changes only the sealed part
 //!   and the objects in `writes`, the Http library
 //!   reaches only the listed `hosts`, it calls only the libraries listed in `libs` (host libraries included), it runs
-//!   for at most `time` each time it's entered, and the functions in `calls` (gates) are its only way out: they run
+//!   for at most `time` each time it's entered, it uses at most `memory` (kept from one call to the next included),
+//!   and the functions in `calls` (gates) are its only way out: they run
 //!   unconfined, as themselves. See `Confine`. For code from somewhere else that shouldn't see the rest of the
 //!   document, or use what the host gave the document, except through the API the host chose.
 //!
@@ -69,7 +70,7 @@ use arcstr::ArcStr;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use crate::{model::{ARROW_FUNC_ATTR, DataRef, Field, Func, Graph, NodeRef, Prototype, SId}, runtime::{Error, FnRef, Val, ValRef, Variable, instruction::{Instruction, Instructions}, proc::ProcEnv}};
+use crate::{model::{ARROW_FUNC_ATTR, footprint::Account, DataRef, Field, Func, Graph, NodeRef, Prototype, SId}, runtime::{Error, FnRef, Val, ValRef, Variable, memory::{mb, since}, instruction::{Instruction, Instructions}, proc::ProcEnv}};
 
 
 thread_local! {
@@ -144,8 +145,8 @@ pub struct SealInfo {
     pub confines: Vec<Arc<Confine>>,
 }
 impl SealInfo {
-    /// As JSON: `{ part, fields, removable, confined: [{ reads, hosts, libs, time, calls }] }` (for hosts; `time` in
-    /// ms, `calls` as function paths).
+    /// As JSON: `{ part, fields, removable, confined: [{ reads, writes, hosts, libs, time, memory, calls }] }` (for
+    /// hosts; `time` in ms, `memory` in bytes, `calls` as function paths).
     pub fn to_json(&self, graph: &Graph) -> serde_json::Value {
         let confined: Vec<serde_json::Value> = self.confines.iter().map(|confine| {
             let mut hosts: Option<Vec<String>> = confine.hosts.as_ref().map(|hosts| hosts.iter().cloned().collect());
@@ -155,7 +156,7 @@ impl SealInfo {
             let time = confine.time.map(|time| time.as_millis() as u64);
             let mut calls: Option<Vec<String>> = confine.calls.as_ref().map(|calls| calls.iter().map(|func| graph.func_path(func)).collect());
             if let Some(calls) = &mut calls { calls.sort(); }
-            serde_json::json!({ "reads": confine.reads, "writes": confine.writes, "hosts": hosts, "libs": libs, "time": time, "calls": calls })
+            serde_json::json!({ "reads": confine.reads, "writes": confine.writes, "hosts": hosts, "libs": libs, "time": time, "memory": confine.memory, "calls": calls })
         }).collect();
         serde_json::json!({
             "part": self.part.node_path(graph, true).map(|path| path.join(".")).unwrap_or_default(),
@@ -165,8 +166,8 @@ impl SealInfo {
         })
     }
 
-    /// As a Stof map: `part` (path), `fields`, `removable`, `confined` (a list of `{ reads, hosts, libs, time, calls }`
-    /// maps, `time` in ms, `calls` as function paths).
+    /// As a Stof map: `part` (path), `fields`, `removable`, `confined` (a list of `{ reads, writes, hosts, libs, time,
+    /// memory, calls }` maps, `time` in ms, `memory` in bytes, `calls` as function paths).
     pub fn to_val(&self, graph: &Graph) -> Val {
         use imbl::{OrdMap, Vector};
         
@@ -190,6 +191,11 @@ impl SealInfo {
             map.insert(Item::new(Val::Str("hosts".into())), Item::new(list(&hosts)));
             map.insert(Item::new(Val::Str("libs".into())), Item::new(list(&libs)));
             map.insert(Item::new(Val::Str("time".into())), Item::new(time));
+            let memory = match confine.memory {
+                Some(bytes) => Val::Num(crate::runtime::Num::Units(bytes as f64, crate::runtime::Units::Bytes)),
+                None => Val::Null,
+            };
+            map.insert(Item::new(Val::Str("memory".into())), Item::new(memory));
             let mut calls: Option<Vec<String>> = confine.calls.as_ref().map(|calls| calls.iter().map(|func| graph.func_path(func)).collect());
             if let Some(calls) = &mut calls { calls.sort(); }
             map.insert(Item::new(Val::Str("calls".into())), Item::new(list(&calls)));
@@ -203,6 +209,13 @@ impl SealInfo {
         map.insert(Item::new(Val::Str("confined".into())), Item::new(Val::List(Box::new(confined))));
         Val::Map(map)
     }
+}
+
+
+/// A seal's memory limit from a number of bytes a host or document gave (more than 0, and finite).
+pub fn seal_memory(bytes: f64) -> Result<usize, Error> {
+    if !(bytes >= 1.0) || !bytes.is_finite() { return Err(Error::Sealed("seal memory must be more than 0 (Ex. 10MB)".into())); }
+    Ok(bytes as usize)
 }
 
 
@@ -227,6 +240,9 @@ pub struct SealOptions {
     pub libs: Option<Vec<String>>,
     /// Confine how long the part's code runs each time it's entered (and everything it calls).
     pub time: Option<web_time::Duration>,
+    /// Limit the memory the part uses, in bytes: what it holds between calls (and the objects in `writes`), with what
+    /// its code uses while it runs. See `Confine`.
+    pub memory: Option<usize>,
     /// Gates: functions outside the part its code may call, which run unconfined, as themselves (the part's only way
     /// to anything else; see `Confine`). The functions themselves, not their paths: a function later put at the same
     /// path isn't a gate. `Graph::seal_calls` finds them by path.
@@ -247,6 +263,12 @@ pub struct SealOptions {
 /// (Ex. one that signs with the host's key) it wasn't given. With `time`, it runs for at most that long each time
 /// it's entered: wall-clock time from entering, waits included (Ex. an `Http.fetch`), checked as it runs, like the
 /// process's own limit.
+///
+/// With `memory`, what the part holds (its fields and objects, and those in `writes`, without its sealed functions)
+/// and what its code uses while it runs stay under that many bytes, about: a lasting limit, where the process's own
+/// (`Graph::max_memory`) starts over with each call. Code that goes over fails, as when it's out of time, and a part
+/// that already holds more isn't entered until something outside it drops some of it. It's checked between
+/// instructions, so one can go over before it fails. A gate's own use isn't the part's.
 ///
 /// With `calls` (gates), it may call those functions outside its reach, and they run unconfined, as themselves: a
 /// controlled API the host gives it (Ex. one that signs a request for it, which it couldn't do itself). The host hands
@@ -272,6 +294,10 @@ pub struct Confine {
     pub libs: Option<Arc<FxHashSet<String>>>,
     /// How long the code may run each time the part is entered (None: only the process's own limit).
     pub time: Option<web_time::Duration>,
+    /// The most memory the part may use, in bytes (None: only the process's own limit on each call).
+    pub memory: Option<usize>,
+    /// What it uses now, when that's limited.
+    pub(crate) account: Arc<Account>,
     /// Gates: functions outside its reach the code may call, which run unconfined (None: none).
     pub calls: Option<Arc<FxHashSet<DataRef>>>,
 }
@@ -288,6 +314,8 @@ impl Confine {
             hosts: self.hosts.clone(),
             libs: self.libs.clone(),
             deadline: self.time.map(|time| web_time::Instant::now() + time),
+            memory: self.memory.map(|limit| (limit, self.account.clone())),
+            over_memory: Default::default(),
             calls: self.calls.clone(),
         }
     }
@@ -314,6 +342,10 @@ pub struct Reach {
     pub libs: Option<Arc<FxHashSet<String>>>,
     /// When the code's time runs out (None: no limit of its own).
     pub deadline: Option<web_time::Instant>,
+    /// The most memory the part may use, and what it uses now (None: no limit of its own).
+    pub(crate) memory: Option<(usize, Arc<Account>)>,
+    /// Did the code go over it? Then it's stopped, like code out of time: only code outside the part can catch it.
+    pub(crate) over_memory: Arc<std::sync::atomic::AtomicBool>,
     /// Gates: functions outside its reach the code may call, which run unconfined.
     pub calls: Option<Arc<FxHashSet<DataRef>>>,
 }
@@ -344,6 +376,17 @@ impl Reach {
     /// Has the code run past its time limit?
     pub fn out_of_time(&self) -> bool {
         self.deadline.is_some_and(|deadline| web_time::Instant::now() > deadline)
+    }
+
+    /// Why the code may not go on (it's out of time, or went over its memory), when it may not.
+    pub(crate) fn stopped(&self) -> Option<Error> {
+        if let Some((limit, _)) = &self.memory {
+            if self.over_memory.load(std::sync::atomic::Ordering::Relaxed) {
+                return Some(Error::Sealed(format!("this sealed part went over its memory limit ({})", mb(*limit))));
+            }
+        }
+        if self.out_of_time() { return Some(Error::Sealed("this sealed part ran past its time limit".into())); }
+        None
     }
 
     /// May the code read this object?
@@ -439,7 +482,7 @@ impl Graph {
         for (name, typed) in &self.typemap {
             if typed.iter().any(|ty| nodes.contains(ty)) { types.insert(name.clone()); }
         }
-        let confine = if options.reads.is_some() || options.writes.is_some() || options.hosts.is_some() || options.libs.is_some() || options.time.is_some() || options.calls.is_some() {
+        let confine = if options.reads.is_some() || options.writes.is_some() || options.hosts.is_some() || options.libs.is_some() || options.time.is_some() || options.memory.is_some() || options.calls.is_some() {
             Some(Arc::new(Confine {
                 root: node.clone(),
                 // what it may change is only limited when what it may read is: writes alone confine it to them
@@ -448,6 +491,8 @@ impl Graph {
                 hosts: options.hosts.as_ref().map(|hosts| Arc::new(hosts.iter().map(|host| host.trim().to_lowercase()).collect())),
                 libs: options.libs.as_ref().map(|libs| Arc::new(libs.iter().map(|lib| lib.trim().to_string()).collect())),
                 time: options.time,
+                memory: options.memory,
+                account: Default::default(),
                 calls: options.calls.as_ref().map(|calls| Arc::new(calls.iter().cloned().collect())),
             }))
         } else {
@@ -581,6 +626,14 @@ impl Graph {
         res
     }
 
+    /// Give this graph's confined parts memory accounts of their own (it's a copy of another, see `duplicate`).
+    pub(crate) fn separate_accounts(&mut self) {
+        if !self.seals.confines.values().flatten().any(|confine| confine.memory.is_some()) { return; }
+        for confine in Arc::make_mut(&mut self.seals).confines.values_mut().flatten() {
+            *confine = Arc::new(Confine { account: Default::default(), ..(**confine).clone() });
+        }
+    }
+
     /// Forget the seals on objects that were removed from the graph (after `remove_node`).
     pub(crate) fn forget_seals(&mut self, removed: &[NodeRef]) {
         crate::model::shape::shape_changed();
@@ -614,6 +667,8 @@ impl Graph {
             hosts: Some(Default::default()),
             libs: Some(Default::default()),
             time: None,
+            memory: None,
+            account: Default::default(),
             calls: Some(Default::default()),
         });
         Arc::make_mut(&mut self.seals).held.insert(func.clone(), nothing);
@@ -670,7 +725,7 @@ impl Graph {
         // confinements around the copied object (not in what was copied): they go on the copy's top
         let around = top_from.node_parent(self).map(|parent| self.node_confines(&parent)).unwrap_or_default();
         let top_sealed = self.seals.nodes.contains_key(&top_from) && !self.seals.roots.contains(&top_from);
-        let rooted = |confine: &Arc<Confine>, root: &NodeRef| Arc::new(Confine { root: root.clone(), ..(**confine).clone() });
+        let rooted = |confine: &Arc<Confine>, root: &NodeRef| Arc::new(Confine { root: root.clone(), account: Default::default(), ..(**confine).clone() });
         let mut held = Vec::new();
         for (from, to) in copied {
             for (name, dref) in from.node(self).map(|node| node.data.iter().map(|(name, dref)| (name.clone(), dref.clone())).collect::<Vec<_>>()).unwrap_or_default() {
@@ -841,6 +896,12 @@ impl Graph {
             Val::Map(map) => map.iter().all(|(k, v)| self.reaches_val(&k.read(), depth + 1) && self.reaches_val(&v.read(), depth + 1)),
             _ => true,
         }
+    }
+
+    /// Why the confined code running now was stopped.
+    pub(crate) fn confined_stopped(&self) -> Error {
+        self.confined.iter().find_map(|reach| reach.stopped())
+            .unwrap_or_else(|| Error::Sealed("this sealed part ran past one of its limits".into()))
     }
 
     /// May the running code send a request to this URL (the confined parts' hosts)?
@@ -1415,10 +1476,9 @@ impl ProcEnv {
         if !self.confines.is_empty() {
             // a gate: listed by every confinement it's called under (so a part can't make one of its own)
             if self.confines.iter().all(|(_, _, reach)| reach.gate(func)) {
-                // out of time, a part calls nothing more (its gates run on the clock too)
-                if self.confines.iter().any(|(_, _, reach)| reach.out_of_time()) {
-                    return Err(Error::Sealed("this sealed part ran past its time limit".into()));
-                }
+                // stopped (out of time, or over its memory), a part calls nothing more, its gates included
+                if let Some(error) = self.confines.iter().find_map(|(_, _, reach)| reach.stopped()) { return Err(error); }
+                self.charge_memory(); // what the gate uses isn't the part's
                 let confines = std::mem::take(&mut self.confines);
                 self.suspended.push((depth, confines));
                 graph.confined = Vec::new();
@@ -1432,6 +1492,17 @@ impl ProcEnv {
             // entering the part (not already running in it): its reads are looked up now
             if !self.confines.iter().any(|(_, existing, _)| Arc::ptr_eq(existing, &confine)) {
                 let reach = Arc::new(confine.resolve(graph, self.pid.clone()));
+                if let Some((limit, account)) = &reach.memory {
+                    let holds: Vec<NodeRef> = std::iter::once(&reach.root).chain(&reach.writes).cloned().collect();
+                    if !account.enter(*limit, graph, &holds) {
+                        // not entered: undo what this call entered already
+                        let func = self.call_stack.pop();
+                        self.leave_confined(graph);
+                        self.call_stack.extend(func);
+                        return Err(Error::Sealed(format!("this sealed part holds more than its memory limit ({}): it can't run until something outside it drops some of that", mb(*limit))));
+                    }
+                }
+                self.charge_memory(); // what was used before this belongs to the parts around it
                 self.confines.push((depth, confine, reach));
                 added = true;
             }
@@ -1445,6 +1516,7 @@ impl ProcEnv {
     pub(crate) fn leave_confined(&mut self, graph: &mut Graph) {
         let before = self.confines.len();
         let mut changed = false;
+        self.charge_memory();
         loop {
             while self.confines.last().is_some_and(|(depth, _, _)| *depth > self.call_stack.len()) {
                 if let Some((_, _, reach)) = self.confines.pop() {
@@ -1462,7 +1534,43 @@ impl ProcEnv {
             }
             break;
         }
+        if changed { self.unwinding = 0; }
         if changed || self.confines.len() != before { graph.confined = self.confined(); }
+    }
+
+    /// A step of confined code: is a part it runs in past a limit of its own? The time limit (sealed with `time`) runs
+    /// from when the part was entered, on a clock that counts only its own steps (a gate's steps can't hide it). The
+    /// memory limit (sealed with `memory`) is checked after each instruction.
+    pub(crate) fn confined_step(&mut self, graph: &Graph) -> bool {
+        let mut late = false;
+        self.confined_steps += 1;
+        if self.confined_steps >= 64 {
+            self.confined_steps = 0;
+            late = graph.confined.iter().any(|reach| reach.stopped().is_some());
+        }
+        if graph.confined.iter().any(|reach| reach.memory.is_some()) && !self.charge_memory() && self.unwinding == 0 { late = true; }
+        self.unwinding = self.unwinding.saturating_sub(1);
+        late
+    }
+
+    /// Charge the memory this process used since the last time to the parts it's running in now. Called after each
+    /// instruction (when a part it's in has a limit), and before those parts change. False when one is over its limit.
+    pub(crate) fn charge_memory(&mut self) -> bool {
+        let used = self.memory_used + since(self.step_mark);
+        let grown = used - self.memory_charged;
+        self.memory_charged = used;
+        let mut under = true;
+        if grown != 0 {
+            for (_, _, reach) in &self.confines {
+                let Some((limit, account)) = &reach.memory else { continue };
+                account.add(grown as i64);
+                if grown > 0 && account.over(*limit) {
+                    reach.over_memory.store(true, std::sync::atomic::Ordering::Relaxed);
+                    under = false;
+                }
+            }
+        }
+        under
     }
 
     /// The confinements this process runs under now.
@@ -1495,9 +1603,7 @@ impl Instruction for ConfineIns {
                 if graph.confined.iter().any(|reach| !reach.lib_allowed(lib)) {
                     return Err(Error::Sealed(format!("this sealed part can't call {lib}.{func}: the {lib} library isn't one it may use")));
                 }
-                if graph.confined.iter().any(|reach| reach.out_of_time()) {
-                    return Err(Error::Sealed("this sealed part ran past its time limit".into()));
-                }
+                if let Some(error) = graph.confined.iter().find_map(|reach| reach.stopped()) { return Err(error); }
                 if lib.as_str() == "Std" && CONFINED_STD_REFUSED.contains(&func.as_str()) {
                     // ending the process would end the code that called the part too (past its try/catch), and the
                     // environment is the host's (with allow_system), not something a part can be given

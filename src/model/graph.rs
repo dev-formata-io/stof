@@ -21,7 +21,7 @@ use bytes::Bytes;
 use colored::Colorize;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use crate::{model::{INVALID_NODE_ATTRS, BstfFormat, BytesFormat, HtmlFormat, XmlFormat, Data, DataRef, Field, FieldHolders, Format, INVALID_NODE_NEW, JsonFormat, LibCall, LibFunc, MdDocsFormat, MdFormat, Node, NodeRef, Profile, Prototype, PROTOTYPE_TYPE_ATTR, SId, SPath, StofData, StofFormat, TextFormat, TomlFormat, UrlEncodedFormat, YamlFormat, blob::insert_blob_lib, libraries::{data::insert_data_lib, function::insert_fn_lib}, libs::insert_lib_documentation, list::insert_list_lib, map::insert_map_lib, md::insert_md_lib, num::insert_number_lib, obj::insert_obj_lib, prompt::insert_prompt_lib, set::insert_set_lib, stof_std::stof_std_lib, string::insert_string_lib, time::insert_time_lib, tup::insert_tup_lib, ver::insert_semver_lib}, parser::context::ParseContext, runtime::{Error, FnRef, Runtime, Type, Val, Variable, proc::DEFAULT_MAX_EXECUTION_TIME, table::SymbolTable}};
+use crate::{model::{FIELD_NODE_ATTR, INVALID_NODE_ATTRS, BstfFormat, BytesFormat, HtmlFormat, XmlFormat, Data, DataRef, Field, FieldHolders, Format, INVALID_NODE_NEW, JsonFormat, LibCall, LibFunc, MdDocsFormat, MdFormat, Node, NodeRef, Profile, Prototype, PROTOTYPE_TYPE_ATTR, SId, SPath, StofData, StofFormat, TextFormat, TomlFormat, UrlEncodedFormat, YamlFormat, blob::insert_blob_lib, libraries::{data::insert_data_lib, function::insert_fn_lib}, libs::insert_lib_documentation, list::insert_list_lib, map::insert_map_lib, md::insert_md_lib, num::insert_number_lib, obj::insert_obj_lib, prompt::insert_prompt_lib, set::insert_set_lib, stof_std::stof_std_lib, string::insert_string_lib, time::insert_time_lib, tup::insert_tup_lib, ver::insert_semver_lib}, parser::context::ParseContext, runtime::{Error, FnRef, Runtime, Type, Val, Variable, proc::DEFAULT_MAX_EXECUTION_TIME, table::SymbolTable}};
 
 #[cfg(feature = "system")]
 use crate::model::{filesys::fs_library};
@@ -249,6 +249,7 @@ impl Graph {
         copy.data_deadpool = Default::default();
         copy.loading = Default::default();
         copy.confined = Vec::new();
+        copy.separate_accounts();
         #[cfg(feature = "http")]
         { copy.http_streams = Default::default(); }
         Ok(copy)
@@ -1026,9 +1027,63 @@ impl Graph {
     /// Used before importing into a document that already has some of these IDs (Ex. a BSTF export of the same
     /// document), so the import adds new objects instead of overwriting existing ones.
     pub fn reassign_ids_used_in(&mut self, other: &Self) {
+        self.reassign_ids(other, FxHashMap::default());
+    }
+
+    /// Get this graph (just loaded, Ex. from BSTF) ready to merge into another, each source object (one of this
+    /// graph's) into its destination. An object field continues into the object the destination already has by that
+    /// name, as parsing source does, so nothing only the destination has is lost: this graph's object takes that
+    /// object's ID, and `absorb_external_node` merges objects with the same ID.
+    /// With `copy`, other IDs the destination graph already uses are replaced with new ones (see
+    /// `reassign_ids_used_in`); without, an object with the same ID is the same object, whatever it's named.
+    pub(crate) fn merge_ids(&mut self, other: &Self, sources: &[(NodeRef, NodeRef)], copy: bool) {
+        let mut merged: FxHashMap<NodeRef, NodeRef> = FxHashMap::default();
+        let mut taken: FxHashSet<NodeRef> = FxHashSet::default();
+        let mut pending = Vec::new();
+        for (source, dest) in sources {
+            merged.insert(source.clone(), dest.clone());
+            taken.insert(dest.clone());
+            pending.push((source.clone(), dest.clone()));
+        }
+        while let Some((source, dest)) = pending.pop() {
+            let named: FxHashMap<String, NodeRef> = dest.node(other).map(|node| node.named_children(other).into_iter().collect()).unwrap_or_default();
+            for (name, child) in source.node(self).map(|node| node.named_children(self)).unwrap_or_default() {
+                if merged.contains_key(&child) { continue; }
+                let existing = if !copy && other.nodes.contains_key(&child) {
+                    Some(child.clone())
+                } else {
+                    named.get(&name).filter(|existing| copy || !self.nodes.contains_key(*existing)).cloned()
+                };
+                let Some(existing) = existing else { continue };
+                if !taken.insert(existing.clone()) { continue; }
+                if existing != child {
+                    // merged by the name of its field: the destination's object keeps its own name
+                    if let (Some(node), Some(existing)) = (self.nodes.get_mut(&child), existing.node(other)) { node.name = existing.name.clone(); }
+                }
+                merged.insert(child.clone(), existing.clone());
+                pending.push((child, existing));
+            }
+        }
+        if copy {
+            self.reassign_ids(other, merged);
+        } else {
+            merged.retain(|from, to| from != to);
+            self.replace_ids(merged, FxHashMap::default());
+        }
+    }
+
+    /// Give new IDs to what's already used in another graph (see `reassign_ids_used_in`), except objects given one.
+    fn reassign_ids(&mut self, other: &Self, mut node_ids: FxHashMap<NodeRef, NodeRef>) {
+        for id in self.nodes.keys() {
+            if other.nodes.contains_key(id) && !node_ids.contains_key(id) { node_ids.insert(id.clone(), SId::default()); }
+        }
+        let data_ids = self.data.keys().filter(|id| other.data.contains_key(*id)).map(|id| (id.clone(), SId::default())).collect();
+        self.replace_ids(node_ids, data_ids);
+    }
+
+    /// Replace the IDs of nodes and data, and every reference to them.
+    fn replace_ids(&mut self, node_ids: FxHashMap<NodeRef, NodeRef>, data_ids: FxHashMap<DataRef, DataRef>) {
         crate::model::shape::shape_changed();
-        let node_ids: FxHashMap<NodeRef, NodeRef> = self.nodes.keys().filter(|id| other.nodes.contains_key(*id)).map(|id| (id.clone(), SId::default())).collect();
-        let data_ids: FxHashMap<DataRef, DataRef> = self.data.keys().filter(|id| other.data.contains_key(*id)).map(|id| (id.clone(), SId::default())).collect();
         if node_ids.is_empty() && data_ids.is_empty() {
             return;
         }
@@ -1164,9 +1219,19 @@ impl Graph {
                         new_nodes.insert(nref.clone());
                     }
                 }
+                // Data this graph has too stays on the objects it's on here
+                if let Some(existing) = dref.data(self) {
+                    new_nodes.extend(existing.nodes.iter().cloned());
+                }
                 data_clone.nodes = new_nodes;
-                
-                self.insert_data(on, data_clone);
+
+                // Renamed there: it's under its new name only
+                let renamed = dref.data_name(self).filter(|name| *name != data_clone.name);
+                if self.insert_data(on, data_clone).is_some() {
+                    if let (Some(old), Some(node)) = (renamed, on.node_mut(self)) {
+                        if node.data.get(old.as_ref()) == Some(dref) { node.data.shift_remove(old.as_ref()); }
+                    }
+                }
             }
         }
         if children_too {
@@ -1186,6 +1251,11 @@ impl Graph {
             }
         }
         
+        // The same object (or one merged with it, see `merge_ids`) is already here: merge into it
+        if node.id.node_exists(&self) {
+            return self.merge_external_node(other, node, parent, rename, field);
+        }
+
         // Clone the node, rename, insert, and insert all children
         // All nodes will be inserted before data gets inserted, for contains checks
         let mut cloned = node.clone();
@@ -1228,6 +1298,36 @@ impl Graph {
             }
         }
 
+        true
+    }
+
+    /// Merge an external node into the node this graph has with the same ID: what the external node has is added, or
+    /// replaces what has the same name, and what only this graph's node has stays.
+    fn merge_external_node(&mut self, other: &Self, node: &Node, parent: Option<NodeRef>, rename: Option<SId>, field: Option<bool>) -> bool {
+        crate::model::shape::shape_changed();
+        let id = node.id.clone();
+        if let Some(parent) = parent {
+            if id.node_parent(self).as_ref() != Some(&parent) && !self.move_node(&id, &parent) { return false; }
+            let name = rename.unwrap_or_else(|| node.name.clone());
+            if id.node_name(self).is_some_and(|current| current != name) { id.rename_node(self, name); }
+        }
+
+        let mut attributes = node.attributes.clone();
+        match field {
+            Some(true) => { attributes.insert(FIELD_NODE_ATTR.to_string(), Val::Null); },
+            Some(false) => { attributes.remove(FIELD_NODE_ATTR.as_str()); },
+            None => {},
+        }
+        if let Some(existing) = id.node(self) {
+            attributes.retain(|name, value| existing.attributes.get(name) != Some(value));
+        }
+        if !attributes.is_empty() && self.may_change_node(&id) {
+            if let Some(existing) = id.node_mut(self) {
+                for (name, value) in attributes { existing.insert_attribute(name, value); }
+            }
+        }
+
+        self.absorb_external_node(other, node, &id, true);
         true
     }
 

@@ -269,4 +269,47 @@ root Extra {
         assert!(warning.message.contains("unknown name 'y'"), "{}", warning.message);
         assert_eq!(warning.loc.as_ref().map(|loc| (loc.line, loc.col)), Some((3, 9)));
     }
+
+    /// The warnings a document's functions give.
+    fn warnings(text: &str) -> Vec<String> {
+        let mut graph = Graph::default();
+        let (res, info) = parse_with_info(&mut graph, "stof", "/main.stof", overlay("/main.stof", text), Profile::default());
+        assert!(res.is_ok(), "{text}");
+        info.warnings.into_iter().map(|warning| warning.message).collect()
+    }
+
+    #[test]
+    fn warns_when_a_loop_hides_a_variable() {
+        // a name of the author's that means the loop's own inside it
+        for text in [
+            "fn f(last: str) { for (const x in 3) { pln(last); } }",
+            "fn f() { const first = 'a'; for (const x in 3) pln(first); }",
+            "fn f() { let index = 0; for (const x in 3) { if (x > 1) { index += 1; } } }",
+            "fn f() { const length = 5; for (const x in 3) { const g = () => { length }; g(); } }",
+        ] {
+            let found = warnings(text);
+            assert!(found.len() == 1 && found[0].contains("which hides the variable"), "{text}: {found:?}");
+        }
+        // nothing is hidden: the loop's own, another loop's, declared in the loop, or not used in it
+        for text in [
+            "fn f() { for (const x in 3) { pln(first, last, index, length); } }",
+            "fn f() { for (const x in 3) { for (const y in 3) pln(last); } }",
+            "fn f() { for (const x in 3) { const last = 5; pln(last); } }",
+            "fn f() { const last = 5; for (const x in 3) pln(x); pln(last); }",
+            "fn f() { { const last = 5; pln(last); } for (const x in 3) pln(last); }",
+            "fn f(last: int) { pln(last); }\nfn g() { for (const x in 3) pln(last); }",
+        ] {
+            assert_eq!(warnings(text), Vec::<String>::new(), "{text}");
+        }
+    }
+
+    #[test]
+    fn empty_objects_parse() {
+        for text in ["{}", "{ }", "{\n}\n", "{{}}", "{} x: 1", "root A {}", "root A { }", "a: {}", "{\"a\": {}}"] {
+            Graph::default().parse_stof_src(text, None, Profile::default()).unwrap_or_else(|error| panic!("{text}: {error}"));
+        }
+        for text in ["{", "{}}", "root A {"] {
+            assert!(Graph::default().parse_stof_src(text, None, Profile::default()).is_err(), "{text}");
+        }
+    }
 }

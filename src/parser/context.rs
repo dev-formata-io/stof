@@ -21,7 +21,7 @@ use imbl::vector;
 use lazy_static::lazy_static;
 use rustc_hash::{FxHashMap, FxHashSet};
 use arcstr::literal;
-use crate::{parser::{info::{ParseInfo, Warning}, source::{self, SrcLoc}}, model::{DataRef, Graph, NodeRef, PROTOTYPE_EXTENDS_ATTR, PROTOTYPE_TYPE_ATTR, Profile, SId, libraries::prof::insert_profile_lib}, runtime::{Error, Runtime, Type, Val, Variable, instruction::Instruction, instructions::call::FuncCall, proc::Process}};
+use crate::{parser::{info::{ParseInfo, Warning}, source::{self, SrcLoc}}, model::{DataRef, Graph, NodeRef, PROTOTYPE_EXTENDS_ATTR, PROTOTYPE_TYPE_ATTR, Profile, SId, libraries::prof::insert_profile_lib}, runtime::{Error, Runtime, Type, Val, Variable, instruction::Instruction, instructions::{Base, block::Block, call::FuncCall, list::ListIns, map::MapIns, set::SetIns, tup::TupIns}, proc::Process}};
 
 
 lazy_static! {
@@ -332,6 +332,23 @@ impl<'ctx> ParseContext<'ctx> {
         }
     }
 
+    /// Warn for variables of the author's that a for-in loop hides with its own (`index`, `last`, ...), where the loop's
+    /// body uses the name: it reads (or sets) the loop's, which is easy to miss (Ex. `let last = 0;` before a loop,
+    /// then `last` in it).
+    pub(crate) fn warn_hidden_by_loops(&mut self, func: &str, hidden: Vec<(String, usize)>) {
+        for (name, for_in) in hidden {
+            let what = match name.as_str() {
+                "first" => "is this the first item?",
+                "last" => "is this the last item?",
+                "index" => "the item's position",
+                "length" => "how many items",
+                _ => "what it loops over",
+            };
+            let place = source::locate_addr(for_in).map(|loc| format!(" ({})", loc.display())).unwrap_or_default();
+            self.warn(format!("'{name}' in a for loop in fn {func}{place} is the loop's own ({what}), which hides the variable '{name}' declared before it: rename the variable to use it in the loop"));
+        }
+    }
+
     /// Check the bare names a function uses against its variables (params, locals, loop/catch variables).
     /// A bare name can only be a variable, a graph root, or (when called) a standard library function, so
     /// anything else is a mistake that silently reads null at runtime (Ex. a misspelled variable).
@@ -580,12 +597,15 @@ impl<'ctx> ParseContext<'ctx> {
     /// Use this to quickly evaluate one instruction in the parse process.
     /// Must have a process in done.
     pub fn eval(&mut self, instruction: Arc<dyn Instruction>) -> Result<Val, Error> {
-        // untrusted source runs nothing while it's parsed: a value must be a literal (one instruction loading it)
+        // untrusted source runs nothing while it's parsed: a value must be a literal
         if self.profile.untrusted {
-            return match instruction.as_dyn_any().downcast_ref::<crate::runtime::instructions::Base>() {
-                Some(crate::runtime::instructions::Base::Literal(val)) if !matches!(val, Val::Fn(_)) => Ok(val.clone()),
-                _ => Err(Error::Custom("untrusted source: values must be literals (Ex. 'text', 42, 30s, true, null, [..], { .. }), not expressions".into())),
-            };
+            if let Some(Base::Literal(val)) = instruction.as_dyn_any().downcast_ref::<Base>() {
+                if !matches!(val, Val::Fn(_)) { return Ok(val.clone()); }
+            }
+            // (or a list, tuple, set, or map of literals: putting it together runs no code of the source's)
+            if !literal_collection(&instruction) {
+                return Err(Error::Custom("untrusted source: values must be literals (Ex. 'text', 42, 30s, true, null, [..], { .. }), not expressions".into()));
+            }
         }
         // get the process and clear it (preserving memory allocations)
         let mut proc = self.runtime.done.remove(&PARSE_ID).unwrap();
@@ -631,6 +651,30 @@ impl<'ctx> ParseContext<'ctx> {
             self.reset_proc();
             Err(Error::NotImplemented)
         }
+    }
+}
+
+/// Does this instruction only put together a list, tuple, set, or map of literals (Ex. `[10, 40]`, `[]`)? Anything
+/// else in it (a name, a call, an operator, a function) is an expression.
+fn literal_collection(ins: &Arc<dyn Instruction>) -> bool {
+    let Some(block) = ins.as_dyn_any().downcast_ref::<Block>() else { return false };
+    let literal = |ins: &Arc<dyn Instruction>| match ins.as_dyn_any().downcast_ref::<Base>() {
+        Some(Base::Literal(val)) => !matches!(val, Val::Fn(_)),
+        Some(_) => false,
+        None => literal_collection(ins),
+    };
+    let mut parts = block.ins.iter();
+    let Some(new) = parts.next().map(|ins| ins.as_dyn_any()) else { return false };
+    if matches!(new.downcast_ref(), Some(ListIns::NewList)) {
+        parts.all(|part| matches!(part.as_dyn_any().downcast_ref(), Some(ListIns::AppendList(item)) if literal(item)))
+    } else if matches!(new.downcast_ref(), Some(TupIns::NewTup)) {
+        parts.all(|part| matches!(part.as_dyn_any().downcast_ref(), Some(TupIns::AppendTup(item)) if literal(item)))
+    } else if matches!(new.downcast_ref(), Some(SetIns::NewSet)) {
+        parts.all(|part| matches!(part.as_dyn_any().downcast_ref(), Some(SetIns::AppendSet(item)) if literal(item)))
+    } else if matches!(new.downcast_ref(), Some(MapIns::NewMap)) {
+        parts.all(|part| matches!(part.as_dyn_any().downcast_ref(), Some(MapIns::AppendMap((key, value))) if literal(key) && literal(value)))
+    } else {
+        false
     }
 }
 

@@ -75,6 +75,10 @@ pub struct ProcEnv {
     /// have grown the heap so far (see `runtime::memory`).
     pub max_memory: Option<usize>,
     pub memory_used: isize,
+    /// The heap count when the step running now started (see `runtime::memory::mark`), and how much of what this process
+    /// used has been charged to the sealed parts it ran in (see `charge_memory`).
+    pub(crate) step_mark: usize,
+    pub(crate) memory_charged: isize,
     pub self_stack: Vec<NodeRef>,
     pub max_call_stack_depth: usize,
     pub call_stack: Vec<DataRef>,
@@ -105,6 +109,8 @@ pub struct ProcEnv {
 
     /// Steps run while confined, since its time was last checked (kept across a process's slices of the runtime).
     pub confined_steps: u32,
+    /// Steps a stopped part still has to unwind in, once code outside it caught the error (its memory isn't checked).
+    pub(crate) unwinding: u32,
 
     // Setting this will put the process into a waiting mode
     pub spawn: Option<Box<Process>>,
@@ -135,6 +141,8 @@ impl ProcEnv {
             since_clock_check: 0,
             max_memory: self.max_memory,
             memory_used: self.memory_used,
+            step_mark: 0,
+            memory_charged: self.memory_used,
             self_stack: self.self_stack.clone(),
             max_call_stack_depth: self.max_call_stack_depth,
             call_stack: self.call_stack.clone(),
@@ -152,6 +160,7 @@ impl ProcEnv {
             confines: self.confines.clone(),
             suspended: self.suspended.clone(),
             confined_steps: self.confined_steps,
+            unwinding: 0,
             spawn: None,
             #[cfg(feature = "tokio")]
             tokio_runtime: self.tokio_runtime.clone(),
@@ -169,6 +178,8 @@ impl Default for ProcEnv {
             since_clock_check: 0,
             max_memory: Some(crate::runtime::memory::DEFAULT_MAX_MEMORY),
             memory_used: 0,
+            step_mark: 0,
+            memory_charged: 0,
             self_stack: Default::default(),
             max_call_stack_depth: 10_000,
             call_stack: Default::default(),
@@ -187,6 +198,7 @@ impl Default for ProcEnv {
             confines: Vec::new(),
             suspended: Vec::new(),
             confined_steps: 0,
+            unwinding: 0,
 
             #[cfg(feature = "tokio")]
             tokio_runtime: None,

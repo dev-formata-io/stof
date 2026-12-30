@@ -35,6 +35,56 @@ pub(crate) fn take_declared_names() -> Vec<String> {
 /// Note a variable name declared in a function body (let/const, loop and catch variables, arrow params).
 pub(crate) fn note_declared(name: &str) {
     DECLARED_NAMES.with(|names| names.borrow_mut().push(name.to_string()));
+    VISIBLE_NAMES.with(|names| names.borrow_mut().push((name.to_string(), None)));
+}
+
+/// Note a for-in loop's own variables (see LOOP_NAMES), by the loop's address.
+pub(crate) fn note_loop_names(for_in: usize) {
+    for name in LOOP_NAMES {
+        DECLARED_NAMES.with(|names| names.borrow_mut().push(name.to_string()));
+        VISIBLE_NAMES.with(|names| names.borrow_mut().push((name.to_string(), Some(for_in))));
+    }
+}
+
+
+/// The variables every for-in loop has.
+const LOOP_NAMES: [&str; 5] = ["iterable", "length", "index", "first", "last"];
+
+thread_local! {
+    /// The variables in scope where the parser is (innermost last), with the address of the for-in loop for the ones
+    /// a loop has of its own (see LOOP_NAMES), and None for the ones the author named.
+    static VISIBLE_NAMES: RefCell<Vec<(String, Option<usize>)>> = const { RefCell::new(Vec::new()) };
+
+    /// Uses of a loop's own variable where the author has one with the same name around the loop, which it hides:
+    /// (name, address of the loop).
+    static HIDDEN_NAMES: RefCell<Vec<(String, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How many variables are in scope (where a scope starts, for `end_scope`).
+pub(crate) fn scope_start() -> usize {
+    VISIBLE_NAMES.with(|names| names.borrow().len())
+}
+
+/// A scope that started at `start` ends: its variables aren't in scope anymore.
+pub(crate) fn end_scope(start: usize) {
+    VISIBLE_NAMES.with(|names| names.borrow_mut().truncate(start));
+}
+
+/// Take (and clear) the uses of loop variables that hide the author's own.
+pub(crate) fn take_hidden_names() -> Vec<(String, usize)> {
+    HIDDEN_NAMES.with(|names| std::mem::take(&mut *names.borrow_mut()))
+}
+
+/// Note a use of a loop's own variable, when it hides one of the author's.
+fn note_if_hidden(name: &str) {
+    if !LOOP_NAMES.contains(&name) { return; }
+    let hides = VISIBLE_NAMES.with(|names| {
+        let names = names.borrow();
+        let mut found = names.iter().rev().filter(|(visible, _)| visible == name);
+        let for_in = found.next()?.1?;
+        found.any(|(_, for_in)| for_in.is_none()).then_some(for_in)
+    });
+    if let Some(for_in) = hides { HIDDEN_NAMES.with(|hidden| hidden.borrow_mut().push((name.to_string(), for_in))); }
 }
 
 
@@ -73,6 +123,7 @@ thread_local! {
 
 /// Note a bare name used in a function body (the first name of a path, Ex. "rec" in "rec.seen").
 pub(crate) fn note_used(name: &str) {
+    note_if_hidden(name);
     USED_NAMES.with(|names| names.borrow_mut().push(name.to_string()));
 }
 

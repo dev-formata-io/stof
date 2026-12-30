@@ -481,6 +481,20 @@ await check('parse: untrusted source is declarations only, then sealed confined'
     doc.seal('tool', { removable: true, reads: [], hosts: [], libs: ['Str'], time: 2000 });
     assert(await doc.call('tool.f', 'Austin') === 'sunny in Austin', 'its functions run, sealed');
 });
+await check('seal: what a part keeps from call to call stays under its memory limit', async () => {
+    const doc = await StofDoc.new("tool: { pile: []\nfn step() -> int { self.pile.push_back('x' * 1000000); self.pile.len() } }\nfn ok() -> int { 42 }");
+    doc.quiet();
+    doc.seal('tool', { reads: [], memory: 5_000_000 });
+    assert(doc.sealed('tool').confined[0].memory === 5_000_000, 'sealed() has it');
+    let calls = 0, error = '';
+    while (calls < 50 && !error) {
+        try { await doc.call('tool.step'); calls += 1; } catch (e) { error = String(e?.message ?? e); }
+    }
+    assert(calls >= 2 && calls <= 5 && error.includes('memory limit'), `${calls} calls: ${error}`);
+    assert(await doc.call('ok') === 42, 'the rest of the document runs');
+    let zero = ''; try { doc.seal('tool', { memory: 0 }); } catch (e) { zero = String(e?.message ?? e); }
+    assert(zero.includes('memory must be more than 0'), zero);
+});
 await check('seal: confined code calls only the libraries it may (your own included), for at most its time', async () => {
     const doc = await StofDoc.new(`
         tools: { weather: {

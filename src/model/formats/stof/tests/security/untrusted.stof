@@ -66,6 +66,26 @@ fn nothing_runs_while_parsing() {
 }
 
 #[test]
+/// Lists, tuples, sets, and maps of literals are literals, empty ones too, in fields and in attributes.
+fn collections_are_literals() {
+    using tool = new {};
+    parse('#[handles([\'a\', [1, -2.5km]])] #[none([])] none: [], some: [1, [], [2, {a: 3}]], empty: {}\n#[on([\'save\', \'open\'])] fn run() -> int { 1 }', tool, 'stof', 'untrusted');
+    assert_eq(tool.none, []);
+    assert_eq(tool.some[0], 1);
+    assert_eq(tool.some[2][1].a, 3);
+    assert_eq(tool.empty.len(), 0);
+    assert_eq(tool.attributes('some').len(), 0);
+    assert_eq(tool.attributes('none').get('handles'), ['a', [1, -2.5km]]);
+    assert_eq(tool.attributes('none').get('none'), []);
+    assert_eq(tool.run.attributes().get('on'), ['save', 'open']);
+
+    for (const source in ['x: [1 + 1]', 'x: [root.secrets.key]', '#[a([root.secrets.key])] x: 1', '#[a([[1], [(): int => 1]])] x: 1', '#[a([[1].len()])] fn f() {}', '#[a({root.secrets.key, 1})] x: 1']) {
+        const message = self.refused(source);
+        assert(message.contains('values must be literals'), `${source}: ${message}`);
+    }
+}
+
+#[test]
 fn no_imports_and_no_types() {
     assert(self.refused("import './secrets.json' as self.got;").contains("can't import"));
     assert(self.refused('#[type] Shadow: { x: 1 }').contains("can't declare types"));

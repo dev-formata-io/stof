@@ -409,7 +409,7 @@ fn root_statements<'a>(input: &'a str, context: &mut ParseContext) -> IResult<&'
     if let Some(id) = custom_id { cid = Some(SId::from(id)); }
 
     context.push_root(name.clone(), cid);
-    loop {
+    while !input.starts_with('}') { // (an empty root: "root Name {}")
         let res = document_statement(input, context);
         match res {
             Ok((rest, _)) => {
@@ -418,9 +418,6 @@ fn root_statements<'a>(input: &'a str, context: &mut ParseContext) -> IResult<&'
                     return Err(nom::Err::Failure(StofParseError::from_char(rest, '}')));
                 }
                 input = rest;
-                if input.starts_with('}') {
-                    break;
-                }
             },
             Err(error) => {
                 return Err(error);
@@ -446,7 +443,7 @@ fn root_statements<'a>(input: &'a str, context: &mut ParseContext) -> IResult<&'
 /// Empty brackets around some statements (accepts JSON).
 fn json_statements<'a>(input: &'a str, context: &mut ParseContext) -> IResult<&'a str, (), StofParseError> {
     let (mut input, _) = char('{')(input)?;
-    loop {
+    while !input.starts_with('}') { // (an empty document: "{}")
         let res = document_statement(input, context);
         match res {
             Ok((rest, _)) => {
@@ -455,9 +452,6 @@ fn json_statements<'a>(input: &'a str, context: &mut ParseContext) -> IResult<&'
                     return Err(nom::Err::Failure(StofParseError::from_char(rest, '}')));
                 }
                 input = rest;
-                if input.starts_with('}') {
-                    break;
-                }
             },
             Err(error) => {
                 return Err(error);

@@ -403,7 +403,7 @@ export interface SealInfo {
     /** It can be removed whole. */
     removable: boolean;
     /** The confinements its code runs under (empty: not confined). */
-    confined: { reads: string[] | null, writes: string[], hosts: string[] | null, libs: string[] | null, time: number | null, calls: string[] | null }[];
+    confined: { reads: string[] | null, writes: string[], hosts: string[] | null, libs: string[] | null, time: number | null, memory: number | null, calls: string[] | null }[];
 }
 
 
@@ -440,7 +440,7 @@ export interface StofProcOptions {
  * Stof document.
  */
 export class StofDoc {
-    static readonly VERSION = '0.14.9';
+    static readonly VERSION = '0.14.10';
     private static initialized?: Promise<unknown>;
     /** The engine's WebAssembly memory, once initialized (crashedError looks at how full it is). */
     private static memory?: WebAssembly.Memory;
@@ -875,22 +875,26 @@ export class StofDoc {
      * - `libs`: its code calls only these libraries (Ex. ['Std', 'Str', 'Http']), your own (doc.lib(...)) included,
      *   so code from somewhere else can't use a function you gave the document. `[]`: no library calls.
      * - `time` (ms): its code runs for at most this long each time it's entered, on top of the call's own limit.
+     * - `memory` (bytes, Ex. 10_000_000): the most memory it may use, what it keeps from one call to the next included
+     *   (setMaxMemory's limit starts over with each call, so code that keeps a little more each time can still fill the
+     *   engine's memory, which every document in it shares). Code that goes over fails, and a part that already holds
+     *   more can't run until something outside it drops some of that. An estimate. Give `reads` or `writes` too.
      * - `calls` (function paths, Ex. ['link.request']): gates, its only way to anything else. Its code may call these
      *   functions, which run unconfined, as themselves. Hand them in as values first (a field made in the part:
      *   doc.parse('api: { request: root.link.request }', 'stof', path)), then seal once with everything.
      *
      * Ex. doc.seal('<Engine>', { publicKey: ENGINE_KEY, signature: ENGINE_SIGNATURE })
-     * Ex. doc.seal('plugins.weather', { removable: true, reads: ['inputs'], hosts: ['api.weather.example'], libs: ['Std', 'Str', 'Http'], time: 2000 })
+     * Ex. doc.seal('plugins.weather', { removable: true, reads: ['inputs'], hosts: ['api.weather.example'], libs: ['Std', 'Str', 'Http'], time: 2000, memory: 10_000_000 })
      */
-    seal(path: string, options: { fields?: boolean, digest?: string, publicKey?: string, signature?: string, removable?: boolean, reads?: string[], writes?: string[], hosts?: string[], libs?: string[], time?: number, calls?: string[] } = {}): string {
-        return this.stof.seal(path, options.fields ?? false, options.digest, options.publicKey, options.signature, options.removable ?? false, options.reads, options.hosts, options.libs, options.time, options.calls, options.writes);
+    seal(path: string, options: { fields?: boolean, digest?: string, publicKey?: string, signature?: string, removable?: boolean, reads?: string[], writes?: string[], hosts?: string[], libs?: string[], time?: number, memory?: number, calls?: string[] } = {}): string {
+        return this.stof.seal(path, options.fields ?? false, options.digest, options.publicKey, options.signature, options.removable ?? false, options.reads, options.hosts, options.libs, options.time, options.calls, options.writes, options.memory);
     }
 
 
     /**
      * How an object (a path, or a type as "<Name>") is sealed, or null when it isn't: the `part` that was sealed
-     * (its path: this object, or one around it), `fields` (frozen), `removable`, and `confined` (one { reads, hosts,
-     * libs, time } per confinement its code runs under; empty when it isn't confined).
+     * (its path: this object, or one around it), `fields` (frozen), `removable`, and `confined` (one { reads, writes,
+     * hosts, libs, time, memory, calls } per confinement its code runs under; empty when it isn't confined).
      */
     sealed(path: string): SealInfo | null {
         const info = this.stof.sealed(path);
